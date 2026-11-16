@@ -1899,7 +1899,8 @@ use `query<ServerService['getCheck']>()`. Writes remain in the type-only `method
 and are exposed through `m`. Schema names resolve to their configured transport paths.
 The configured adapter and transport retain their existing authentication. Custom reads
 use `adapter.call` when supplied, with `adapter.mutate` as the compatibility fallback. Arguments
-are forwarded unchanged, without appending Figbird options.
+are copied when the query is built and sent by value, without appending Figbird options, so
+changing an object after passing it to `q` does not change the query.
 
 Custom queries use service, method, and arguments as their cache identity. Structurally
 equal arguments share a result and in-flight request. Argument count, `undefined`, and
