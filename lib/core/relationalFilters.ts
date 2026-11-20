@@ -69,6 +69,7 @@ function collectRelationalFilterPathsInto(
   }
 
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (child === undefined) continue
     if (key.startsWith('$')) {
       collectRelationalFilterPathsInto(schema, serviceName, child, paths)
       continue
@@ -121,6 +122,7 @@ function collectRelationalFilterLeaves(
 ): { leaves: Map<string, RelationalFilterLeaf>; opaque: Set<string> } {
   if (!isRecord(query)) return { leaves, opaque }
   for (const [key, child] of Object.entries(query)) {
+    if (child === undefined) continue
     if (LOGICAL_OPERATORS.has(key) && Array.isArray(child)) {
       for (const branch of child) {
         collectRelationalFilterLeaves(schema, serviceName, branch, leaves, opaque)
@@ -150,6 +152,7 @@ function substituteLeaves(query: unknown, keys: ReadonlySet<string>, value: bool
   if (!isRecord(query)) return query
   const result: Record<string, unknown> = {}
   for (const [key, child] of Object.entries(query)) {
+    if (child === undefined) continue
     if (LOGICAL_OPERATORS.has(key) && Array.isArray(child)) {
       result[key] = child.map(branch => substituteLeaves(branch, keys, value))
     } else if (!keys.has(key)) {
