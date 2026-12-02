@@ -2088,8 +2088,10 @@ export class QueryStore<
             }
           })
 
-          // Record only events that actually changed the entity cache. The fetch
-          // rebase replays these over any response snapshot dispatched earlier.
+          // Record only events that changed the entity cache or established a row's
+          // membership (a late create, which a response computed before the row
+          // existed would miss). The fetch rebase replays these over any response
+          // snapshot dispatched earlier.
           this.#fetchEventJournal.record(effects.map(({ event }) => event))
 
           for (const queryId of modifiedQueries) {
