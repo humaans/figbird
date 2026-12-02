@@ -1,4 +1,4 @@
-import { useCallback, useId, useMemo, useRef, useSyncExternalStore } from 'react'
+import { useCallback, useId, useMemo, useState, useSyncExternalStore } from 'react'
 import type { QueryState } from '../core/figbird.js'
 import { splitConfig, type QueryConfig, type QueryDescriptor } from '../core/figbird.js'
 import {
@@ -18,14 +18,12 @@ type UntypedData = any
 
 export type QueryResult<T, TMeta = undefined> = BaseQueryResult &
   (TMeta extends undefined
-    ?
-        | { status: 'loading'; data: null; isFetching: boolean; error: null }
-        | { status: 'success'; data: T; isFetching: boolean; error: null }
-        | { status: 'error'; data: null; isFetching: boolean; error: Error }
-    :
-        | { status: 'loading'; data: null; meta: TMeta; isFetching: boolean; error: null }
-        | { status: 'success'; data: T; meta: TMeta; isFetching: boolean; error: null }
-        | { status: 'error'; data: null; meta: TMeta; isFetching: boolean; error: Error })
+    ? | { status: 'loading'; data: null; isFetching: boolean; error: null }
+      | { status: 'success'; data: T; isFetching: boolean; error: null }
+      | { status: 'error'; data: null; isFetching: boolean; error: Error }
+    : | { status: 'loading'; data: null; meta: TMeta; isFetching: boolean; error: null }
+      | { status: 'success'; data: T; meta: TMeta; isFetching: boolean; error: null }
+      | { status: 'error'; data: null; meta: TMeta; isFetching: boolean; error: Error })
 
 /**
  * Hook for fetching a single item by ID.
@@ -160,16 +158,13 @@ export function useQueryByDescImpl<
   const subscribe = useCallback((onStoreChange: () => void) => q.subscribe(onStoreChange), [q])
 
   // Cache empty meta to avoid creating it repeatedly
-  const emptyMetaRef = useRef<TMeta | null>(null)
-  if (emptyMetaRef.current == null) {
-    emptyMetaRef.current = figbird.adapter.emptyMeta() as TMeta
-  }
+  const [emptyMeta] = useState(() => figbird.adapter.emptyMeta() as TMeta)
 
   const getSnapshot = useCallback(
     (): QueryState<T, TMeta> =>
       (q.getSnapshot() as QueryState<T, TMeta> | undefined) ??
-      getInitialQueryResult<T, TMeta>(emptyMetaRef.current!),
-    [q],
+      getInitialQueryResult<T, TMeta>(emptyMeta),
+    [q, emptyMeta],
   )
 
   // we subscribe to the query state changes, this includes both going from
@@ -191,8 +186,8 @@ export function useQueryByDescImpl<
       refetch,
     }
     if ('meta' in queryResult) {
-      result.meta = queryResult.error ? emptyMetaRef.current : queryResult.meta
+      result.meta = queryResult.error ? emptyMeta : queryResult.meta
     }
     return result as QueryResult<T, TMeta>
-  }, [queryResult, refetch])
+  }, [queryResult, refetch, emptyMeta])
 }
