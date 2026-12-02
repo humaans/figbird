@@ -47,6 +47,7 @@ export interface ProjectionChange {
   lane: MutationLane
   previous: ProjectedEntity
   next: ProjectedEntity
+  ensureMembership?: true
 }
 
 export interface AuthoritativeTransition {
@@ -257,9 +258,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   ): AuthoritativeTransition | null {
     const state = this.#require(lane)
     const previousItem = state.base === ABSENT ? null : state.base
-    if (type !== 'removed' && this.#isStale(state, item)) {
-      return null
-    }
+    const stale = type !== 'removed' && this.#isStale(state, item)
+    if (stale && type !== 'created') return null
 
     // A removal that takes the row away while a write is in flight happened after
     // that write succeeded, so its acknowledgement is older than everything from
@@ -269,15 +269,19 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     if (type === 'removed' && state.running && state.base !== ABSENT) {
       state.removedDuring = state.entries[0]
     }
-    this.#setBase(state, type, item)
+    if (!stale) this.#setBase(state, type, item)
+    // A stale create still establishes membership. Use the projected row for
+    // live queries and the confirmed row for replaying the authoritative event.
     return {
-      projection: this.#reproject(state),
+      projection: stale
+        ? { lane, previous: state.visible, next: state.visible, ensureMembership: true }
+        : this.#reproject(state),
       event: {
         mode: 'server',
         source: 'realtime',
         serviceName: state.serviceName,
         type,
-        item,
+        item: stale ? previousItem : item,
         previousItem,
         itemId: entityKey(state.id),
       },

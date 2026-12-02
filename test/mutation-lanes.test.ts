@@ -203,6 +203,47 @@ test('mutation lanes: an older realtime created does not overwrite a newer row m
   t.is(latest?.data?.find(note => note.id === 1)?.content, 'newer', 'after the write settles')
 })
 
+for (const outcome of ['succeeds', 'fails'] as const) {
+  test(`mutation lanes: an older created adds the newer row to finds when a pending write ${outcome}`, async t => {
+    const { figbird, feathers } = createTestApp(schema, services())
+    const find = figbird.queryDesc({ serviceName: 'notes', method: 'find' })
+    const findReady = deferred<void>()
+    find.subscribe(state => {
+      if (state.status === 'success') findReady.resolve()
+    })
+    await findReady.promise
+
+    const notes = feathers.service('notes')
+    notes.data[5] = { id: 5, content: 'newer', updatedAt: 3 }
+    const getReady = deferred<void>()
+    figbird.queryDesc({ serviceName: 'notes', method: 'get', resourceId: 5 }).subscribe(state => {
+      if (state.status === 'success') getReady.resolve()
+    })
+    await getReady.promise
+    t.false(find.getSnapshot()?.data?.some(note => note.id === 5))
+
+    const ack = deferred<MockItem>()
+    notes.patch = () => ack.promise
+    const write = figbird.m.notes.confirmed.patch(5, { content: 'mine' })
+    notes.emit('created', { id: 5, content: 'older', updatedAt: 1 })
+    const duringWrite = find.getSnapshot()?.data?.find(note => note.id === 5)
+
+    if (outcome === 'succeeds') {
+      ack.resolve({ id: 5, content: 'mine', updatedAt: 2 })
+      await write
+    } else {
+      ack.reject(new Error('patch failed'))
+      await t.throwsAsync(() => write, { message: 'patch failed' })
+    }
+
+    t.deepEqual(duringWrite, { id: 5, content: 'newer', updatedAt: 3 })
+    t.deepEqual(
+      find.getSnapshot()?.data?.find(note => note.id === 5),
+      duringWrite,
+    )
+  })
+}
+
 test('mutation lanes: the echo of our own remove does not swallow a re-create', async t => {
   const { figbird, feathers } = createTestApp(schema, services())
   const ref = figbird.queryDesc({ serviceName: 'notes', method: 'find' })

@@ -924,7 +924,7 @@ export class QueryStore<
   #projectionEvent(change: ProjectionChange): Event | null {
     const { previous, next } = change
     if (previous === ABSENT && next === ABSENT) return null
-    if (previous === ABSENT) {
+    if (previous === ABSENT || change.ensureMembership) {
       return { type: 'created', item: next }
     }
     if (next === ABSENT) return { type: 'removed', item: previous }
