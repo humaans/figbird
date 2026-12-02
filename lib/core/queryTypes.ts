@@ -53,31 +53,29 @@ export interface QueryExecutionOptions {
 /**
  * Queued event for batch processing
  */
-interface QueuedEventBase {
+interface CacheEventBase {
   serviceName: string
   type: EventType
   item: unknown
   cause?: TraceCause
+  /** A late create establishes membership without proving the row is new. */
+  membershipOnly?: true
 }
 
 /** Internal entity changes waiting at the store's atomic event boundary. */
 export type QueuedEvent =
-  | (QueuedEventBase & { mode: 'server'; source: 'realtime' | 'mutation' | 'fetch' })
-  | (QueuedEventBase & { mode: 'optimistic'; mutationLaneKey: string })
+  | (CacheEventBase & { mode: 'server'; source: 'realtime' | 'mutation' | 'fetch' })
+  | (CacheEventBase & { mode: 'optimistic'; mutationLaneKey: string })
 
 /**
  * A realtime event after it has been applied to the entity cache. Carries the
  * previous entity so downstream invalidation logic (e.g. relational filters) can
  * detect which fields changed.
  */
-interface ProcessedEventBase {
-  serviceName: string
-  type: EventType
-  item: unknown
+interface ProcessedEventBase extends CacheEventBase {
   previousItem: unknown | null
   /** Always defined — events whose item has no resolvable id are never applied. */
   itemId: EntityKey
-  cause?: TraceCause
 }
 
 /** An optimistic entity change after cache application. */

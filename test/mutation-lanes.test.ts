@@ -1,6 +1,6 @@
 import test from 'ava'
 import type { QueryState } from '../lib'
-import { createTestApp } from './helpers'
+import { createTestApp, waitFor } from './helpers'
 import { deferred, schema, services, type MockItem, type Note } from './mutation-test-helpers'
 
 test('mutation lanes: overlay-only fetch replay reconciles its server window after settlement', async t => {
@@ -243,6 +243,50 @@ for (const outcome of ['succeeds', 'fails'] as const) {
     )
   })
 }
+
+test('mutation lanes: an older create does not double-count a row outside the visible page', async t => {
+  const { figbird, feathers } = createTestApp(schema, services(), { queryAwareFind: true })
+  const notes = feathers.service('notes')
+  notes.data[2] = { id: 2, content: 'newer', updatedAt: 3 }
+  const page = figbird.queryDesc({
+    serviceName: 'notes',
+    method: 'find',
+    params: { query: { $sort: { id: 1 }, $limit: 1 } },
+  })
+  page.subscribe(() => {})
+  await waitFor(() => page.getSnapshot()?.status === 'success', 'initial page')
+  t.deepEqual(
+    page.getSnapshot()?.data?.map(note => note.id),
+    [1],
+  )
+  t.is(page.getSnapshot()?.meta.total, 2)
+  const findCount = notes.counts.find
+
+  const offPage = figbird.queryDesc({ serviceName: 'notes', method: 'get', resourceId: 2 })
+  offPage.subscribe(() => {})
+  await waitFor(() => offPage.getSnapshot()?.status === 'success', 'off-page row')
+
+  const ack = deferred<MockItem>()
+  notes.patch = () => ack.promise
+  const write = figbird.m.notes.confirmed.patch(2, { content: 'mine' })
+  notes.emit('created', { id: 2, content: 'older', updatedAt: 1 })
+  const totalDuringWrite = page.getSnapshot()?.meta.total
+  ack.resolve({ id: 2, content: 'mine', updatedAt: 2 })
+  await write
+
+  t.is(totalDuringWrite, 2)
+  t.is(page.getSnapshot()?.meta.total, 2)
+  await waitFor(
+    () => notes.counts.find > findCount && page.getSnapshot()?.isFetching === false,
+    'page reconciliation',
+  )
+  t.deepEqual(
+    page.getSnapshot()?.data?.map(note => note.id),
+    [1],
+  )
+  t.is(page.getSnapshot()?.meta.total, 2)
+  t.is(offPage.getSnapshot()?.data?.content, 'newer')
+})
 
 test('mutation lanes: the echo of our own remove does not swallow a re-create', async t => {
   const { figbird, feathers } = createTestApp(schema, services())

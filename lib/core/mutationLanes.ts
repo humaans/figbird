@@ -47,7 +47,7 @@ export interface ProjectionChange {
   lane: MutationLane
   previous: ProjectedEntity
   next: ProjectedEntity
-  ensureMembership?: true
+  membershipOnly?: true
 }
 
 export interface AuthoritativeTransition {
@@ -274,7 +274,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // live queries and the confirmed row for replaying the authoritative event.
     return {
       projection: stale
-        ? { lane, previous: state.visible, next: state.visible, ensureMembership: true }
+        ? { lane, previous: state.visible, next: state.visible, membershipOnly: true }
         : this.#reproject(state),
       event: {
         mode: 'server',
@@ -284,6 +284,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
         item: stale ? previousItem : item,
         previousItem,
         itemId: entityKey(state.id),
+        ...(stale ? { membershipOnly: true } : {}),
       },
     }
   }

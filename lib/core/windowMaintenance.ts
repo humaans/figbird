@@ -98,7 +98,7 @@ export function applyEventsToService<TMeta>({
       // An older created still tells queries the row exists; they get the newer
       // cached copy, since the row may have reached the cache without joining them.
       if (event.type !== 'created') continue
-      event = { ...event, item: previousItem }
+      event = { ...event, item: previousItem, membershipOnly: true }
     }
     if (event.mode === 'server' && event.source === 'fetch' && sameValue(previousItem, event.item))
       continue
@@ -339,6 +339,8 @@ function applyMergeEventToQuery<TMeta>(
       return 'reconcile'
     }
     if (result.type === 'noop') return 'ignored'
+    // The server's total may already include this row outside the loaded page.
+    if (event.membershipOnly && result.metaOp !== null) return 'reconcile'
 
     commitQuery(service, {
       ...query,

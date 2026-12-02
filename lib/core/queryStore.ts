@@ -924,7 +924,7 @@ export class QueryStore<
   #projectionEvent(change: ProjectionChange): Event | null {
     const { previous, next } = change
     if (previous === ABSENT && next === ABSENT) return null
-    if (previous === ABSENT || change.ensureMembership) {
+    if (previous === ABSENT || change.membershipOnly) {
       return { type: 'created', item: next }
     }
     if (next === ABSENT) return { type: 'removed', item: previous }
@@ -1709,6 +1709,7 @@ export class QueryStore<
       type: event.type,
       item: event.item,
       mutationLaneKey: change.lane.key,
+      ...(change.membershipOnly ? { membershipOnly: true } : {}),
       ...(cause === undefined ? {} : { cause }),
     }
   }
