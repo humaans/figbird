@@ -924,7 +924,7 @@ export class QueryStore<
   #projectionEvent(change: ProjectionChange): Event | null {
     const { previous, next } = change
     if (previous === ABSENT && next === ABSENT) return null
-    if (previous === ABSENT) {
+    if (previous === ABSENT || change.membershipOnly) {
       return { type: 'created', item: next }
     }
     if (next === ABSENT) return { type: 'removed', item: previous }
@@ -1709,6 +1709,7 @@ export class QueryStore<
       type: event.type,
       item: event.item,
       mutationLaneKey: change.lane.key,
+      ...(change.membershipOnly ? { membershipOnly: true } : {}),
       ...(cause === undefined ? {} : { cause }),
     }
   }
@@ -2087,8 +2088,10 @@ export class QueryStore<
             }
           })
 
-          // Record only events that actually changed the entity cache. The fetch
-          // rebase replays these over any response snapshot dispatched earlier.
+          // Record only events that changed the entity cache or established a row's
+          // membership (a late create, which a response computed before the row
+          // existed would miss). The fetch rebase replays these over any response
+          // snapshot dispatched earlier.
           this.#fetchEventJournal.record(effects.map(({ event }) => event))
 
           for (const queryId of modifiedQueries) {

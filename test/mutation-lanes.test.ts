@@ -1,6 +1,6 @@
 import test from 'ava'
 import type { QueryState } from '../lib'
-import { createTestApp } from './helpers'
+import { createTestApp, waitFor } from './helpers'
 import { deferred, schema, services, type MockItem, type Note } from './mutation-test-helpers'
 
 test('mutation lanes: overlay-only fetch replay reconciles its server window after settlement', async t => {
@@ -118,6 +118,174 @@ test('mutation lanes: realtime that overtakes an acknowledgement keeps the newer
     [1],
     'the acknowledgement does not resurrect a row removed after the patch',
   )
+})
+
+test('mutation lanes: an older realtime created does not overwrite a newer row', async t => {
+  const { figbird, feathers } = createTestApp(schema, {
+    ...services(),
+    notes: { data: { 1: { id: 1, content: 'hello', updatedAt: 1 } } },
+  })
+  const ref = figbird.queryDesc({ serviceName: 'notes', method: 'find' })
+  let latest: QueryState<Note[], Record<string, unknown>> | undefined
+  ref.subscribe(state => {
+    latest = state as QueryState<Note[], Record<string, unknown>>
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const notes = feathers.service('notes')
+
+  notes.emit('patched', { id: 1, content: 'newer', updatedAt: 3 })
+  notes.emit('created', { id: 1, content: 'older', updatedAt: 1 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  t.is(latest?.data?.find(note => note.id === 1)?.content, 'newer')
+})
+
+test('mutation lanes: an older realtime created still adds the newer cached row to queries', async t => {
+  const { figbird, feathers } = createTestApp(schema, services())
+  const notes = feathers.service('notes')
+  const states: Record<string, QueryState<Note[], Record<string, unknown>> | undefined> = {}
+  const finds = {
+    plain: figbird.queryDesc({ serviceName: 'notes', method: 'find' }),
+    window: figbird.queryDesc({
+      serviceName: 'notes',
+      method: 'find',
+      params: { query: { $sort: { id: 1 }, $limit: 10 } },
+    }),
+  }
+  for (const [name, ref] of Object.entries(finds)) {
+    ref.subscribe(state => {
+      states[name] = state as QueryState<Note[], Record<string, unknown>>
+    })
+  }
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  // The row reaches the cache newer than its created event, through a query that
+  // doesn't add it to the finds.
+  notes.data[5] = { id: 5, content: 'patched', updatedAt: 3 }
+  figbird.queryDesc({ serviceName: 'notes', method: 'get', resourceId: 5 }).subscribe(() => {})
+  await new Promise(resolve => setTimeout(resolve, 10))
+  notes.emit('created', { id: 5, content: 'created', updatedAt: 1 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  for (const name of Object.keys(finds)) {
+    t.deepEqual(
+      states[name]?.data?.map(note => `${note.id}:${note.content}`),
+      ['1:hello', '2:world', '5:patched'],
+      name,
+    )
+  }
+})
+
+test('mutation lanes: an older realtime created does not overwrite a newer row mid-write', async t => {
+  const { figbird, feathers } = createTestApp(schema, {
+    ...services(),
+    notes: { data: { 1: { id: 1, content: 'hello', updatedAt: 1 } } },
+  })
+  const ref = figbird.queryDesc({ serviceName: 'notes', method: 'find' })
+  let latest: QueryState<Note[], Record<string, unknown>> | undefined
+  ref.subscribe(state => {
+    latest = state as QueryState<Note[], Record<string, unknown>>
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const notes = feathers.service('notes')
+
+  const ack = deferred<MockItem>()
+  notes.patch = (() => ack.promise) as never
+  const patching = figbird.m.notes.confirmed.patch(1, { content: 'mine' })
+  notes.emit('patched', { id: 1, content: 'newer', updatedAt: 3 })
+  notes.emit('created', { id: 1, content: 'older', updatedAt: 1 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.is(latest?.data?.find(note => note.id === 1)?.content, 'newer', 'while the write is in flight')
+
+  ack.resolve({ id: 1, content: 'mine', updatedAt: 2 })
+  await patching
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.is(latest?.data?.find(note => note.id === 1)?.content, 'newer', 'after the write settles')
+})
+
+for (const outcome of ['succeeds', 'fails'] as const) {
+  test(`mutation lanes: an older created adds the newer row to finds when a pending write ${outcome}`, async t => {
+    const { figbird, feathers } = createTestApp(schema, services())
+    const find = figbird.queryDesc({ serviceName: 'notes', method: 'find' })
+    const findReady = deferred<void>()
+    find.subscribe(state => {
+      if (state.status === 'success') findReady.resolve()
+    })
+    await findReady.promise
+
+    const notes = feathers.service('notes')
+    notes.data[5] = { id: 5, content: 'newer', updatedAt: 3 }
+    const getReady = deferred<void>()
+    figbird.queryDesc({ serviceName: 'notes', method: 'get', resourceId: 5 }).subscribe(state => {
+      if (state.status === 'success') getReady.resolve()
+    })
+    await getReady.promise
+    t.false(find.getSnapshot()?.data?.some(note => note.id === 5))
+
+    const ack = deferred<MockItem>()
+    notes.patch = () => ack.promise
+    const write = figbird.m.notes.confirmed.patch(5, { content: 'mine' })
+    notes.emit('created', { id: 5, content: 'older', updatedAt: 1 })
+    const duringWrite = find.getSnapshot()?.data?.find(note => note.id === 5)
+
+    if (outcome === 'succeeds') {
+      ack.resolve({ id: 5, content: 'mine', updatedAt: 2 })
+      await write
+    } else {
+      ack.reject(new Error('patch failed'))
+      await t.throwsAsync(() => write, { message: 'patch failed' })
+    }
+
+    t.deepEqual(duringWrite, { id: 5, content: 'newer', updatedAt: 3 })
+    t.deepEqual(
+      find.getSnapshot()?.data?.find(note => note.id === 5),
+      duringWrite,
+    )
+  })
+}
+
+test('mutation lanes: an older create does not double-count a row outside the visible page', async t => {
+  const { figbird, feathers } = createTestApp(schema, services(), { queryAwareFind: true })
+  const notes = feathers.service('notes')
+  notes.data[2] = { id: 2, content: 'newer', updatedAt: 3 }
+  const page = figbird.queryDesc({
+    serviceName: 'notes',
+    method: 'find',
+    params: { query: { $sort: { id: 1 }, $limit: 1 } },
+  })
+  page.subscribe(() => {})
+  await waitFor(() => page.getSnapshot()?.status === 'success', 'initial page')
+  t.deepEqual(
+    page.getSnapshot()?.data?.map(note => note.id),
+    [1],
+  )
+  t.is(page.getSnapshot()?.meta.total, 2)
+  const findCount = notes.counts.find
+
+  const offPage = figbird.queryDesc({ serviceName: 'notes', method: 'get', resourceId: 2 })
+  offPage.subscribe(() => {})
+  await waitFor(() => offPage.getSnapshot()?.status === 'success', 'off-page row')
+
+  const ack = deferred<MockItem>()
+  notes.patch = () => ack.promise
+  const write = figbird.m.notes.confirmed.patch(2, { content: 'mine' })
+  notes.emit('created', { id: 2, content: 'older', updatedAt: 1 })
+  const totalDuringWrite = page.getSnapshot()?.meta.total
+  ack.resolve({ id: 2, content: 'mine', updatedAt: 2 })
+  await write
+
+  t.is(totalDuringWrite, 2)
+  t.is(page.getSnapshot()?.meta.total, 2)
+  await waitFor(
+    () => notes.counts.find > findCount && page.getSnapshot()?.isFetching === false,
+    'page reconciliation',
+  )
+  t.deepEqual(
+    page.getSnapshot()?.data?.map(note => note.id),
+    [1],
+  )
+  t.is(page.getSnapshot()?.meta.total, 2)
+  t.is(offPage.getSnapshot()?.data?.content, 'newer')
 })
 
 test('mutation lanes: the echo of our own remove does not swallow a re-create', async t => {
