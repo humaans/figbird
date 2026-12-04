@@ -84,7 +84,7 @@ export function compileQueryMaintenance({
 }): QueryMaintenance {
   const query = queryOfParams(desc.params)
   const explanation = explainQueryNode(query, {
-    server: desc.method === 'find' && config.server,
+    server: config.server,
     allPages: desc.method === 'get' || ('allPages' in config && config.allPages === true),
     localOperators,
     snapshot: config.realtime === 'disabled',
