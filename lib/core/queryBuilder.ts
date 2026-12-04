@@ -284,9 +284,9 @@ export class QueryBuilder<
    * cannot be proven locally. Realtime events from this service will refetch active
    * queries and mark inactive cached queries pending for the next subscription.
    */
-  server(
-    this: QueryBuilder<S, TService, TItem, TRelated, TCardinality, 'find'>,
-  ): QueryBuilder<S, TService, TItem, TRelated, TCardinality, 'find'> {
+  server<TServerKind extends 'find' | 'get'>(
+    this: QueryBuilder<S, TService, TItem, TRelated, TCardinality, TServerKind>,
+  ): QueryBuilder<S, TService, TItem, TRelated, TCardinality, TServerKind> {
     return new QueryBuilder(this[queryBuilderSchema], this.#state.service, {
       ...this.#state,
       server: true,
@@ -320,7 +320,7 @@ export class QueryBuilder<
    *
    * Only callable on a fresh service builder. `.where()` may be chained after it —
    * the conditions ride along as `params.query` to the get endpoint — as may
-   * `.related()`. Windowing/ordering (`.orderBy`/`.limit`/`.skip`) and `.server`/
+   * `.related()` and `.server()`. Windowing/ordering (`.orderBy`/`.limit`/`.skip`) and
    * `.snapshot` are find-only.
    */
   get(
