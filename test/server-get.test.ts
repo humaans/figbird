@@ -22,18 +22,23 @@ function createApp() {
   const people = feathers.service('people')
   const get = people.get.bind(people)
   // `status: 'all'` and `include` are endpoint params, not fields of the row.
-  people.get = async (id, params) => {
+  people.get = async (id: string | number, params?: { query?: Record<string, unknown> }) => {
     const item = await get(id, params)
-    const query = (params as { query?: { include?: string[] } } | undefined)?.query
-    return query?.include?.includes('reports') ? { ...item, reports: 2 } : item
+    return includes(params, 'reports') ? { ...item, reports: 2 } : item
   }
   const figbird = new Figbird({
     schema,
     adapter: new FeathersAdapter(feathers),
     eventBatchInterval: 0,
     reconcileCooldown: 0,
+    retry: false,
   })
   return { figbird, people }
+}
+
+function includes(params: { query?: Record<string, unknown> } | undefined, name: string): boolean {
+  const include = params?.query?.include
+  return Array.isArray(include) && include.includes(name)
 }
 
 const serverParams = { status: 'all', include: ['reports'] }
@@ -76,6 +81,22 @@ test('a sibling fetch keeps the values a server get owns', async t => {
     status: 'success',
     error: null,
     data: { ...person, reports: 2 },
+  })
+})
+
+test('a server get reports an error once its row is removed', async t => {
+  const { figbird, people } = createApp()
+  const query = figbird.query(figbird.q.people.get(1).where(serverParams).server())
+  t.teardown(query.subscribe(() => {}))
+  await waitFor(() => query.getSnapshot().status === 'success', 'server get')
+
+  delete people.data[1]
+  people.emit('removed', person)
+  await waitFor(() => query.getSnapshot().error !== null, 'removal')
+
+  t.like(query.getSnapshot(), {
+    isFetching: false,
+    error: { message: 'Item with id 1 not found' },
   })
 })
 
