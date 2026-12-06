@@ -300,6 +300,9 @@ function applyMergeEventToQuery<TMeta>(
   const { service, touch, getId, itemAdded, itemRemoved } = context
   const query = service.queries.get(queryId)
   if (!query) return 'ignored'
+  if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== event.itemId) {
+    return 'ignored'
+  }
 
   const { type, item, previousItem, itemId } = event
   if (isServerMaintained(query.maintenance.classification)) {
