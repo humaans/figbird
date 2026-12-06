@@ -8,9 +8,23 @@
   `call()` (falling back to `mutate()`).
 - Support `.server()` on `.get()` queries so get endpoints with server-only params or computed
   fields refetch on realtime updates for that record instead of matching those params locally.
-- Fix Suspense and ErrorBoundary recovery edge cases: large Suspense trees commit cleanly,
-  ErrorBoundary retries recover even when another reader or `prepare()` holds the failed query,
-  and warm remounts stay synchronous without skipping `staleTime` checks.
+- Fix Suspense and ErrorBoundary recovery edge cases across `useQuery`, `useQueries`, and
+  `useWindowQuery`: large Suspense trees commit cleanly, ErrorBoundary retries recover even when
+  another reader or `prepare()` holds the failed query, and warm reads honor `staleTime`
+  without redundant refetches.
+- Add `connectionEvents` to `FeathersAdapter` to customize or wrap transport connection detection
+  (for example, waiting for an authenticated socket event before refetching on reconnect).
+- Improve Feathers client typing: `@feathersjs/feathers` v4/v5 clients (including partial-CRUD
+  services) now pass directly to `new FeathersAdapter(app)` without casts, and `createHooks`
+  accepts an optional 3rd generic so `useFeathers()` returns your extended client type.
+- `figbird.prepare()` no longer triggers unhandled promise rejections when `prepared.promise`
+  isn't awaited (awaiting it still rejects normally).
+- Add `devtools: false` to `new Figbird(...)` to opt out of browser DevTools integration.
+- Fix cursor-paginated lists and windows refetching unnecessarily on `loadMore()` or failing to
+  load new rows after starting empty.
+- Improve TypeScript ergonomics: match scalar values against array fields in `.where()`, support
+  multi-row `patch(null, ...)` / `remove(null, ...)` on `useFeathers()`, avoid widening `data`
+  with non-`skip` options, and preserve related types on items with index signatures.
 - Finds truncated by a server's default page limit now stay capped at that page size across
   realtime updates instead of growing past it.
 - Ignore `undefined` values in query filters and `$sort` (and empty `$or`/`$and` clauses)
