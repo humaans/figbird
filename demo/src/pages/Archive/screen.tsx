@@ -1,17 +1,20 @@
 /**
  * A deep, relational archive driven by Figbird's viewport query and rendered with
  * TanStack Virtual. Query windows and DOM windows stay independent and bounded.
+ * Rows can be restored back to the live workspace via an atomic `figbird.transaction()`.
  */
 
 import { Suspense, startTransition, useRef, useState } from 'react'
 import { useVirtualizer, type Virtualizer } from '@tanstack/react-virtual'
 import { useDebouncedTransition } from 'figbird'
-import { q, useWindowQuery } from '../../figbird'
+import { useCurrentUserId } from '../../currentUser'
+import { q, useFigbird, useWindowQuery } from '../../figbird'
 import {
   ArchiveLedgerRow,
   ArchiveSkeleton,
   ArchiveToolbar,
   ArchiveWindowPlaceholder,
+  type ArchiveRow,
   type ArchiveSort,
 } from './components'
 
@@ -57,7 +60,8 @@ export function ArchivePage() {
           </p>
         </div>
         <div className='archive-head-note'>
-          Grab the scrollbar or reload deep in the list. Only that window is fetched.
+          Grab the scrollbar or reload deep in the list. Only that window is fetched — and Restore
+          moves a row back to Issues in one atomic transaction.
         </div>
       </header>
       <Suspense fallback={<ArchiveSkeleton />}>
@@ -111,6 +115,8 @@ function ArchiveWindow({
 }: ArchiveWindowProps) {
   'use no memo'
 
+  const figbird = useFigbird()
+  const currentUserId = useCurrentUserId()
   const [initialPosition] = useState(readSavedPosition)
   const [range, setRange] = useState(() => {
     const start = initialPosition?.index ?? 0
@@ -130,6 +136,9 @@ function ArchiveWindow({
     maxPages: 5,
   })
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  // Guard against same-frame double-clicks before React disables the row button
+  // via `useMutating`, and against a second click while the window reconciles.
+  const restoringRef = useRef<Map<number, string>>(new Map())
 
   // oxlint-disable-next-line react/incompatible-library -- This component opts out of compilation because the virtualizer exposes mutable methods.
   const virtualizer = useVirtualizer({
@@ -163,6 +172,35 @@ function ArchiveWindow({
     virtualizer.scrollToOffset(0)
   }
 
+  // Atomic two-service restore: recreate the active issue (keeping its id so its
+  // issueLabels junction rows stay attached) and remove the archive row together.
+  const restoreRow = (row: ArchiveRow) => {
+    if (restoringRef.current.get(row.id) === row.deletedAt) return
+    restoringRef.current.set(row.id, row.deletedAt)
+    void figbird
+      .transaction(tx => {
+        tx.m.issues.create({
+          id: row.id,
+          title: row.title,
+          description: `Restored from archive (${row.deletionReason}).`,
+          status: 'open',
+          creatorId: currentUserId,
+          assigneeId: row.assigneeId,
+          teamId: row.teamId,
+          priorityScore: 50,
+          updatedAt: new Date().toISOString(),
+          commentIds: [],
+        })
+        tx.m.archivedIssues.remove(row.id)
+      })
+      .catch(() => {
+        // Release the guard on failure so the user can retry after rollback.
+        if (restoringRef.current.get(row.id) === row.deletedAt) {
+          restoringRef.current.delete(row.id)
+        }
+      })
+  }
+
   return (
     <section className='archive-ledger'>
       <ArchiveToolbar
@@ -185,6 +223,7 @@ function ArchiveWindow({
         <span>Assignee</span>
         <span>Labels</span>
         <span>Deleted</span>
+        <span />
       </div>
 
       {total === 0 ? (
@@ -207,7 +246,11 @@ function ArchiveWindow({
                 }}
               >
                 {row ? (
-                  <ArchiveLedgerRow row={row} index={virtualRow.index} />
+                  <ArchiveLedgerRow
+                    row={row}
+                    index={virtualRow.index}
+                    onRestore={() => restoreRow(row)}
+                  />
                 ) : (
                   <ArchiveWindowPlaceholder />
                 )}

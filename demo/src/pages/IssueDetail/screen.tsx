@@ -6,15 +6,28 @@
  * this `import()` (lazy) in parallel, so total navigation latency becomes
  * `max(chunk, data)` instead of `chunk + data`.
  *
- * The toolbar is the per-action state lesson: every button is its own
- * `useAction` with its own `pending` label, and the toolbar-wide disable comes
- * from `useMutating` — which sees mutations touching this issue from ANY
- * surface (this screen, the list, the teammate simulator is server-side so not
- * that one), not just the buttons below.
+ * Write-side lessons on this screen:
+ * - Fire-and-forget optimistic writes call `m` directly — writes to the same
+ *   record serialize and rebase automatically without locking the toolbar.
+ * - `useMutating` surfaces a live "syncing" pill (mirrored on IssueList).
+ * - Archive commits across two services atomically via `figbird.transaction()`.
+ * - Delete uses `m.issues.confirmed.remove()` + `useAction` so destructive
+ *   removal holds its pending label and waits for the server ack.
  */
 
+import { useRef } from 'react'
+import { isItemRemovedError } from 'figbird'
 import { useNavigate, useRoute } from 'react-space-router'
-import { q, useAction, useMutating, useMutations, useQueries, useQueryResult } from '../../figbird'
+import {
+  nextClientId,
+  q,
+  useAction,
+  useFigbird,
+  useMutating,
+  useMutations,
+  useQueries,
+  useQueryResult,
+} from '../../figbird'
 import { Explain } from '../../components/Explain'
 import { StatusDot } from '../../components/ui'
 import { CommentsPanel } from './Comments'
@@ -50,6 +63,7 @@ export default function IssueDetailScreen() {
 }
 
 function IssueDetailLoaded({ issueId }: { issueId: number }) {
+  const figbird = useFigbird()
   const m = useMutations()
   const navigate = useNavigate()
   // The route's queries declaration warmed this exact query before the chunk arrived. The Suspense
@@ -61,52 +75,24 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
     refetch,
   } = useQueryResult(issueDetailQuery({ id: issueId }))
 
-  // Cycled through by the toolbar actions — queried rather than mirrored from the
-  // server seed, so they can't silently drift when the seed changes.
+  // Preloaded reference sets — answered locally from the materialized cache.
   const [users, teams, labels] = useQueries([q.users, q.teams, q.labels])
 
-  // One action per button: each owns its pending label; the bodies close over
-  // the current issue, so no arguments need threading. Writes go through `m` —
-  // optimistic by default, no flags anywhere. The names label the action:*
-  // events, so the dev-tools log speaks this screen's vocabulary.
-  const reassign = useAction('reassign', () => {
-    const userIds = users.map(user => user.id)
-    const nextUserId = userIds[(userIds.indexOf(issue!.assigneeId) + 1) % userIds.length]!
-    return m.issues.patch(issue!.id, { assigneeId: nextUserId })
-  })
-  const moveTeam = useAction('move-team', () => {
-    const teamIds = teams.map(team => team.id)
-    const nextTeamId = teamIds[(teamIds.indexOf(issue!.teamId) + 1) % teamIds.length]!
-    return m.issues.patch(issue!.id, { teamId: nextTeamId })
-  })
-  const boost = useAction('boost', () =>
-    m.issues.patch(issue!.id, { priorityScore: Math.min(99, issue!.priorityScore + 12) }),
-  )
-  const toggleStatus = useAction('toggle-status', () =>
-    m.issues.patch(issue!.id, { status: issue!.status === 'open' ? 'closed' : 'open' }),
-  )
-  const addLabel = useAction('add-label', async () => {
-    const existing = new Set(issue!.labels.map(label => label.id))
-    const labelId = labels.map(label => label.id).find(id => !existing.has(id))
-    if (!labelId) return
-    // Creating the junction row is enough — the realtime event on issueLabels flows
-    // through the two-hop 'labels' relation and the new label appears in place.
-    // Optimistic creates carry a client-generated id (the id contract).
-    await m.issueLabels.create({ id: Date.now(), issueId: issue!.id, labelId })
-  })
-  // Per-invocation consequences live inside the action body — navigate only
-  // after the remove settles.
+  // Confirmed write with local pending/error UI: destructive deletion waits for
+  // the server ack before removing the record from cache and leaving the screen.
   const remove = useAction('delete', async () => {
-    await m.issues.remove(issue!.id)
+    await m.issues.confirmed.remove(issue!.id)
     navigate('/')
   })
 
-  // Serialize writes to this entity: disable the toolbar while ANY mutation is
-  // in flight against issues — overlapping optimistic patches on one row would
-  // make rollback ambiguous, so the app chooses not to allow them.
-  const busy = useMutating({ service: 'issues', id: issue?.id })
+  // Cross-surface activity signal: true while ANY mutation touches this issue
+  // (from this screen, the list, or a transaction). Shown as a non-blocking
+  // syncing pill here and mirrored on the matching row in IssueList.
+  const syncing = useMutating({ service: 'issues', id: issue?.id })
+  const archiving = useMutating({ service: 'archivedIssues', id: issue?.id })
+  const archivingRef = useRef(false)
 
-  const wasRemoved = error?.name === 'ItemRemoved'
+  const wasRemoved = isItemRemovedError(error)
 
   if (wasRemoved || !issue) {
     return (
@@ -117,7 +103,7 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
           </div>
           <div className='detail-empty-hint'>
             {wasRemoved
-              ? 'It was deleted in another tab or by another client.'
+              ? 'It was deleted or archived in another tab or by another client.'
               : "The id doesn't exist on the server."}
           </div>
         </div>
@@ -125,11 +111,43 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
     )
   }
 
+  // Atomic multi-service transaction: create the archive record and remove the
+  // active issue in one server commit (or roll back both together on failure).
+  const archive = () => {
+    if (archiving || archivingRef.current) return
+    archivingRef.current = true
+    void figbird
+      .transaction(tx => {
+        tx.m.archivedIssues.create({
+          id: issue.id,
+          title: issue.title,
+          assigneeId: issue.assigneeId,
+          teamId: issue.teamId,
+          deletedAt: new Date().toISOString(),
+          deletionReason: 'Archived from workspace',
+        })
+        tx.m.issues.remove(issue.id)
+      })
+      .catch(() => {})
+      .finally(() => {
+        archivingRef.current = false
+      })
+    navigate('/')
+  }
+
+  // Optimistic patches settle in the background; global `EventToasts` reports
+  // any rollback via `figbird.events`.
+  const patchIssue = (patch: Partial<typeof issue>) => {
+    void m.issues.patch(issue.id, patch).catch(() => {})
+  }
+
   // The foreign key is part of the optimistic root projection. Resolve it against
   // the already-materialized reference lists as a final UI fallback while a cold
   // relational leaf is fetched.
   const assignee = issue.assignee ?? users.find(user => user.id === issue.assigneeId)
   const team = issue.team ?? teams.find(candidate => candidate.id === issue.teamId)
+  const existingLabelIds = new Set(issue.labels.map(label => label.id))
+  const availableLabels = labels.filter(label => !existingLabelIds.has(label.id))
 
   return (
     <main className='detail'>
@@ -141,7 +159,8 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
           <span className='dim'>#{issue.id}</span>
           <span className='dim'>·</span>
           <span className='dim'>priority {issue.priorityScore}</span>
-          <StatusDot active={isFetching || busy} />
+          {syncing ? <span className='sync-pill'>syncing</span> : null}
+          <StatusDot active={isFetching} />
           <Explain
             label='Route query issue graph'
             query={`defineQuery(({ id }: { id: number }) =>
@@ -150,6 +169,7 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
     .related('creator')
     .related('assignee')
     .related('team')
+    .related('issueLabels')
     .related('labels')) // two-hop via issueLabels
 
 // one declaration drives navigation prepare
@@ -164,26 +184,98 @@ queries: ({ params }) => [
             One <code>.get(id)</code> query assembles the whole graph — issue, people, team, labels
             — from per-service caches. The router uses the same query declaration for navigation and
             row-hover prefetch, so warm visits render synchronously inside the issue-keyed Suspense
-            boundary. The relation leaves stay live: Reassign patches the foreign key and figbird
-            fetches and swaps in the new assignee; a teammate's edits merge from socket events.
+            boundary. Creating or removing a row in <code>issueLabels</code> flows live through the
+            two-hop <code>labels</code> relation; removing the issue in another tab surfaces{' '}
+            <code>isItemRemovedError(error)</code>.
           </Explain>
         </div>
         <EditableTitle issueId={issue.id} title={issue.title} />
-        <div className='detail-meta'>
-          {issue.creator?.name ?? 'unknown'} <span className='dim'>→</span>{' '}
-          {assignee?.name ?? 'unassigned'}
-          {' · '}
-          {team?.name ?? 'no team'}
+        <div className='detail-meta detail-pickers'>
+          <span className='detail-creator'>
+            {issue.creator?.avatar ?? '○'} {issue.creator?.name ?? 'unknown'}
+          </span>
+          <span className='dim' aria-hidden>
+            →
+          </span>
+          <label className='inline-picker' title='Assignee (optimistic patch)'>
+            <span aria-hidden>{assignee?.avatar ?? '○'}</span>
+            <select
+              aria-label='Assignee'
+              value={issue.assigneeId}
+              onChange={e => patchIssue({ assigneeId: Number(e.target.value) })}
+            >
+              {users.map(user => (
+                <option key={user.id} value={user.id}>
+                  {user.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className='dim' aria-hidden>
+            ·
+          </span>
+          <label className='inline-picker' title='Team (optimistic patch)'>
+            <span
+              className='picker-dot'
+              style={{ background: team?.accent ?? 'var(--text-dim)' }}
+              aria-hidden
+            />
+            <select
+              aria-label='Team'
+              value={issue.teamId}
+              onChange={e => patchIssue({ teamId: Number(e.target.value) })}
+            >
+              {teams.map(candidate => (
+                <option key={candidate.id} value={candidate.id}>
+                  {candidate.name}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
-        {issue.labels.length > 0 ? (
-          <div className='label-row'>
-            {issue.labels.map(label => (
+        <div className='label-row'>
+          {issue.labels.map(label => {
+            const link = issue.issueLabels.find(row => row.labelId === label.id)
+            return (
               <span key={label.id} className={`label ${label.tone}`}>
                 {label.name}
+                {link ? (
+                  <button
+                    type='button'
+                    className='label-remove'
+                    onClick={() => void m.issueLabels.remove(link.id).catch(() => {})}
+                    aria-label={`Remove ${label.name} label`}
+                    title={`Remove ${label.name}`}
+                  >
+                    ×
+                  </button>
+                ) : null}
               </span>
-            ))}
-          </div>
-        ) : null}
+            )
+          })}
+          {availableLabels.length > 0 ? (
+            <select
+              className='label-add-select'
+              aria-label='Add label'
+              value=''
+              onChange={e => {
+                const labelId = Number(e.target.value)
+                if (Number.isFinite(labelId) && labelId > 0) {
+                  void m.issueLabels
+                    .create({ id: nextClientId(), issueId: issue.id, labelId })
+                    .catch(() => {})
+                }
+              }}
+            >
+              <option value=''>+ label</option>
+              {availableLabels.map(label => (
+                <option key={label.id} value={label.id}>
+                  {label.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
+        </div>
       </header>
 
       <EditableDescription issueId={issue.id} description={issue.description} />
@@ -191,73 +283,75 @@ queries: ({ params }) => [
       <TasksPanel key={issue.id} issueId={issue.id} users={users} />
 
       <div className='action-toolbar'>
-        <button className='link' onClick={() => void reassign.run()} disabled={busy}>
-          {reassign.pending ? 'Reassigning…' : 'Reassign'}
+        <button
+          className='link'
+          onClick={() => patchIssue({ priorityScore: Math.min(99, issue.priorityScore + 12) })}
+        >
+          Boost +12
         </button>
         <Sep />
-        <button className='link' onClick={() => void moveTeam.run()} disabled={busy}>
-          {moveTeam.pending ? 'Moving…' : 'Move team'}
+        <button
+          className='link'
+          onClick={() => patchIssue({ status: issue.status === 'open' ? 'closed' : 'open' })}
+        >
+          {issue.status === 'open' ? 'Close' : 'Reopen'}
         </button>
         <Sep />
-        <button className='link' onClick={() => void boost.run()} disabled={busy}>
-          {boost.pending ? 'Boosting…' : 'Boost'}
-        </button>
-        <Sep />
-        <button className='link' onClick={() => void toggleStatus.run()} disabled={busy}>
-          {toggleStatus.pending ? 'Updating…' : issue.status === 'open' ? 'Close' : 'Reopen'}
-        </button>
-        <Sep />
-        <button className='link' onClick={() => void addLabel.run()} disabled={busy}>
-          {addLabel.pending ? 'Adding…' : 'Add label'}
+        <button className='link' onClick={archive} disabled={archiving}>
+          {archiving ? 'Archiving…' : 'Archive'}
         </button>
         <Sep />
         <button
           className='link danger'
           onClick={() => {
-            if (window.confirm('Delete this issue?')) void remove.run()
+            if (window.confirm('Permanently delete this issue?')) void remove.run()
           }}
-          disabled={busy}
+          disabled={remove.pending}
         >
           {remove.pending ? 'Deleting…' : 'Delete'}
         </button>
         <span className='spacer' />
         <Explain
-          label='Per-action state, per-entity busy'
-          query={`// writes are optimistic by default —
-// no flags, no handle setup:
-const close = useAction('close', () =>
-  m.issues.patch(issue.id, { status: 'closed' }))
+          label='Serialized optimistic writes, transactions & confirmed'
+          query={`// optimistic writes call m directly — writes to one
+// record serialize and rebase automatically:
+m.issues.patch(issue.id, { priorityScore: next })
 
-// (surfaces that must wait for the ack
-// use m.issues.confirmed.patch(...))
+// Archive moves across two services atomically:
+figbird.transaction(tx => {
+  tx.m.archivedIssues.create({ id: issue.id, … })
+  tx.m.issues.remove(issue.id)
+})
 
-// toolbar-wide disable — true while ANY
-// mutation touches this issue, from any
-// screen or non-React code:
-const busy = useMutating({
+// Delete opts into confirmed + useAction for pending UI:
+const remove = useAction('delete', async () => {
+  await m.issues.confirmed.remove(issue.id)
+  navigate('/')
+})
+
+// cross-surface indicator (also shown on IssueList):
+const syncing = useMutating({
   service: 'issues', id: issue.id })`}
         >
-          Every button is its own <code>useAction</code> — pending state has the identity of the
-          hook call site, so there's no shared status slot and no hand-rolled "which action is
-          loading" machine. The action names label the <code>action:*</code> events in the dev-tools
-          log. The toolbar-wide disable is <code>useMutating</code>, backed by figbird's synchronous
-          mutation tracker: it reports in-flight writes to this issue from anywhere, even components
-          that mounted mid-mutation. A failed action (arm "Fail next mutation") lands in that
-          button's <code>error</code> and rolls back the optimistic change.
+          Fire-and-forget optimistic writes call <code>m</code> directly with no hook setup — writes
+          to the same record serialize on a per-record lane and rebase over server responses and
+          failures, so there is no need to lock the toolbar. Try switching latency to{' '}
+          <strong>slow</strong> and rapid-clicking <strong>Boost +12</strong> or changing Assignee
+          and Status in quick succession. <strong>Archive</strong> runs an atomic two-service{' '}
+          <code>figbird.transaction()</code>, while <strong>Delete</strong> uses{' '}
+          <code>m.issues.confirmed.remove()</code> with <code>useAction</code> to hold its pending
+          state until the server confirms.
         </Explain>
         <button className='link' onClick={refetch} disabled={isFetching}>
           Refetch
         </button>
       </div>
-      {reassign.error || moveTeam.error || boost.error || toggleStatus.error || addLabel.error ? (
-        <div className='inline-error'>
-          {
-            (reassign.error ??
-              moveTeam.error ??
-              boost.error ??
-              toggleStatus.error ??
-              addLabel.error)!.message
-          }
+      {remove.error ? (
+        <div className='inline-error detail-error'>
+          {remove.error.message}{' '}
+          <button type='button' className='link' onClick={remove.reset}>
+            Dismiss
+          </button>
         </div>
       ) : null}
 

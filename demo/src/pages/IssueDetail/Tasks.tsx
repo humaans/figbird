@@ -9,7 +9,7 @@
 
 import { useState, type ChangeEvent, type KeyboardEvent } from 'react'
 import { defineMutationQueue, type MutationQueueConfig } from 'figbird'
-import { useMutationQueue, useQuery, type Task, type User } from '../../figbird'
+import { nextClientId, useMutationQueue, useQuery, type Task, type User } from '../../figbird'
 import { Explain } from '../../components/Explain'
 import { issueTasksQuery } from './queries'
 
@@ -33,20 +33,13 @@ const taskQueueConfig: MutationQueueConfig = {
 
 const issueTaskQueue = defineMutationQueue(taskQueueConfig)
 
-let lastClientTaskId = 0
-
-function nextClientTaskId(): number {
-  lastClientTaskId = Math.max(Date.now(), lastClientTaskId + 1)
-  return lastClientTaskId
-}
-
 export function TasksPanel({ issueId, users }: { issueId: number; users: User[] }) {
   const tasks = useQuery(issueTasksQuery({ id: issueId }))
   const queue = useMutationQueue(issueTaskQueue, `issue:${issueId}:tasks`)
   const [focusTaskId, setFocusTaskId] = useState<number | null>(null)
 
   const createTask = (after?: Task) => {
-    const id = nextClientTaskId()
+    const id = nextClientId()
     let position = (tasks.at(-1)?.position ?? 0) + 1
     if (after) {
       const afterIndex = tasks.findIndex(task => task.id === after.id)

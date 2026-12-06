@@ -1,16 +1,21 @@
 /**
- * Threaded comments — the local-exact realtime lesson.
+ * Threaded comments — local-exact realtime + multi-level nested relations.
  *
  * The comments query is deliberately unwindowed, so figbird classifies it
- * local-exact: new comments and replies (yours or a teammate's) merge into the
- * thread straight from the socket event, no refetch. Threading (one level of
- * nesting, Linear-style) is assembled in the component.
+ * local-exact: new comments, replies, and reactions (yours or a teammate's)
+ * merge straight from the socket event, no refetch. Reactions nest
+ * `.related('user')`, resolved from the materialized users cache with zero
+ * extra roundtrips.
  */
 
 import { useMemo, useState } from 'react'
+import { useCurrentUserId } from '../../currentUser'
 import {
+  nextClientId,
+  q,
   useAction,
   useMutations,
+  useQuery,
   useQueryResult,
   type Comment,
   type Reaction,
@@ -20,12 +25,15 @@ import { Explain } from '../../components/Explain'
 import { StatusDot } from '../../components/ui'
 import { issueCommentsQuery } from './queries'
 
-// The demo has no auth — everything you do, you do as Alice.
-const CURRENT_USER_ID = 1
+const QUICK_EMOJIS = ['👍', '🚀', '🔥', '👀'] as const
+
+type ReactionWithUser = Reaction & {
+  user: User | null
+}
 
 type CommentWithRelations = Comment & {
   author: User | null
-  reactions: Reaction[]
+  reactions: ReactionWithUser[]
 }
 
 interface CommentThread {
@@ -33,26 +41,21 @@ interface CommentThread {
   replies: CommentWithRelations[]
 }
 
+interface ReactionGroup {
+  emoji: string
+  count: number
+  names: string[]
+  myReactionId: number | null
+}
+
 export function CommentsPanel({ issueId }: { issueId: number }) {
   const { data: comments, isFetching } = useQueryResult(issueCommentsQuery({ id: issueId }))
+  const users = useQuery(q.users)
+  const currentUserId = useCurrentUserId()
+  const currentUser = users.find(u => u.id === currentUserId)
   const [replyTo, setReplyTo] = useState<number | null>(null)
 
-  const threads = useMemo<CommentThread[]>(() => {
-    const repliesByParent = new Map<number, CommentWithRelations[]>()
-    for (const comment of comments) {
-      if (comment.parentId == null) continue
-      const list = repliesByParent.get(comment.parentId) ?? []
-      list.push(comment)
-      repliesByParent.set(comment.parentId, list)
-    }
-    for (const list of repliesByParent.values()) {
-      list.sort((a, b) => a.id - b.id)
-    }
-    return comments
-      .filter(comment => comment.parentId == null)
-      .sort((a, b) => a.id - b.id)
-      .map(root => ({ root, replies: repliesByParent.get(root.id) ?? [] }))
-  }, [comments])
+  const threads = useMemo(() => buildThreads(comments), [comments])
 
   return (
     <section className='comments'>
@@ -61,12 +64,12 @@ export function CommentsPanel({ issueId }: { issueId: number }) {
         <span className='count'>{comments.length}</span>
         <StatusDot active={isFetching} />
         <Explain
-          label='Prepared, live thread'
+          label='Prepared, live nested thread'
           query={`defineQuery(({ id }: { id: number }) =>
   q.comments
     .where({ issueId: id })
     .related('author')
-    .related('reactions'))
+    .related('reactions', r => r.related('user')))
 
 // fired by the route, in parallel with
 // this screen's lazy chunk:
@@ -74,8 +77,9 @@ prepare(issueCommentsQuery({ id }))`}
         >
           The route warmed this exact query before the screen's code even downloaded, so the thread
           usually renders without a fallback. It's deliberately unwindowed — figbird classifies it{' '}
-          <em>local-exact</em>, so new comments and replies (yours or a teammate's) merge straight
-          from the socket event, no refetch. Threading is assembled in the component.
+          <em>local-exact</em>, so new comments, replies, and reactions merge straight from the
+          socket event with no refetch. Reactions nest <code>.related('user')</code> to show real
+          names from the preloaded users cache at zero network cost.
         </Explain>
       </header>
       {threads.length === 0 ? (
@@ -86,12 +90,12 @@ prepare(issueCommentsQuery({ id }))`}
         <ul className='comment-list'>
           {threads.map(thread => (
             <li key={thread.root.id} className='comment-thread'>
-              <CommentCard comment={thread.root} />
+              <CommentCard comment={thread.root} currentUserId={currentUserId} />
               {thread.replies.length > 0 ? (
                 <ul className='comment-replies'>
                   {thread.replies.map(reply => (
                     <li key={reply.id}>
-                      <CommentCard comment={reply} />
+                      <CommentCard comment={reply} currentUserId={currentUserId} />
                     </li>
                   ))}
                 </ul>
@@ -101,7 +105,8 @@ prepare(issueCommentsQuery({ id }))`}
                   <CommentComposer
                     issueId={issueId}
                     parentId={thread.root.id}
-                    placeholder='Reply…'
+                    authorId={currentUserId}
+                    placeholder={`Reply as ${currentUser?.name ?? 'you'}…`}
                     autoFocus
                     onDone={() => setReplyTo(null)}
                   />
@@ -115,27 +120,81 @@ prepare(issueCommentsQuery({ id }))`}
           ))}
         </ul>
       )}
-      <CommentComposer issueId={issueId} parentId={null} placeholder='Comment as Alice…' />
+      <CommentComposer
+        issueId={issueId}
+        parentId={null}
+        authorId={currentUserId}
+        placeholder={`Comment as ${currentUser?.name ?? 'you'}…`}
+      />
     </section>
   )
 }
 
-function CommentCard({ comment }: { comment: CommentWithRelations }) {
+function CommentCard({
+  comment,
+  currentUserId,
+}: {
+  comment: CommentWithRelations
+  currentUserId: number
+}) {
+  const m = useMutations()
+
+  const toggleReaction = (emoji: string, myReactionId: number | null) => {
+    const write =
+      myReactionId != null
+        ? m.reactions.remove(myReactionId)
+        : m.reactions.create({
+            id: nextClientId(),
+            commentId: comment.id,
+            userId: currentUserId,
+            emoji,
+            createdAt: new Date().toISOString(),
+          })
+    void write.catch(() => {})
+  }
+
+  const groups = useMemo(
+    () => groupReactions(comment.reactions, currentUserId),
+    [comment.reactions, currentUserId],
+  )
+  const existingEmojis = new Set(groups.map(g => g.emoji))
+  const addableEmojis = QUICK_EMOJIS.filter(emoji => !existingEmojis.has(emoji))
+
   return (
     <div className='comment'>
       <span className='comment-avatar'>{comment.author?.avatar ?? '○'}</span>
       <div className='comment-body-wrap'>
         <div className='comment-author'>{comment.author?.name ?? 'unknown'}</div>
         <div className='comment-body'>{comment.body}</div>
-        {comment.reactions.length > 0 ? (
-          <div className='reactions'>
-            {comment.reactions.map(reaction => (
-              <span key={reaction.id} className='reaction' title={`user ${reaction.userId}`}>
-                {reaction.emoji}
-              </span>
-            ))}
-          </div>
-        ) : null}
+        <div className='reactions'>
+          {groups.map(group => (
+            <button
+              key={group.emoji}
+              type='button'
+              className={`reaction${group.myReactionId != null ? ' mine' : ''}`}
+              title={`${group.names.join(', ')} — click to ${group.myReactionId != null ? 'remove' : 'add'}`}
+              onClick={() => toggleReaction(group.emoji, group.myReactionId)}
+            >
+              <span>{group.emoji}</span>
+              {group.count > 1 ? <span className='reaction-count'>{group.count}</span> : null}
+            </button>
+          ))}
+          {addableEmojis.length > 0 ? (
+            <span className='reaction-quick'>
+              {addableEmojis.map(emoji => (
+                <button
+                  key={emoji}
+                  type='button'
+                  className='reaction reaction-add'
+                  title={`React with ${emoji}`}
+                  onClick={() => toggleReaction(emoji, null)}
+                >
+                  {emoji}
+                </button>
+              ))}
+            </span>
+          ) : null}
+        </div>
       </div>
     </div>
   )
@@ -145,20 +204,18 @@ function CommentCard({ comment }: { comment: CommentWithRelations }) {
  * Comment composer. Creates are optimistic by default, and optimistic creates
  * carry a client-generated id — the comment's identity is real from the first
  * frame, so the server's realtime echo dedupes by id instead of duplicating.
- * (The demo mints numeric ids to match its seed data; real apps use
- * crypto.randomUUID().) The submit action carries the composer's pending/error
- * state; a rolled-back comment surfaces its failure right here instead of
- * vanishing silently.
  */
 function CommentComposer({
   issueId,
   parentId,
+  authorId,
   placeholder,
   autoFocus = false,
   onDone,
 }: {
   issueId: number
   parentId: number | null
+  authorId: number
   placeholder: string
   autoFocus?: boolean
   onDone?: () => void
@@ -168,11 +225,12 @@ function CommentComposer({
 
   const post = useAction('comment', (text: string) =>
     m.comments.create({
-      id: Date.now(),
+      id: nextClientId(),
       issueId,
-      authorId: CURRENT_USER_ID,
+      authorId,
       parentId,
       body: text,
+      createdAt: new Date().toISOString(),
     }),
   )
 
@@ -217,4 +275,44 @@ function CommentComposer({
       </div>
     </form>
   )
+}
+
+function compareComments(a: CommentWithRelations, b: CommentWithRelations): number {
+  return a.createdAt.localeCompare(b.createdAt) || a.id - b.id
+}
+
+function buildThreads(comments: readonly CommentWithRelations[]): CommentThread[] {
+  const repliesByParent = new Map<number, CommentWithRelations[]>()
+  for (const comment of comments) {
+    if (comment.parentId == null) continue
+    const list = repliesByParent.get(comment.parentId) ?? []
+    list.push(comment)
+    repliesByParent.set(comment.parentId, list)
+  }
+  for (const list of repliesByParent.values()) {
+    list.sort(compareComments)
+  }
+  return comments
+    .filter(comment => comment.parentId == null)
+    .sort(compareComments)
+    .map(root => ({ root, replies: repliesByParent.get(root.id) ?? [] }))
+}
+
+function groupReactions(
+  reactions: readonly ReactionWithUser[],
+  currentUserId: number,
+): ReactionGroup[] {
+  const byEmoji = new Map<string, ReactionGroup>()
+  for (const reaction of reactions) {
+    let group = byEmoji.get(reaction.emoji)
+    if (!group) {
+      group = { emoji: reaction.emoji, count: 0, names: [], myReactionId: null }
+      byEmoji.set(reaction.emoji, group)
+    }
+    group.count++
+    const name = reaction.user?.name ?? `user ${reaction.userId}`
+    if (!group.names.includes(name)) group.names.push(name)
+    if (reaction.userId === currentUserId) group.myReactionId = reaction.id
+  }
+  return [...byEmoji.values()]
 }

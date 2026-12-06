@@ -2,7 +2,14 @@
  * Figbird schema + client instance shared by every component in the demo.
  */
 
-import { Figbird, FeathersAdapter, createHooks, createSchema, service } from 'figbird'
+import {
+  Figbird,
+  FeathersAdapter,
+  createHooks,
+  createSchema,
+  feathersTransactions,
+  service,
+} from 'figbird'
 import { feathers } from '@feathersjs/feathers'
 import socketio from '@feathersjs/socketio-client'
 import { io } from 'socket.io-client'
@@ -58,6 +65,7 @@ export interface Comment {
   /** Single-level threading: replies point at a root comment, never at a reply. */
   parentId: number | null
   body: string
+  createdAt: string
 }
 export interface Label {
   id: number
@@ -82,6 +90,7 @@ export interface Reaction {
   commentId: number
   userId: number
   emoji: string
+  createdAt: string
 }
 
 // ----- Schema wiring -----
@@ -172,13 +181,39 @@ export const socket = io(demoServerUrl, {
 export const feathersClient = feathers()
 feathersClient.configure(socketio(socket))
 
-const adapter = new FeathersAdapter(feathersClient as never)
+const adapter = new FeathersAdapter(feathersClient as never, {
+  // Opt-in atomic multi-service transactions via the demo server's `api/transactions` endpoint.
+  transactions: feathersTransactions(),
+  // Teach the client our custom `$priorityBand` operator so queries using it stay
+  // realtime-mergeable instead of falling back to server-authoritative refetches.
+  operators: {
+    $priorityBand: {
+      byService: {
+        issues: band => item => {
+          const score = (item as Issue).priorityScore
+          if (band === 'high') return score >= 70
+          if (band === 'normal') return score < 70
+          return true
+        },
+      },
+    },
+  },
+})
 
 export const figbird = new Figbird({ schema, adapter })
+
+// Monotonic client-generated numeric id helper (matches the demo's numeric seed ids;
+// real apps typically use `crypto.randomUUID()` or NanoID).
+let lastClientId = 0
+export function nextClientId(): number {
+  lastClientId = Math.max(Date.now(), lastClientId + 1)
+  return lastClientId
+}
 
 // Pure, schema-bound React API. FigbirdProvider supplies the runtime instance;
 // useMutations returns its typed write proxy inside components.
 export const {
+  useFigbird,
   useQuery,
   useQueryResult,
   useWindowQuery,
