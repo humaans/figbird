@@ -1,5 +1,27 @@
 # Figbird Changelog
 
+## 0.25.0
+
+- Custom service queries: declare non-CRUD read methods with
+  `service<T>().queries({ name: query<F>() })` and read them through `q.<service>.<method>(...)`
+  using the existing query hooks, `prepare`/`prefetch`, and DevTools. Adapters can implement
+  `call()` (falling back to `mutate()`).
+- Support `.server()` on `.get()` queries so get endpoints with server-only params or computed
+  fields refetch on realtime updates for that record instead of matching those params locally.
+- Fix Suspense and ErrorBoundary recovery edge cases: large Suspense trees commit cleanly,
+  ErrorBoundary retries recover even when another reader or `prepare()` holds the failed query,
+  and warm remounts stay synchronous without skipping `staleTime` checks.
+- Finds truncated by a server's default page limit now stay capped at that page size across
+  realtime updates instead of growing past it.
+- Ignore `undefined` values in query filters and `$sort` (and empty `$or`/`$and` clauses)
+  instead of breaking local matching or sorting.
+- Fix realtime updates for relational filters across nested, self-referential, and junction
+  relations.
+- A failed optimistic write no longer reverts a realtime update that arrived just before it
+  when event batching is enabled.
+- **Type change:** Services without declared custom `methods` now resolve `ServiceMethods` to
+  `Record<never, never>` instead of `Record<string, never>`, tightening property checks on `m`.
+
 ## 0.24.2
 
 - An older realtime `created` event no longer overwrites a newer copy of the same row.
