@@ -15,6 +15,7 @@
  *   removal holds its pending label and waits for the server ack.
  */
 
+import { useRef } from 'react'
 import { isItemRemovedError } from 'figbird'
 import { useNavigate, useRoute } from 'react-space-router'
 import {
@@ -88,6 +89,8 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
   // (from this screen, the list, or a transaction). Shown as a non-blocking
   // syncing pill here and mirrored on the matching row in IssueList.
   const syncing = useMutating({ service: 'issues', id: issue?.id })
+  const archiving = useMutating({ service: 'archivedIssues', id: issue?.id })
+  const archivingRef = useRef(false)
 
   const wasRemoved = isItemRemovedError(error)
 
@@ -111,6 +114,8 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
   // Atomic multi-service transaction: create the archive record and remove the
   // active issue in one server commit (or roll back both together on failure).
   const archive = () => {
+    if (archiving || archivingRef.current) return
+    archivingRef.current = true
     void figbird
       .transaction(tx => {
         tx.m.archivedIssues.create({
@@ -124,6 +129,9 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
         tx.m.issues.remove(issue.id)
       })
       .catch(() => {})
+      .finally(() => {
+        archivingRef.current = false
+      })
     navigate('/')
   }
 
@@ -289,8 +297,8 @@ queries: ({ params }) => [
           {issue.status === 'open' ? 'Close' : 'Reopen'}
         </button>
         <Sep />
-        <button className='link' onClick={archive}>
-          Archive
+        <button className='link' onClick={archive} disabled={archiving}>
+          {archiving ? 'Archiving…' : 'Archive'}
         </button>
         <Sep />
         <button

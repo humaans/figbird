@@ -136,6 +136,9 @@ function ArchiveWindow({
     maxPages: 5,
   })
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  // Guard against same-frame double-clicks before React disables the row button
+  // via `useMutating`, and against a second click while the window reconciles.
+  const restoringRef = useRef<Map<number, string>>(new Map())
 
   // oxlint-disable-next-line react/incompatible-library -- This component opts out of compilation because the virtualizer exposes mutable methods.
   const virtualizer = useVirtualizer({
@@ -172,6 +175,8 @@ function ArchiveWindow({
   // Atomic two-service restore: recreate the active issue (keeping its id so its
   // issueLabels junction rows stay attached) and remove the archive row together.
   const restoreRow = (row: ArchiveRow) => {
+    if (restoringRef.current.get(row.id) === row.deletedAt) return
+    restoringRef.current.set(row.id, row.deletedAt)
     void figbird
       .transaction(tx => {
         tx.m.issues.create({
@@ -189,7 +194,10 @@ function ArchiveWindow({
         tx.m.archivedIssues.remove(row.id)
       })
       .catch(() => {
-        // Global `figbird.events` toast reports transaction failures and rollbacks.
+        // Release the guard on failure so the user can retry after rollback.
+        if (restoringRef.current.get(row.id) === row.deletedAt) {
+          restoringRef.current.delete(row.id)
+        }
       })
   }
 
