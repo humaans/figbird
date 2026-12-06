@@ -19,6 +19,7 @@ interface CustomQueryHost<T> {
   onActive(): void
   onIdle(): void
   onSettled(): void
+  onLeaseExpired(): void
   onAbandoned(): void
 }
 
@@ -94,6 +95,7 @@ export class CustomQueryRef<T> {
     if (
       this.#state.status === 'idle' ||
       this.#invalidated ||
+      (this.#state.status === 'success' && this.#state.error !== null && !this.#pending) ||
       (freshness.kind === 'check' &&
         !isWithinStaleTime(this.#fetchedAt, freshness.staleTime, this.#host.clock.now()))
     ) {
@@ -106,8 +108,22 @@ export class CustomQueryRef<T> {
       if (this.#disposed) return
       this.#lifetime.release(fn)
       this.#lifetime.scheduleCleanup(
-        () => !this.#pending,
-        () => this.#host.onIdle(),
+        () => {
+          if (this.#pending) {
+            // A render is suspended on this read; hand it over so settling keeps the lease.
+            if (this.#lifetime.awaited) {
+              this.#lifetime.handoffToAwaitingRender(() => this.#host.onLeaseExpired())
+            }
+            return false
+          }
+          return true
+        },
+        () => {
+          // Don't idle-retain a failed read: there is no cached value to reuse, and a
+          // later Suspense mount would throw the stale error without fetching.
+          if (this.#state.status === 'error') this.#host.onAbandoned()
+          else this.#host.onIdle()
+        },
       )
       this.#host.onChange()
     }
@@ -132,7 +148,7 @@ export class CustomQueryRef<T> {
   /** Service-wide invalidation starts active queries and marks retained results stale. */
   invalidate(): void {
     this.#invalidated = true
-    if (this.#lifetime.owners.size > 0 || this.#pending) this.refetch()
+    if (this.#lifetime.owned || this.#pending) this.refetch()
   }
 
   suspensePromise(): Promise<void> {
@@ -159,7 +175,7 @@ export class CustomQueryRef<T> {
       else this.#lifetime.releaseFailedRead(stillFailed, abandon)
       return
     }
-    if (!this.#lifetime.owned && !this.#pending)
+    if (this.#lifetime.canAbandon() && !this.#pending)
       this.#lifetime.scheduleCleanup(
         () => !this.#pending,
         () => this.#host.onAbandoned(),
@@ -172,9 +188,8 @@ export class CustomQueryRef<T> {
 
   canEvictAbandonedRead(): boolean {
     return (
-      !this.#lifetime.leased &&
+      this.#lifetime.canEvict() &&
       (!this.#adopted || this.#state.status === 'error') &&
-      !this.#lifetime.owned &&
       !this.#pending
     )
   }
@@ -214,7 +229,9 @@ export class CustomQueryRef<T> {
         this.#state.status === 'success'
           ? Array.isArray(this.#state.data)
             ? this.#state.data.length
-            : 1
+            : this.#state.data == null
+              ? 0
+              : 1
           : 0,
       fetchedAt: this.#fetchedAt,
       prepareCount: [...this.#lifetime.owners.values()].filter(owner => owner.source === 'prepare')
@@ -318,9 +335,17 @@ export class CustomQueryRef<T> {
     }
     this.#settle()
     this.#notify()
-    if (this.#lifetime.owners.size === 0) {
-      if (this.#adopted) this.#host.onIdle()
-      else this.#host.onSettled()
+    if (!this.#lifetime.owned) {
+      if (this.#state.status === 'error') {
+        if (this.#lifetime.leased || this.#lifetime.awaited) this.#host.onSettled()
+        else this.#host.onAbandoned()
+      } else if (this.#adopted) {
+        // Retention postpones expiry while renderReadRetained is true, so handed-off
+        // results stay alive for their lease and expire cleanly if the render abandons.
+        this.#host.onIdle()
+      } else {
+        this.#host.onSettled()
+      }
     }
   }
 
