@@ -112,7 +112,13 @@ export class CustomQueryRef<T> {
           if (this.#pending) {
             // A render is suspended on this read; hand it over so settling keeps the lease.
             if (this.#lifetime.awaited) {
-              this.#lifetime.handoffToAwaitingRender(() => this.#host.onLeaseExpired())
+              this.#lifetime.handoffToAwaitingRender(() => {
+                if (!this.#lifetime.owned && !this.#pending && this.#state.status === 'error') {
+                  this.#host.onAbandoned()
+                } else {
+                  this.#host.onLeaseExpired()
+                }
+              })
             }
             return false
           }
@@ -177,7 +183,9 @@ export class CustomQueryRef<T> {
         this.coldReadGroup.observed = true
         this.#lifetime.failedReadObserved(stillFailed, abandon)
       } else if (this.coldReadGroup.observed) {
-        this.#lifetime.releaseFailedRead(stillFailed, abandon)
+        // Another member of this parallel group already threw to the boundary, so arm a
+        // retry (if held) or abandon (if unowned) so the boundary reset retries this too.
+        this.#lifetime.failedReadObserved(stillFailed, abandon)
       }
       return
     }
@@ -189,7 +197,13 @@ export class CustomQueryRef<T> {
   }
 
   retainRenderRead(onExpire: () => void): void {
-    this.#lifetime.retainRenderRead(onExpire)
+    this.#lifetime.retainRenderRead(() => {
+      if (!this.#lifetime.owned && !this.#pending && this.#state.status === 'error') {
+        this.#host.onAbandoned()
+      } else {
+        onExpire()
+      }
+    })
   }
 
   canEvictAbandonedRead(): boolean {

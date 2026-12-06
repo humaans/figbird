@@ -1436,7 +1436,9 @@ export class RelationalQueryRef<
         this.#coldReadGroup.observed = true
         this.#lifetime.failedReadObserved(stillFailed, abandon)
       } else if (this.#coldReadGroup.observed) {
-        this.#lifetime.releaseFailedRead(stillFailed, abandon)
+        // Another member of this parallel group already threw to the boundary, so arm a
+        // retry (if held) or abandon (if unowned) so the boundary reset retries this too.
+        this.#lifetime.failedReadObserved(stillFailed, abandon)
       }
       return
     }
