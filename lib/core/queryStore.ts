@@ -1186,9 +1186,8 @@ export class QueryStore<
       const service = this.#state.get(trace.serviceName)
       if (service && service.queries.size === 0) {
         this.#pruneService(trace.serviceName)
-      } else {
-        this.#trimUnreferencedEntities(trace.serviceName)
       }
+      this.#trimUnreferencedEntities(trace.serviceName)
     }
   }
 

@@ -799,3 +799,28 @@ test('window query: cursor pager lifts stale terminal cap when a non-zero done p
   firstRead.unsubscribe()
   expandedRead.unsubscribe()
 })
+
+test('window query: empty cursor window lifts terminal cap when rows appear', async t => {
+  const app = createCursorWindowApp([], { omitTotal: true })
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 5,
+  })
+  const emptyRead = readSettledWindow(ref, { start: 0, end: 5 })
+  const emptyState = await emptyRead.promise
+  t.is(emptyState.status, 'success')
+  t.is(emptyState.total, 0)
+  t.is(emptyState.data.size, 0)
+
+  // Rows arrive on a formerly empty cursor list without server totals.
+  app.replaceRows(makeRows(5))
+  ref.refetch()
+  const grownRead = readSettledWindow(ref, { start: 0, end: 5 })
+  const grownState = await grownRead.promise
+  t.is(grownState.status, 'success')
+  t.is(grownState.total, 5)
+  t.is(grownState.data.get(4)?.id, 5)
+  emptyRead.unsubscribe()
+  grownRead.unsubscribe()
+})

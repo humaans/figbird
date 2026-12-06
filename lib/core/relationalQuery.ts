@@ -879,12 +879,13 @@ export class RelationalQueryRef<
               subscribe: (fn: (event: ProcessedCacheEvent) => void) =>
                 this.#host.queryStore.subscribeToProcessedEvents(event => {
                   if (event.serviceName !== serviceName) return
-                  // Ignore fetch-discovered rows (cold fetch / loadMore) unless they came
-                  // from a complete-set removal; otherwise loading a page self-reconciles.
+                  // Ignore newly fetch-discovered rows (cold fetch / loadMore); otherwise
+                  // loading a page self-reconciles. Fetch updates/removals still flow through
+                  // so sort or membership changes reconcile the cursor prefix.
                   if (
                     event.mode === 'server' &&
                     event.source === 'fetch' &&
-                    event.type !== 'removed'
+                    event.type === 'created'
                   ) {
                     return
                   }

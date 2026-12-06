@@ -305,6 +305,8 @@ export class WindowQueryRef<
 
   refetch(): void {
     for (const page of this.#pages.values()) page.ref.refetch()
+    this.#version += 1
+    this.#snapshotCache.clear()
   }
 
   suspensePromise(rangeInput: WindowRange): Promise<void> {
