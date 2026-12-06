@@ -125,6 +125,7 @@ export {
   offsetPagination,
 } from './adapters/feathers.js'
 export type {
+  ConnectionEventsSubscriber,
   CursorPaginationOptions,
   CustomOperator,
   CustomOperatorContext,

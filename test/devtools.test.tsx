@@ -1,5 +1,12 @@
 import test from 'ava'
-import { createSchema, service, query, type FigbirdEvent } from '../lib/index.js'
+import {
+  createSchema,
+  FeathersAdapter,
+  Figbird,
+  service,
+  query,
+  type FigbirdEvent,
+} from '../lib/index.js'
 import { FigbirdEventEmitter } from '../lib/core/events.js'
 import { FigbirdDevtoolsPanel, type DevtoolsInspectionController } from '../devtools/Devtools.js'
 import {
@@ -23,7 +30,7 @@ import {
 } from '../devtools/eventModel.js'
 import { buildTimelineActivities } from '../devtools/timelineModel.js'
 import { dom, it } from './dom.js'
-import { createTestApp } from './helpers.js'
+import { createTestApp, mockFeathers } from './helpers.js'
 
 interface Note {
   id: number
@@ -1837,4 +1844,44 @@ it('extension bridge unchanged poll reports protocol 3', t => {
   t.is(first.protocol, 3)
   t.is(unchanged.protocol, 3)
   t.is(unchanged.read, null)
+})
+
+it('devtools: false opts out of registering on globalThis.__FIGBIRD_DEVTOOLS__', t => {
+  const simpleSchema = createSchema({
+    services: { items: service<{ item: { id: number } }>() },
+  })
+  const getBridge = () =>
+    (
+      globalThis as typeof globalThis & {
+        __FIGBIRD_DEVTOOLS__?: {
+          connect(): { sessionId: string; instanceCount: number } | null
+          disconnect(sessionId: string): void
+        }
+      }
+    ).__FIGBIRD_DEVTOOLS__
+
+  const countInstances = () => {
+    const session = getBridge()?.connect()
+    if (!session) return 0
+    const count = session.instanceCount
+    getBridge()?.disconnect(session.sessionId)
+    return count
+  }
+
+  const countBefore = countInstances()
+
+  const optOut = new Figbird({
+    schema: simpleSchema,
+    adapter: new FeathersAdapter(mockFeathers({ items: { data: {} } })),
+    devtools: false,
+  })
+  t.teardown(() => optOut.dispose())
+  t.is(countInstances(), countBefore)
+
+  const optIn = new Figbird({
+    schema: simpleSchema,
+    adapter: new FeathersAdapter(mockFeathers({ items: { data: {} } })),
+  })
+  t.teardown(() => optIn.dispose())
+  t.is(countInstances(), countBefore + 1)
 })

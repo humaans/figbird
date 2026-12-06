@@ -73,12 +73,13 @@ type UseMutatingForSchema<S extends Schema> = (
   filter?: Omit<UseMutatingFilter, 'service'> & { service?: ServiceNames<S> },
 ) => boolean
 
-type UseFeathersForSchema<S extends Schema> = () => TypedFeathersClient<S>
-
-/** Schema-typed defineQuery: builders must come from this schema. Name optional. */
 type DefineQueryForSchema<S extends Schema> = DefineQuery<AnyQuery<S>>
 
-export interface FigbirdHooks<S extends Schema, A extends Adapter = Adapter> {
+export interface FigbirdHooks<
+  S extends Schema,
+  A extends Adapter = Adapter,
+  TFeathersClient = TypedFeathersClient<S>,
+> {
   useGet: UseGetForSchema<S, AdapterParams<A>>
   useFind: UseFindForSchema<S, AdapterParams<A>, AdapterFindMeta<A>>
   /**
@@ -87,7 +88,7 @@ export interface FigbirdHooks<S extends Schema, A extends Adapter = Adapter> {
    * and `useMutating` for entity/service-level activity.
    */
   useMutation: UseMutationForSchema<S>
-  useFeathers: UseFeathersForSchema<S>
+  useFeathers: () => TFeathersClient
   /** Return the Figbird instance supplied by the nearest provider. */
   useFigbird: () => Figbird<S, A>
   useQuery: UseQueryHook<S>
@@ -130,9 +131,11 @@ export interface FigbirdHooks<S extends Schema, A extends Adapter = Adapter> {
  * createHooks<typeof schema, FeathersAdapter>(schema)
  * ```
  */
-export function createHooks<S extends Schema, A extends Adapter = Adapter>(
-  schema: S,
-): FigbirdHooks<S, A> {
+export function createHooks<
+  S extends Schema,
+  A extends Adapter = Adapter,
+  TFeathersClient = TypedFeathersClient<S>,
+>(schema: S): FigbirdHooks<S, A, TFeathersClient> {
   type TParams = AdapterParams<A>
   type TMeta = AdapterFindMeta<A>
 
@@ -159,13 +162,13 @@ export function createHooks<S extends Schema, A extends Adapter = Adapter>(
   function useTypedMutationQueue(definition?: MutationQueueDefinition, key?: string) {
     return useMutationQueueImpl(useBoundFigbird(), definition, key)
   }
-  function useTypedFeathers(): TypedFeathersClient<S> {
+  function useTypedFeathers(): TFeathersClient {
     const adapter = useBoundFigbird().adapter as { feathers?: FeathersClient }
     if (!adapter.feathers) {
       throw new Error('useFeathers must be used with a Feathers adapter')
     }
 
-    return adapter.feathers as unknown as TypedFeathersClient<S>
+    return adapter.feathers as unknown as TFeathersClient
   }
 
   return {

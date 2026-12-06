@@ -84,3 +84,10 @@ test('typed feathers client - service types are correctly narrowed and distinct'
   // Tasks service should include Task type
   t.true(tasksType.includes('Task'), `Tasks service type should include Task, got: ${tasksType}`)
 })
+
+test('createHooks 3rd generic types useFeathers as a custom Feathers Application', t => {
+  const clientType = getTypeAtPosition(fixturePath, 'CustomUseFeathersType')
+  const authResult = getTypeAtPosition(fixturePath, 'CustomAuthenticateResult')
+  t.is(clientType, 'CustomFeathersApp')
+  t.is(authResult, '{ accessToken: string; }')
+})

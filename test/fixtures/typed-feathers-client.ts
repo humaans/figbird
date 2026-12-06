@@ -1,4 +1,4 @@
-import { createHooks, createSchema, service } from '../../lib'
+import { createHooks, createSchema, FeathersAdapter, service } from '../../lib'
 
 // Test typed Feathers client with CRUD methods
 interface Note {
@@ -110,3 +110,45 @@ export type NotesSearchResult = Awaited<ReturnType<typeof _notesService.search>>
 // The typed client should narrow based on service name
 export type NotesServiceType = typeof _notesService
 export type TasksServiceType = typeof _tasksService
+
+// ========================================
+// Real Feathers Application assignability & custom useFeathers client generic
+// ========================================
+
+interface StrictFeathersParams {
+  query?: Record<string, unknown>
+  connection?: { id: string }
+}
+
+interface StrictFeathersService<T> {
+  get(id: string | number, params?: StrictFeathersParams): Promise<T>
+  find(
+    params?: StrictFeathersParams,
+  ): Promise<{ data: T[]; total: number; limit: number; skip: number }>
+  create(data: Partial<T>, params?: StrictFeathersParams): Promise<T>
+  update(id: string | number, data: T, params?: StrictFeathersParams): Promise<T>
+  patch(id: string | number | null, data: Partial<T>, params?: StrictFeathersParams): Promise<T>
+  remove(id: string | number | null, params?: StrictFeathersParams): Promise<T>
+  on(event: string, listener: (data: T) => void): this
+  off(event: string, listener: (data: T) => void): this
+}
+
+interface AppServices {
+  'api/notes': StrictFeathersService<Note>
+  tasks: StrictFeathersService<Task>
+}
+
+interface CustomFeathersApp {
+  service<K extends keyof AppServices>(location: K): AppServices[K]
+  authenticate(): Promise<{ accessToken: string }>
+  io: { connected: boolean }
+}
+
+declare const customApp: CustomFeathersApp
+// Directly assignable to FeathersAdapter without a proxy wrapper or cast:
+export const directAdapter = new FeathersAdapter(customApp)
+
+const customHooks = createHooks<typeof schema, FeathersAdapter, CustomFeathersApp>(schema)
+const customFeathers = customHooks.useFeathers()
+export type CustomUseFeathersType = typeof customFeathers
+export type CustomAuthenticateResult = Awaited<ReturnType<typeof customFeathers.authenticate>>
