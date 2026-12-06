@@ -84,10 +84,10 @@ offers a one-step undo. Later fetches or realtime events may overwrite the edit.
 
 ```
 lib/core/devtoolsBridge.ts  weak instance registry and inspected-page session
-lib/devtools/collector.ts   bounded query, event, timeline, and write history
-lib/devtools/timelineTraceStore.ts  Timeline-owned causal summaries independent of Events
-lib/devtools/historicalValue.ts  retained-or-evicted diagnostic value contract
-lib/devtools/Devtools.tsx   shared React panel used only by the extension
+devtools/collector.ts   bounded query, event, timeline, and write history
+devtools/timelineTraceStore.ts  Timeline-owned causal summaries independent of Events
+devtools/historicalValue.ts  retained-or-evicted diagnostic value contract
+devtools/Devtools.tsx   shared React panel used only by the extension
 extensions/src/remote.ts    polling transport that publishes decoded collector frames
 extensions/src/protocol.ts  versioned snapshot envelope and wire-to-panel decoding
 extensions/src/inspection.ts  extension-side picker lifecycle and state

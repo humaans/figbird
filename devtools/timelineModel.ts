@@ -1,5 +1,5 @@
-import type { FigbirdEvent } from '../core/events.js'
-import type { QueryGraphRef } from '../core/queryTypes.js'
+import type { FigbirdEvent } from '../lib/core/events.js'
+import type { QueryGraphRef } from '../lib/core/queryTypes.js'
 import type {
   DevtoolsSnapshot,
   QueryRecord,

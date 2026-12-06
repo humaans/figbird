@@ -1,7 +1,7 @@
 import type {
   DevtoolsInspectionController,
   DevtoolsInspectionSnapshot,
-} from '../../lib/devtools/Devtools.js'
+} from '../../devtools/Devtools.js'
 import { PICKER_KEY, PICKER_PROTOCOL, type PickerWireSnapshot } from './pickerProtocol.js'
 
 const PICKER_EXPRESSION = `globalThis[${JSON.stringify(PICKER_KEY)}]`

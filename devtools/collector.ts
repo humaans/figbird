@@ -4,9 +4,9 @@ import type {
   InspectedQuery,
   InspectedCacheService,
   InspectedRelationalQuery,
-} from '../core/figbird.js'
-import { CappedBuffer } from '../core/cappedBuffer.js'
-import { errorDetails, errorFromDetails } from '../core/errors.js'
+} from '../lib/core/figbird.js'
+import { CappedBuffer } from '../lib/core/cappedBuffer.js'
+import { errorDetails, errorFromDetails } from '../lib/core/errors.js'
 import { now } from './format.js'
 import { PayloadRetention, type PayloadHandle } from './payloadRetention.js'
 import { TimelineTraceStore, type TimelineTraceSummary } from './timelineTraceStore.js'

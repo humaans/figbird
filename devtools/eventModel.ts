@@ -1,5 +1,5 @@
 import type { DevtoolsEvent } from './collector.js'
-import { errorDetails } from '../core/errors.js'
+import { errorDetails } from '../lib/core/errors.js'
 import { compactJson, formatClock, formatMs } from './format.js'
 import type { EventQueryScope } from './model.js'
 

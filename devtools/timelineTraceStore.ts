@@ -1,4 +1,4 @@
-import type { CacheQueryEffect, TraceCause } from '../core/events.js'
+import type { CacheQueryEffect, TraceCause } from '../lib/core/events.js'
 
 export interface TimelineTraceSummary {
   traceId: number

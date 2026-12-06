@@ -1,5 +1,5 @@
-import { createCollector } from '../lib/devtools/collector.js'
-import { FigbirdDevtoolsPanel } from '../lib/devtools/Devtools.js'
+import { createCollector } from '../devtools/collector.js'
+import { FigbirdDevtoolsPanel } from '../devtools/Devtools.js'
 import { dom, it } from './dom.js'
 import { createTestApp } from './helpers.js'
 import { schema, services } from './mutation-test-helpers.js'

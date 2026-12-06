@@ -4,7 +4,7 @@ import type {
   DevtoolsConnectOptions,
   DevtoolsWireRead,
 } from '../../lib/core/devtoolsBridge.js'
-import type { RemoteCollectorFrame } from '../../lib/devtools/collector.js'
+import type { RemoteCollectorFrame } from '../../devtools/collector.js'
 import { ExtensionInspectionSession } from './inspection.js'
 import { decodeEvent, parseConnection, parseWireRead } from './protocol.js'
 

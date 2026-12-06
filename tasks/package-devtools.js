@@ -29,6 +29,7 @@ await zip(
     'extensions/manifests',
     'extensions/src',
     'extensions/version.json',
+    'devtools',
     'lib',
     'tasks/build-devtools.js',
   ],

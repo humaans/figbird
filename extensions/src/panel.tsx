@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
-import { FigbirdDevtoolsPanel } from '../../lib/devtools/Devtools.js'
-import { createRemoteCollector } from '../../lib/devtools/collector.js'
+import { FigbirdDevtoolsPanel } from '../../devtools/Devtools.js'
+import { createRemoteCollector } from '../../devtools/collector.js'
 import { PANEL_VISIBILITY_CALLBACK, type DevtoolsPanelWindow } from './panelVisibility.js'
 import { ExtensionSession } from './remote.js'
 
