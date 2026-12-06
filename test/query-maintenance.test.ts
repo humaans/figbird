@@ -81,10 +81,10 @@ test('compiled policies preserve the original rules in all 1,024 combinations', 
                 queryPolicy(maintenance),
                 {
                   classificationReasons:
-                    method === 'find'
+                    classification !== 'get'
                       ? explainQueryNode(query, {
                           server,
-                          allPages,
+                          allPages: method === 'get' || allPages,
                           localOperators: new Set(),
                           snapshot: realtime === 'disabled',
                         }).reasons

@@ -95,8 +95,56 @@ test('a server get reports an error once its row is removed', async t => {
   await waitFor(() => query.getSnapshot().error !== null, 'removal')
 
   t.like(query.getSnapshot(), {
+    status: 'success',
+    data: { ...person, reports: 2 },
     isFetching: false,
     error: { message: 'Item with id 1 not found' },
+  })
+})
+
+test('a server get reports server-flag reasons in explain and inspect', async t => {
+  const { figbird } = createApp()
+  const builder = figbird.q.people.get(1).where(serverParams).server()
+  t.like(figbird.explain(builder).nodes[0], {
+    class: 'server-authoritative',
+    reasons: [{ code: 'server-flag', detail: '.server()' }],
+  })
+
+  const query = figbird.query(builder)
+  t.teardown(query.subscribe(() => {}))
+  await waitFor(() => query.getSnapshot().status === 'success', 'server get')
+
+  t.like(figbird.inspect()[0], {
+    classification: 'server-authoritative',
+    classificationReasons: [{ code: 'server-flag', detail: '.server()' }],
+    realtimeStrategy: 'refetch',
+  })
+})
+
+test('a server get ignores events and invalidations for other rows in its service', async t => {
+  const { figbird, people } = createApp()
+  const other: Person = { id: 2, name: 'Grace', status: 'active' }
+  people.data[2] = other
+
+  const query = figbird.query(figbird.q.people.get(1).where(serverParams).server())
+  t.teardown(query.subscribe(() => {}))
+  await waitFor(() => query.getSnapshot().status === 'success', 'server get')
+
+  const afterMount = people.counts.get
+  people.emit('patched', { ...other, status: 'offboarded' })
+  people.emit('patched', { id: 2 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(people.counts.get, afterMount, 'unrelated row events and invalidations do not refetch')
+
+  // An id-only invalidation for this row's own ID does refetch.
+  people.data[1] = { ...person, name: 'Ada Updated' }
+  people.emit('patched', { id: 1 })
+  await waitFor(() => people.counts.get > afterMount, 'refetch after own invalidation')
+  await waitFor(() => !query.getSnapshot().isFetching, 'settled after invalidation')
+  t.like(query.getSnapshot(), {
+    status: 'success',
+    error: null,
+    data: { ...person, name: 'Ada Updated', reports: 2 },
   })
 })
 

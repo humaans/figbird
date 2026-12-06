@@ -122,7 +122,7 @@ export function compileQueryMaintenance({
   }
   policies.set(maintenance, {
     classificationReasons: Object.freeze(
-      (desc.method === 'find' ? explanation.reasons : []).map(reason => Object.freeze(reason)),
+      (classification !== 'get' ? explanation.reasons : []).map(reason => Object.freeze(reason)),
     ),
     responseMode,
     rowSource:
