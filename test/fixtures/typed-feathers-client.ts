@@ -133,9 +133,32 @@ interface StrictFeathersService<T> {
   off(event: string, listener: (data: T) => void): this
 }
 
+interface PartialV5Service<T> {
+  get(id: string | number, params?: StrictFeathersParams): Promise<T>
+  find(
+    params?: StrictFeathersParams,
+  ): Promise<{ data: T[]; total: number; limit: number; skip: number }>
+  create(data: Partial<T>, params?: StrictFeathersParams): Promise<T>
+  patch(id: string | number | null, data: Partial<T>, params?: StrictFeathersParams): Promise<T>
+  remove(id: string | number | null, params?: StrictFeathersParams): Promise<T>
+  on(event: string, listener: (data: T) => void): this
+  off(event: string, listener: (data: T) => void): this
+}
+
+interface AuthOnlyService {
+  create(
+    data: { strategy: string },
+    params?: StrictFeathersParams,
+  ): Promise<{ accessToken: string }>
+  remove(id: string | null, params?: StrictFeathersParams): Promise<{ accessToken: string }>
+  on(event: string, listener: (data: unknown) => void): this
+  off(event: string, listener: (data: unknown) => void): this
+}
+
 interface AppServices {
   'api/notes': StrictFeathersService<Note>
-  tasks: StrictFeathersService<Task>
+  tasks: PartialV5Service<Task>
+  authentication: AuthOnlyService
 }
 
 interface CustomFeathersApp {

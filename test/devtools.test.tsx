@@ -1847,6 +1847,7 @@ it('extension bridge unchanged poll reports protocol 3', t => {
 })
 
 it('devtools: false opts out of registering on globalThis.__FIGBIRD_DEVTOOLS__', t => {
+  dom()
   const simpleSchema = createSchema({
     services: { items: service<{ item: { id: number } }>() },
   })

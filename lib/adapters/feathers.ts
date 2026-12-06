@@ -203,17 +203,18 @@ export function offsetPagination(): FeathersOffsetPagination {
 
 /**
  * Feathers service interface accepted by `FeathersAdapter`.
- * Parameters are intentionally broad so typed `@feathersjs/feathers` services
- * and mock clients are directly assignable without a proxy wrapper.
+ * Parameters are intentionally broad and CRUD methods are optional so typed
+ * `@feathersjs/feathers` v4/v5 services (including partial-CRUD services that omit
+ * `update`, auth services, and mock clients) are directly assignable without a proxy wrapper.
  */
 /* oxlint-disable @typescript-eslint/no-explicit-any -- structural input boundary for typed Feathers services */
 export interface FeathersService {
-  get(id: any, params?: any): Promise<unknown>
-  find(params?: any): Promise<any>
-  create(data: any, params?: any): Promise<any>
-  update(id: any, data: any, params?: any): Promise<unknown>
-  patch(id: any, data: any, params?: any): Promise<any>
-  remove(id: any, params?: any): Promise<any>
+  get?(id: any, params?: any): Promise<unknown>
+  find?(params?: any): Promise<unknown>
+  create?(data: any, params?: any): Promise<unknown>
+  update?(id: any, data: any, params?: any): Promise<unknown>
+  patch?(id: any, data: any, params?: any): Promise<unknown>
+  remove?(id: any, params?: any): Promise<unknown>
   on(event: any, listener: (data: any) => void): unknown
   off(event: any, listener: (data: any) => void): unknown
 }
@@ -367,7 +368,11 @@ export function feathersTransactions({
   params,
 }: FeathersTransactionsOptions = {}): FeathersTransaction {
   return async (feathers, operations) => {
-    const result = await feathers.service(serviceName).create(
+    const service = feathers.service(serviceName)
+    if (typeof service.create !== 'function') {
+      throw new Error(`Method create not found on service ${serviceName}`)
+    }
+    const result = await service.create(
       {
         serial: true,
         calls: operations.map(operation => [
@@ -588,7 +593,11 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     resourceId: string | number,
     params?: FeathersParams<TQuery>,
   ): Promise<QueryResponse<unknown, undefined>> {
-    const res = await this.#service(serviceName).get(resourceId, params as FeathersParams)
+    const service = this.#service(serviceName)
+    if (typeof service.get !== 'function') {
+      throw new Error(`Method get not found on service ${serviceName}`)
+    }
+    const res = await service.get(resourceId, params as FeathersParams)
     // Feathers does not provide useful meta for get; return only the item
     return { data: res }
   }
@@ -597,9 +606,16 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     serviceName: string,
     params?: FeathersParams<TQuery>,
   ): Promise<QueryResponse<unknown[], FeathersFindMeta>> {
-    const res = await this.#service(serviceName).find(params as FeathersParams)
+    const service = this.#service(serviceName)
+    if (typeof service.find !== 'function') {
+      throw new Error(`Method find not found on service ${serviceName}`)
+    }
+    const res = await service.find(params as FeathersParams)
     const requested = (params?.query as Record<string, unknown> | undefined)?.$limit
-    return this.#normalizeFind(res, typeof requested === 'number' ? requested : undefined)
+    return this.#normalizeFind(
+      res as FeathersFindResult,
+      typeof requested === 'number' ? requested : undefined,
+    )
   }
 
   /**
@@ -656,10 +672,14 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
         `Cursor pagination for "${serviceName}" accepts at most ${pagination.maxPageSize} rows per page, got ${page.limit}`,
       )
     }
-    const raw = await this.#service(serviceName).find(
+    const service = this.#service(serviceName)
+    if (typeof service.find !== 'function') {
+      throw new Error(`Method find not found on service ${serviceName}`)
+    }
+    const raw = await service.find(
       this.#mergeQueryParams(params, pagination.query(page)) as FeathersParams,
     )
-    const normalized = this.#normalizeFind(raw)
+    const normalized = this.#normalizeFind(raw as FeathersFindResult)
     const pageInfo = pagination.pageInfo(raw)
     if (typeof pageInfo.hasMore !== 'boolean') {
       throw new Error(`Cursor pagination for "${serviceName}" did not return hasMore`)
@@ -842,12 +862,47 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   subscribeToConnectionEvents(handler: (event: AdapterConnectionEvent) => void): () => void {
-    if (this.#connectionEvents) {
-      return this.#connectionEvents(handler, nextHandler =>
-        this.#defaultSubscribeToConnectionEvents(nextHandler),
-      )
+    if (!this.#connectionEvents) {
+      return this.#defaultSubscribeToConnectionEvents(handler)
     }
-    return this.#defaultSubscribeToConnectionEvents(handler)
+    let active = true
+    const defaultUnsubs = new Set<() => void>()
+    const cleanupDefaults = () => {
+      for (const unsub of defaultUnsubs) unsub()
+      defaultUnsubs.clear()
+    }
+    const safeHandler = (event: AdapterConnectionEvent) => {
+      if (active) handler(event)
+    }
+    const defaultSubscribe = (nextHandler: (event: AdapterConnectionEvent) => void) => {
+      if (!active) return () => {}
+      const unsub = this.#defaultSubscribeToConnectionEvents(event => {
+        if (active) nextHandler(event)
+      })
+      const wrapped = () => {
+        if (!defaultUnsubs.delete(wrapped)) return
+        unsub()
+      }
+      defaultUnsubs.add(wrapped)
+      return wrapped
+    }
+    let customUnsub: () => void
+    try {
+      customUnsub = this.#connectionEvents(safeHandler, defaultSubscribe)
+    } catch (error) {
+      active = false
+      cleanupDefaults()
+      throw error
+    }
+    return () => {
+      if (!active) return
+      active = false
+      try {
+        customUnsub()
+      } finally {
+        cleanupDefaults()
+      }
+    }
   }
 
   #defaultSubscribeToConnectionEvents(

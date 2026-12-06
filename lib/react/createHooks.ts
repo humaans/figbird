@@ -124,11 +124,13 @@ export interface FigbirdHooks<
  * }
  * ```
  *
- * The adapter generic is optional and only needed when legacy hooks should
- * expose adapter-specific params or metadata:
+ * The adapter and client generics are optional. Pass the adapter generic when
+ * legacy hooks should expose adapter-specific params or metadata, and the 3rd
+ * generic when `useFeathers()` should return an application-specific Feathers
+ * client type directly:
  *
  * ```typescript
- * createHooks<typeof schema, FeathersAdapter>(schema)
+ * createHooks<typeof schema, FeathersAdapter, MyFeathersApp>(schema)
  * ```
  */
 export function createHooks<
