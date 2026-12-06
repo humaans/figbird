@@ -824,3 +824,48 @@ test('window query: empty cursor window lifts terminal cap when rows appear', as
   emptyRead.unsubscribe()
   grownRead.unsubscribe()
 })
+
+test('window query: value-only page 0 refetch preserves inferred end when server omits total', async t => {
+  const rows = makeRows(5)
+  const app = createCursorWindowApp(rows, { omitTotal: true })
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 5,
+  })
+  const range = { start: 0, end: 10 }
+  const read = readSettledWindow(ref, range)
+  const initial = await read.promise
+  t.is(initial.status, 'success')
+  t.is(initial.total, 5)
+  t.is(initial.data.size, 5)
+
+  // A value-only patch refetches page 0 without changing the cursor chain; the
+  // inferred end from page 1 must stay intact so ranges past 5 stay settled.
+  const patched = { ...rows[0]!, title: 'Patched' }
+  app.replaceRows([patched, ...rows.slice(1)])
+  const afterPatch = new Promise<void>(resolve => {
+    const unsub = ref.subscribe(
+      state => {
+        if (
+          state.status === 'success' &&
+          !state.isFetching &&
+          state.data.get(0)?.title === 'Patched'
+        ) {
+          unsub()
+          resolve()
+        }
+      },
+      { range },
+    )
+  })
+  app.emit('patched', patched)
+  await afterPatch
+
+  const settled = ref.getSnapshot(range)
+  t.is(settled.status, 'success')
+  t.is(settled.total, 5)
+  t.is(settled.data.get(0)?.title, 'Patched')
+  await ref.suspensePromise(range)
+  read.unsubscribe()
+})

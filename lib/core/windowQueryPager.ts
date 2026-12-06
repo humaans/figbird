@@ -338,7 +338,7 @@ export class CursorWindowPager implements WindowPager {
       if (
         this.#terminalIndex !== undefined &&
         this.#serverTotal === undefined &&
-        page.start <= this.#terminalIndex
+        nextStart >= this.#terminalIndex
       ) {
         this.#terminalIndex = undefined
         this.#context.access.setTotal(undefined)
