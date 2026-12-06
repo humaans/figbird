@@ -1,4 +1,10 @@
-import { createHooks, createSchema, FeathersAdapter, service } from '../../lib'
+import {
+  createHooks,
+  createSchema,
+  FeathersAdapter,
+  service,
+  useFeathers as useStandaloneFeathers,
+} from '../../lib'
 
 // Test typed Feathers client with CRUD methods
 interface Note {
@@ -175,3 +181,9 @@ const customHooks = createHooks<typeof schema, FeathersAdapter, CustomFeathersAp
 const customFeathers = customHooks.useFeathers()
 export type CustomUseFeathersType = typeof customFeathers
 export type CustomAuthenticateResult = Awaited<ReturnType<typeof customFeathers.authenticate>>
+
+// Standalone untyped useFeathers() keeps strict required CRUD methods and FeathersFindResult:
+const standaloneFeathers = useStandaloneFeathers()
+export const standaloneGet = standaloneFeathers.service('api/notes').get('1')
+export const standaloneFind = standaloneFeathers.service('api/notes').find()
+export type StandaloneFindResult = Awaited<typeof standaloneFind>

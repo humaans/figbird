@@ -655,6 +655,28 @@ test('FeathersAdapter connectionEvents can decorate or replace default connectio
   t.throws(() => failing.subscribeToConnectionEvents(() => {}), { message: 'setup failed' })
   t.is(socketListeners.get('connect')?.size ?? 0, 0)
   t.is(socketListeners.get('disconnect')?.size ?? 0, 0)
+
+  // If custom connectionEvents unsubscribe throws during dispose(), realtime subscriptions
+  // and the rest of the store still clean up without leaking.
+  let realtimeUnsubscribed = false
+  const throwingFeathers = mockFeathers({ notes: { data: { 1: { id: 1, content: 'hi' } } } })
+  const notesService = throwingFeathers.service('notes')
+  const origOff = notesService.off.bind(notesService)
+  notesService.off = (event, listener) => {
+    realtimeUnsubscribed = true
+    return origOff(event, listener)
+  }
+  const throwingAdapter = new FeathersAdapter(throwingFeathers, {
+    connectionEvents: () => () => {
+      throw new Error('teardown boom')
+    },
+  })
+  const throwingFigbird = new Figbird({ adapter: throwingAdapter, schema })
+  const unsubThrowing = throwingFigbird.query(throwingFigbird.q.notes).subscribe(() => {})
+  t.teardown(unsubThrowing)
+  await flushTasks()
+  t.throws(() => throwingFigbird.dispose(), { message: 'teardown boom' })
+  t.true(realtimeUnsubscribed)
 })
 
 test.serial(

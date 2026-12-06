@@ -88,6 +88,11 @@ test('typed feathers client - service types are correctly narrowed and distinct'
 test('createHooks 3rd generic types useFeathers as a custom Feathers Application', t => {
   const clientType = getTypeAtPosition(fixturePath, 'CustomUseFeathersType')
   const authResult = getTypeAtPosition(fixturePath, 'CustomAuthenticateResult')
+  const standaloneFindResult = getTypeAtPosition(fixturePath, 'StandaloneFindResult')
   t.is(clientType, 'CustomFeathersApp')
   t.is(authResult, '{ accessToken: string; }')
+  t.is(
+    standaloneFindResult,
+    'unknown[] | { data: unknown[]; total?: number; limit?: number; skip?: number; }',
+  )
 })

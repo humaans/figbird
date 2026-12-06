@@ -202,13 +202,42 @@ export function offsetPagination(): FeathersOffsetPagination {
 }
 
 /**
- * Feathers service interface accepted by `FeathersAdapter`.
- * Parameters are intentionally broad and CRUD methods are optional so typed
- * `@feathersjs/feathers` v4/v5 services (including partial-CRUD services that omit
- * `update`, auth services, and mock clients) are directly assignable without a proxy wrapper.
+ * Strict Feathers service interface returned by standalone `useFeathers()` and
+ * passed to `FeathersTransaction` helpers.
+ */
+export interface FeathersService {
+  get(id: string | number, params?: FeathersParams): Promise<unknown>
+  find(params?: FeathersParams): Promise<FeathersFindResult>
+  create(data: unknown, params?: FeathersParams): Promise<unknown>
+  create(data: unknown[], params?: FeathersParams): Promise<unknown[]>
+  update(id: string | number, data: unknown, params?: FeathersParams): Promise<unknown>
+  patch(id: string | number, data: unknown, params?: FeathersParams): Promise<unknown>
+  remove(id: string | number, params?: FeathersParams): Promise<unknown>
+  on(event: string, listener: (data: unknown) => void): void
+  off(event: string, listener: (data: unknown) => void): void
+  [method: string]: unknown
+}
+
+/**
+ * Strict Feathers client interface returned by standalone `useFeathers()` and
+ * exposed on `FeathersAdapter.feathers`.
+ */
+export interface FeathersClient {
+  service(name: string): FeathersService
+  io?: unknown
+  socket?: unknown
+  primus?: unknown
+  [key: string]: unknown
+}
+
+/**
+ * Structural Feathers service input accepted by `FeathersAdapter`.
+ * Parameters are broad and CRUD methods are optional so typed `@feathersjs/feathers`
+ * v4/v5 services (including partial-CRUD services that omit `update`, auth services,
+ * and mock clients) are directly assignable without a proxy wrapper or cast.
  */
 /* oxlint-disable @typescript-eslint/no-explicit-any -- structural input boundary for typed Feathers services */
-export interface FeathersService {
+export interface FeathersServiceLike {
   get?(id: any, params?: any): Promise<unknown>
   find?(params?: any): Promise<unknown>
   create?(data: any, params?: any): Promise<unknown>
@@ -221,12 +250,12 @@ export interface FeathersService {
 /* oxlint-enable @typescript-eslint/no-explicit-any */
 
 /**
- * Feathers client interface accepted by `FeathersAdapter`.
- * Compatible with `@feathersjs/feathers` `Application` and mock clients.
+ * Structural Feathers client input accepted by `FeathersAdapter`.
+ * Compatible with `@feathersjs/feathers` `Application`, `FeathersClient`, and mock clients.
  */
-export interface FeathersClient {
+export interface FeathersClientLike {
   /* oxlint-disable-next-line @typescript-eslint/no-explicit-any -- structural input boundary for typed Feathers applications */
-  service(name: any): FeathersService
+  service(name: any): FeathersServiceLike
   io?: unknown
   socket?: unknown
   primus?: unknown
@@ -528,7 +557,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   constructor(
-    feathers: FeathersClient,
+    feathers: FeathersClientLike,
     {
       idField = defaultIdField,
       idFieldName,
@@ -546,7 +575,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       connectionEvents,
     }: FeathersAdapterOptions = {},
   ) {
-    this.feathers = feathers
+    this.feathers = feathers as unknown as FeathersClient
     this.#idField = idField
     const namedIdField = typeof idField === 'string' ? idField : idFieldName
     this.#idFieldNames = new Set(

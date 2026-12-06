@@ -458,27 +458,30 @@ export class QueryStore<
     this.#visibilityUnsub()
     this.#continuityUnsub?.()
     this.#continuityAnswerTimer?.cancel()
-    this.#connectionUnsub?.()
-    for (const unsubscribe of this.#realtime.values()) unsubscribe()
-    this.#realtime.clear()
-    this.#reconciliation.dispose()
-    if (this.#reconnectSweepTimer) this.#reconnectSweepTimer.cancel()
-    if (this.#eventBatchProcessingTimer) this.#eventBatchProcessingTimer.cancel()
-    for (const execution of this.#executions.values()) execution.cancelRetry?.()
-    this.#state.clear()
-    this.#executions.clear()
-    this.#reconnectQueryIds.clear()
-    this.#dependencyOwners.clear()
-    this.#unreferencedEntities.clear()
-    this.#eventQueue = []
-    this.#appliedEventQueue = []
-    this.#globalListeners.clear()
-    this.#processedEventListeners.clear()
-    this.#invalidationListeners.clear()
-    this.#projectionSettlementListeners.clear()
-    this.#fetchEventJournal.clear()
-    this.#telemetry.dispose()
-    this.#mutationExecutor.dispose()
+    try {
+      this.#connectionUnsub?.()
+    } finally {
+      for (const unsubscribe of this.#realtime.values()) unsubscribe()
+      this.#realtime.clear()
+      this.#reconciliation.dispose()
+      if (this.#reconnectSweepTimer) this.#reconnectSweepTimer.cancel()
+      if (this.#eventBatchProcessingTimer) this.#eventBatchProcessingTimer.cancel()
+      for (const execution of this.#executions.values()) execution.cancelRetry?.()
+      this.#state.clear()
+      this.#executions.clear()
+      this.#reconnectQueryIds.clear()
+      this.#dependencyOwners.clear()
+      this.#unreferencedEntities.clear()
+      this.#eventQueue = []
+      this.#appliedEventQueue = []
+      this.#globalListeners.clear()
+      this.#processedEventListeners.clear()
+      this.#invalidationListeners.clear()
+      this.#projectionSettlementListeners.clear()
+      this.#fetchEventJournal.clear()
+      this.#telemetry.dispose()
+      this.#mutationExecutor.dispose()
+    }
   }
 
   // Public store API
