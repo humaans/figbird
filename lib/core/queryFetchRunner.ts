@@ -13,7 +13,6 @@ import {
   type ProcessedCacheEvent,
   type Query,
   type QueryGraphRef,
-  type QueryState,
   type ServiceState,
 } from './queryTypes.js'
 import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
@@ -48,11 +47,8 @@ export interface FetchContext {
   graph?: QueryGraphRef[]
 }
 
-export interface QueryExecution<TMeta> {
-  readonly serviceName: string
+export interface FetchExecution {
   readonly generation: number
-  readonly listeners: Set<(state: QueryState<unknown, TMeta>) => void>
-  fetchedRevision: number
   cancelRetry?: () => void
   stats?: QueryFetchStats
   followup?: FetchContext
@@ -75,7 +71,7 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   readonly clock: Clock
   readonly telemetry: QueryTelemetry
   readonly fetchEventJournal: FetchEventJournal
-  getExecution(queryId: string): QueryExecution<TMeta> | undefined
+  getExecution(queryId: string): FetchExecution | undefined
   getQuery(queryId: string): Query<unknown, TMeta, unknown> | undefined
   getService(serviceName: string): ServiceState<TMeta> | undefined
   hasRetryOwner(queryId: string): boolean
@@ -145,12 +141,8 @@ export class QueryFetchRunner<
     return context
   }
 
-  async #queue(queryId: string, context?: FetchContext): Promise<void> {
-    const fetchContext = context ?? {
-      reason: 'subscription' as const,
-      ...this.#host.causeContext('subscription'),
-    }
-    const graph = this.#host.telemetry.beginGraph(queryId, fetchContext.graph)
+  async #queue(queryId: string, context: FetchContext): Promise<void> {
+    const graph = this.#host.telemetry.beginGraph(queryId, context.graph)
     this.#host.markFetching(queryId)
     const execution = this.#host.getExecution(queryId)
     if (!execution) {
@@ -167,9 +159,9 @@ export class QueryFetchRunner<
           queryId,
           execution,
           {
-            reason: retryAttempt === 0 ? fetchContext.reason : 'retry',
+            reason: retryAttempt === 0 ? context.reason : 'retry',
             attempt: retryAttempt,
-            ...(fetchContext.causes ? { causes: fetchContext.causes } : {}),
+            ...(context.causes ? { causes: context.causes } : {}),
           },
           graph,
         )
@@ -217,7 +209,7 @@ export class QueryFetchRunner<
 
   async #runFetchAttempt(
     queryId: string,
-    execution: QueryExecution<TMeta>,
+    execution: FetchExecution,
     context: { reason: FetchReason; attempt: number; causes?: TraceCause[] },
     graphRefs: ReadonlyMap<string, QueryGraphRef>,
   ): Promise<FetchAttemptOutcome> {
@@ -435,7 +427,7 @@ export class QueryFetchRunner<
     return { ...result, data }
   }
 
-  #recordFetchStats(execution: QueryExecution<TMeta>, entry: QueryFetchHistoryEntry): void {
+  #recordFetchStats(execution: FetchExecution, entry: QueryFetchHistoryEntry): void {
     const { ok, durationMs } = entry
     const current = execution.stats ?? {
       fetchCount: 0,

@@ -31,7 +31,7 @@ import {
   QUERY_FETCH_HISTORY_LIMIT,
   QueryFetchRunner,
   type FetchContext,
-  type QueryExecution,
+  type FetchExecution,
   type QueryFetchHistoryEntry,
   type QueryFetchStats,
   type RetryDelay,
@@ -103,6 +103,12 @@ interface AppliedEventEffect {
 interface PublishedEventEffects {
   reconcileQueryIds: Set<string>
   reconcileCauses: Map<string, TraceCause[]>
+}
+
+interface QueryExecution<TMeta> extends FetchExecution {
+  readonly serviceName: string
+  readonly listeners: Set<(state: QueryState<unknown, TMeta>) => void>
+  fetchedRevision: number
 }
 
 type LaneAuthoritativeAcceptance =
@@ -912,7 +918,7 @@ export class QueryStore<
     if (execution) delete execution.followup
     // This is the only listener-notifying transition reachable synchronously from
     // a React render (useQuery → suspensePromise → root/relation setup → subscribe
-    // → #queue → here); everything past `await #fetch` is already async. Deferring
+    // → QueryFetchRunner → here); everything past `await` is already async. Deferring
     // the notification (not the state write — the fetch still starts synchronously
     // and warm reads are unaffected) keeps other subscribed components from being
     // updated mid-render.
@@ -1078,7 +1084,7 @@ export class QueryStore<
     const isMaterializedRoot = service?.materialized?.queryId === queryId
     const shouldRunFollowup = this.#listenerCount(queryId) > 0 || isMaterializedRoot
     // Re-read followup after #notify / #publishServiceEventEffects so a re-entrant
-    // refetch started by a listener is not duplicated with a second concurrent #queue.
+    // refetch started by a listener is not duplicated with a second concurrent fetch.
     const liveHasFollowup = this.#executions.get(queryId)?.followup !== undefined
 
     if (liveHasFollowup && shouldRunFollowup) {

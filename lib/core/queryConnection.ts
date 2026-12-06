@@ -119,6 +119,7 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
 
     if (host.adapter.subscribeToConnectionEvents) {
       this.#connectionUnsub = host.adapter.subscribeToConnectionEvents(event => {
+        if (host.isDisposed()) return
         const traceId = host.telemetry.nextTraceId()
         switch (event.type) {
           case 'connected':
@@ -168,9 +169,10 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
         }
       })
     } else {
-      this.#connectionUnsub = host.adapter.subscribeToReconnect?.(() =>
-        this.#reconcileAfterReconnect({}, host.telemetry.nextTraceId()),
-      )
+      this.#connectionUnsub = host.adapter.subscribeToReconnect?.(() => {
+        if (host.isDisposed()) return
+        this.#reconcileAfterReconnect({}, host.telemetry.nextTraceId())
+      })
     }
   }
 
@@ -187,8 +189,7 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
   dispose(): void {
     this.#visibilityUnsub()
     this.#continuityUnsub?.()
-    this.#continuityAnswerTimer?.cancel()
-    this.#continuityAnswerTimer = null
+    this.#nextConnectionCycle()
     try {
       this.#connectionUnsub?.()
     } finally {
