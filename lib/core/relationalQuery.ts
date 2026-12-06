@@ -879,10 +879,15 @@ export class RelationalQueryRef<
               subscribe: (fn: (event: ProcessedCacheEvent) => void) =>
                 this.#host.queryStore.subscribeToProcessedEvents(event => {
                   if (event.serviceName !== serviceName) return
-                  // Ignore optimistic projections, devtools edits, and fetch cache discovery
-                  // so the query's own cold fetch / loadMore doesn't trigger self-reconcile.
-                  if (event.mode !== 'server') return
-                  if (event.source === 'fetch' && event.type === 'created') return
+                  // Ignore fetch-discovered rows (cold fetch / loadMore) unless they came
+                  // from a complete-set removal; otherwise loading a page self-reconciles.
+                  if (
+                    event.mode === 'server' &&
+                    event.source === 'fetch' &&
+                    event.type !== 'removed'
+                  ) {
+                    return
+                  }
                   fn(event)
                 }),
               subscribeToInvalidations: (fn: () => void) =>

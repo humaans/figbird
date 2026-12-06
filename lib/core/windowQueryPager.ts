@@ -37,7 +37,7 @@ export interface WindowPagerAccess {
   /** Surface a loaded page that broke the pagination protocol as that page's error. */
   fail(start: number, error: Error): void
   total(): number | undefined
-  setTotal(total: number): void
+  setTotal(total: number | undefined): void
 }
 
 export interface WindowPager {
@@ -177,6 +177,7 @@ export class CursorWindowPager implements WindowPager {
   #cursorAt = new Map<number, PageCursor | undefined>([[0, undefined]])
   #cursorStability: 'ordering' | undefined
   #terminalIndex: number | undefined
+  #serverTotal: number | undefined
   #rootChain:
     | (Pick<PagerPageSuccess, 'rowCount' | 'continuation' | 'total'> &
         Partial<Pick<PagerPageSuccess, 'ids'>>)
@@ -311,13 +312,14 @@ export class CursorWindowPager implements WindowPager {
       this.#rootChain = chain
     }
     if (page.total !== undefined) {
+      this.#serverTotal = page.total
       this.#context.access.setTotal(page.total)
       this.#terminalIndex = page.total
     }
     if (page.continuation.kind === 'done') {
       if (page.start > 0) this.#resetAfter(page.start)
       this.#terminalIndex = page.start + page.rowCount
-      if (this.#context.access.total() === undefined) {
+      if (this.#serverTotal === undefined) {
         this.#context.access.setTotal(this.#terminalIndex)
       }
       return
@@ -331,6 +333,16 @@ export class CursorWindowPager implements WindowPager {
     }
     if (page.continuation.kind === 'cursor') {
       const nextStart = page.start + page.rowCount
+      // If this page previously terminated the list (no server total), growing into a
+      // cursor lifts the stale terminal cap so paging can continue past it.
+      if (
+        this.#terminalIndex !== undefined &&
+        this.#serverTotal === undefined &&
+        page.start < this.#terminalIndex
+      ) {
+        this.#terminalIndex = undefined
+        this.#context.access.setTotal(undefined)
+      }
       if (page.start > 0) {
         let nextCheckpoint: number | undefined
         for (const checkpoint of this.#cursorAt.keys()) {
@@ -356,6 +368,7 @@ export class CursorWindowPager implements WindowPager {
   reset(): void {
     this.#cursorAt = new Map([[0, undefined]])
     this.#terminalIndex = undefined
+    this.#serverTotal = undefined
     this.#rootChain = undefined
   }
 
@@ -423,6 +436,12 @@ export class CursorWindowPager implements WindowPager {
     for (const checkpoint of Array.from(this.#cursorAt.keys())) {
       if (checkpoint > start) this.#cursorAt.delete(checkpoint)
     }
-    if (start === 0) this.#terminalIndex = undefined
+    if (start === 0) {
+      this.#serverTotal = undefined
+      this.#terminalIndex = undefined
+    } else if (this.#terminalIndex !== undefined && this.#terminalIndex > start) {
+      this.#terminalIndex = this.#serverTotal
+      if (this.#serverTotal === undefined) this.#context.access.setTotal(undefined)
+    }
   }
 }

@@ -258,7 +258,7 @@ export class PagedQueryRoot<
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
         if (cursorRealtime.canKeepPrefix(event)) {
           for (const pageRef of this.#pageRefs) pageRef.applyVisibleEvent(event)
-        } else {
+        } else if (event.mode === 'server') {
           this.#pageRefs[0]?.reconcile()
         }
       })

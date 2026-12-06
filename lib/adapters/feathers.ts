@@ -268,7 +268,9 @@ export type TypedFeathersService<
   create(data: TCreate, params?: FeathersParams<TQuery>): Promise<TItem>
   create(data: TCreate[], params?: FeathersParams<TQuery>): Promise<TItem[]>
   update(id: string | number, data: TUpdate, params?: FeathersParams<TQuery>): Promise<TItem>
+  patch(id: null, data: TPatch | TPatch[], params?: FeathersParams<TQuery>): Promise<TItem[]>
   patch(id: string | number, data: TPatch, params?: FeathersParams<TQuery>): Promise<TItem>
+  remove(id: null, params?: FeathersParams<TQuery>): Promise<TItem[]>
   remove(id: string | number, params?: FeathersParams<TQuery>): Promise<TItem>
   on(event: string, listener: (data: TItem) => void): void
   off(event: string, listener: (data: TItem) => void): void

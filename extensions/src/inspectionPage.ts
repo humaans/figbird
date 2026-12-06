@@ -107,13 +107,13 @@ export function installElementPicker(
     event.preventDefault()
     event.stopPropagation()
     event.stopImmediatePropagation()
-    let result: InspectedQueryArea
+    let result: InspectedQueryArea | null = null
     try {
       result = inspectQueryArea(target)
     } finally {
       cleanup()
+      onPick(result)
     }
-    onPick(result)
   }
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key !== 'Escape') return

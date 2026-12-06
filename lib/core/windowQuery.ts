@@ -199,7 +199,7 @@ export class WindowQueryRef<
           if (page) page.failure = error
         },
         total: () => this.#total,
-        setTotal: (total: number) => {
+        setTotal: (total: number | undefined) => {
           this.#total = total
         },
       },

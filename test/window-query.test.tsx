@@ -455,7 +455,10 @@ interface CursorCall {
   limit: number
 }
 
-function createCursorWindowApp(initialRows: Item[]) {
+function createCursorWindowApp(
+  initialRows: Item[],
+  { omitTotal = false }: { omitTotal?: boolean } = {},
+) {
   let rows = initialRows
   let failure: Error | null = null
   let emptyPageAt: number | null = null
@@ -484,7 +487,7 @@ function createCursorWindowApp(initialRows: Item[]) {
         hasNextPage: end < rows.length,
         startCursor: data.length > 0 ? `cursor:${start}` : null,
         endCursor: data.length > 0 ? `cursor:${end}` : null,
-        ...(query.$total ? { total: rows.length } : {}),
+        ...(query.$total && !omitTotal ? { total: rows.length } : {}),
       }
     },
     on(event: string, listener: (item: unknown) => void) {
@@ -769,4 +772,30 @@ test('window query: unmounting the last subscriber with staleTime does not fire 
     findsBeforeUnmount,
     'unmounting must not resubmit loaded pages with staleTime: 0',
   )
+})
+
+test('window query: cursor pager lifts stale terminal cap when a non-zero done page grows', async t => {
+  const rows = makeRows(5)
+  const app = createCursorWindowApp(rows, { omitTotal: true })
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 5,
+  })
+  const firstRead = readSettledWindow(ref, { start: 0, end: 5 })
+  await firstRead.promise
+  t.is(ref.getSnapshot({ start: 0, end: 5 }).total, 5)
+  t.is(ref.getSnapshot({ start: 0, end: 5 }).data.size, 5)
+
+  // List grows past page 1's old terminal index (5 -> 8) without server total.
+  const expanded = makeRows(8)
+  app.replaceRows(expanded)
+  ref.refetch()
+  const expandedRead = readSettledWindow(ref, { start: 0, end: 8 })
+  const state = await expandedRead.promise
+  t.is(state.status, 'success')
+  t.is(state.total, 8)
+  t.is(state.data.get(7)?.id, 8)
+  firstRead.unsubscribe()
+  expandedRead.unsubscribe()
 })

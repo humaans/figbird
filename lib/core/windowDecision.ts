@@ -110,6 +110,12 @@ export function maintainWindow(
       return { type: 'refetch' }
     }
 
+    // When a `created` event arrives for an off-page row already in the entity cache,
+    // local state cannot distinguish a duplicate realtime echo from a row cached by
+    // another query before this window knew about it — reconcile instead of drifting total.
+    if (type === 'created' && previousItem != null && wasMember && !(skip === 0 && !full)) {
+      return { type: 'refetch' }
+    }
     // The item belongs to the result set now. A genuinely new create (not a duplicate
     // realtime echo of an already-counted row), a cached non-matching previous row, or
     // an uncached patch entering an underfilled first page certainly increments total.

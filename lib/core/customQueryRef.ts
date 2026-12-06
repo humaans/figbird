@@ -339,6 +339,11 @@ export class CustomQueryRef<T> {
           this.#retryTimer = null
           if (this.#disposed) return
           if (!this.#lifetime.owned && !this.#lifetime.awaited) {
+            if (this.#refetchRequested) {
+              this.#refetchRequested = false
+              void this.#attempt(0)
+              return
+            }
             this.#state =
               this.#state.status === 'success'
                 ? { ...this.#state, error, isFetching: false }

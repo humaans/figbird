@@ -153,16 +153,6 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     return this.#reproject(state)
   }
 
-  cancel(lane: MutationLane, entry: TEntry): ProjectionChange | null {
-    const state = this.#lanes.get(lane.key)
-    if (state !== lane) return null
-    const index = state.entries.indexOf(entry)
-    if (index === -1) return null
-    state.entries.splice(index, 1)
-    if (state.removedDuring === entry) state.removedDuring = undefined
-    return this.#reproject(state)
-  }
-
   takeNext(lane: MutationLane): TEntry | undefined {
     const state = this.#require(lane)
     if (state.running) return undefined

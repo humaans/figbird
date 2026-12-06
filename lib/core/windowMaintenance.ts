@@ -46,10 +46,6 @@ function itemHasKey(
 }
 
 /**
- * An unfiltered allPages find (`.all()`), whose response is the service's complete
- * row set. `$sort` doesn't affect which rows are fetched, so a sorted one still is.
- */
-/**
  * An unfiltered allPages find (`.all()`), whose server response is the service's
  * complete row set. `$sort` doesn't affect which rows are fetched, so a sorted one still is.
  */

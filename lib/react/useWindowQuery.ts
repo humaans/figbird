@@ -51,11 +51,13 @@ export type WindowQueryResult<T> =
 
 type WindowData<T> = ReadonlyMap<number, T>
 
-type SkipAwareWindowData<T, O extends UseWindowQueryOptions> = 'skip' extends keyof O
-  ? true extends O['skip']
-    ? WindowData<T> | undefined
+type SkipAwareWindowData<T, O extends UseWindowQueryOptions> = O extends unknown
+  ? 'skip' extends keyof O
+    ? true extends O['skip']
+      ? WindowData<T> | undefined
+      : WindowData<T>
     : WindowData<T>
-  : WindowData<T>
+  : never
 
 export interface SuspenseWindowQueryResult<T, TData = WindowData<T>> {
   data: TData

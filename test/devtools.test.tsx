@@ -1771,18 +1771,18 @@ test('panel event rows tolerate an event kind this build does not know', t => {
 
 it('element picker tolerates null-prototype hook values and detects branded minified RelationalQueryRef', t => {
   dom()
+  const simpleSchema = createSchema({
+    services: { items: service<{ item: { id: number } }>() },
+  })
+  const { figbird } = createTestApp(simpleSchema, { items: { data: {} } })
+  t.teardown(() => figbird.dispose())
+  const realRef = figbird.query(figbird.q.items)
+  // Shadow constructor.name on the real RelationalQueryRef instance to simulate minification.
+  Object.defineProperty(realRef, 'constructor', { value: { name: 'a' }, configurable: true })
+
   const el = window.document.createElement('div')
   const nullProto = Object.create(null) as Record<string, unknown>
   nullProto.foo = 'bar'
-  // Simulate a minified RelationalQueryRef whose constructor name is mangled to "a"
-  // but carries the Symbol.for('figbird.relationalQueryRef') brand.
-  const minifiedRef = Object.assign(
-    Object.create({
-      constructor: { name: 'a' },
-      details: () => ({ queryId: 'minified-query-id' }),
-    }),
-    { [Symbol.for('figbird.relationalQueryRef')]: true },
-  )
   const hostFiber: Record<string, unknown> = {
     stateNode: el,
     return: null,
@@ -1793,7 +1793,7 @@ it('element picker tolerates null-prototype hook values and detects branded mini
     memoizedState: {
       memoizedState: nullProto,
       next: {
-        memoizedState: minifiedRef,
+        memoizedState: realRef,
         next: null,
       },
     },
@@ -1806,7 +1806,7 @@ it('element picker tolerates null-prototype hook values and detects branded mini
   window.document.body.append(el)
   const inspected = inspectQueryArea(el)
   t.true(inspected.supported)
-  t.is(inspected.queryCounts.get('minified-query-id'), 1)
+  t.is(inspected.queryCounts.get(realRef.details().queryId), 1)
   el.remove()
 })
 

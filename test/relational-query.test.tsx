@@ -6016,6 +6016,20 @@ test('matcher: matches Date instances on items and preserves RegExp operands', t
   )
   t.true(matchRegexOp({ title: 'Ship it' }))
   t.false(matchRegexOp({ title: 'Draft' }))
+
+  // Nested cyclic objects must not stack-overflow, and shared DAG subtrees must
+  // normalize Dates in every branch.
+  const child: Record<string, unknown> = { label: 'nested' }
+  child.self = child
+  const matchNestedCycle = matcher<{ tag: string }>({ tag: 'ok' })
+  t.true(matchNestedCycle({ tag: 'ok', wrapper: child } as never))
+
+  const shared = [new Date('2025-05-01T12:00:00.000Z')]
+  const matchBothBranches = matcher<{ a: Date[]; b: Date[] }>({
+    a: now as never,
+    b: now as never,
+  })
+  t.true(matchBothBranches({ a: shared, b: shared }))
 })
 
 test('QueryBuilder: mergeWhere wraps conflicting plain objects in $and and allows a service named "call"', t => {
@@ -6126,10 +6140,17 @@ test('ordering-cursor paginate does not self-reconcile on cold fetch or loadMore
 })
 
 test('types: ResolveRelatedItem rejects typos, SkipAware widens optional skip, and useQuery accepts nullable builder', t => {
+  interface IndexedItem {
+    id: number
+    email: string
+    capabilities: string[]
+    [key: string]: unknown
+  }
   const typedSchema = createSchema({
     services: {
-      users: service<{ item: { id: number; name: string } }>(),
+      users: service<{ item: { id: number; name: string }; create: never }>(),
       issues: service<{ item: { id: number; title: string; creatorId: number } }>(),
+      indexed: service<{ item: IndexedItem }>(),
     },
     relationships: {
       issues: ({ one }) => ({
@@ -6138,7 +6159,11 @@ test('types: ResolveRelatedItem rejects typos, SkipAware widens optional skip, a
     },
   })
   const hooks = createHooks(typedSchema)
-  const check = (cond: boolean, opts: { skip?: boolean }) => {
+  const check = (
+    cond: boolean,
+    opts: { skip?: boolean },
+    unionOpts: { skip: true } | { staleTime: number },
+  ) => {
     const issue = hooks.useQuery(hooks.q.issues.get(1).related('creator'))
     if (issue?.creator) {
       const name: string = issue.creator.name
@@ -6152,9 +6177,28 @@ test('types: ResolveRelatedItem rejects typos, SkipAware widens optional skip, a
     const mustNotBeNonNull: { id: number } | null = maybeSkipped
     void mustNotBeNonNull
 
+    const unionSkipped = hooks.useQuery(hooks.q.issues.get(1), unionOpts)
+    // @ts-expect-error -- union options containing skip: true widen result to T | undefined
+    const unionMustAllowUndefined: { id: number } | null = unionSkipped
+    void unionMustAllowUndefined
+
     const conditionalBuilder = hooks.useQuery(cond ? hooks.q.issues.get(1) : null)
     const allowed: { id: number; title: string } | null | undefined = conditionalBuilder
     void allowed
+
+    // Index-signature items preserve named properties when no relations are declared,
+    // and array fields accept scalar element filters in .where().
+    const indexedRows = hooks.useQuery(hooks.q.indexed.where({ capabilities: 'token' }).all())
+    const email: string | undefined = indexedRows[0]?.email
+    void email
+
+    // Explicit `create: never` is preserved rather than widened to Partial<item>.
+    const feathers = hooks.useFeathers()
+    // @ts-expect-error -- create: never forbids creating users
+    void feathers.service('users').create({ name: 'nope' })
+    // Multi-row patch/remove with null id is supported on TypedFeathersService.
+    void feathers.service('issues').patch(null, { title: 'bulk' }, { query: {} })
+    void feathers.service('issues').remove(null, { query: {} })
   }
   void check
   t.pass()

@@ -162,11 +162,13 @@ export interface UseQueryResultOptions extends UseQueryOptions {
  * `data` widens to `T | undefined` when the options could skip the query; without a
  * (possibly-true) `skip`, `data` stays `T`.
  */
-export type SkipAware<T, O extends UseQueryOptions> = 'skip' extends keyof O
-  ? true extends O['skip']
-    ? T | undefined
+export type SkipAware<T, O extends UseQueryOptions> = O extends unknown
+  ? 'skip' extends keyof O
+    ? true extends O['skip']
+      ? T | undefined
+      : T
     : T
-  : T
+  : never
 
 /**
  * The data-only `useQuery` call surface. Declared once and shared by the root export

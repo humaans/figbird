@@ -1037,6 +1037,9 @@ export class Figbird<
     let queues = this.#keyedMutationQueues.get(definition)
     let entry = queues?.get(key)
     if (!entry) {
+      if (queue.detached || queue.status !== 'idle') {
+        throw new Error(`figbird: mutation queue "${key}" is no longer registered`)
+      }
       // A keyed queue created during render can expire if commit is delayed (e.g.
       // under concurrent rendering or `<Activity>`). Re-register it when idle and
       // unclaimed so committing effects do not throw.

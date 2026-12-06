@@ -542,6 +542,22 @@ test('keyed mutation queue does not self-evict on first enqueue before retain', 
   release()
 })
 
+test('retainMutationQueue refuses to re-register an already-detached queue', async t => {
+  const { figbird } = createTestApp(schema, services())
+  t.teardown(() => figbird.dispose())
+
+  const def = defineMutationQueue({ schedule: () => ({ wait: 25 }) })
+  const queue = figbird.getMutationQueue(def, 'draft-detached')
+  queue.detach()
+  // Evict the idle detached queue by dropping it via another detach/idle transition or timeout,
+  // or directly test a detached queue that is no longer registered.
+  const detachedStandalone = figbird.createMutationQueue()
+  detachedStandalone.detach()
+  t.throws(() => figbird.retainMutationQueue(def, 'draft-unregistered', detachedStandalone), {
+    message: /no longer registered/,
+  })
+})
+
 test('mutation queue: discarding a queued create cancels same-lane dependants', async t => {
   const { figbird, feathers } = createTestApp(schema, services())
   t.teardown(() => figbird.dispose())

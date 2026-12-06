@@ -55,23 +55,17 @@ export interface Service<
 }
 
 // Helper types to derive payload types from service definition
-type DeriveCreate<TServiceDef extends ServiceTypeDefinition> = [
-  Exclude<TServiceDef['create'], undefined>,
-] extends [never]
-  ? Partial<TServiceDef['item']>
-  : Exclude<TServiceDef['create'], undefined>
+type DeriveCreate<TServiceDef extends ServiceTypeDefinition> = 'create' extends keyof TServiceDef
+  ? Exclude<TServiceDef['create'], undefined>
+  : Partial<TServiceDef['item']>
 
-type DeriveUpdate<TServiceDef extends ServiceTypeDefinition> = [
-  Exclude<TServiceDef['update'], undefined>,
-] extends [never]
-  ? TServiceDef['item']
-  : Exclude<TServiceDef['update'], undefined>
+type DeriveUpdate<TServiceDef extends ServiceTypeDefinition> = 'update' extends keyof TServiceDef
+  ? Exclude<TServiceDef['update'], undefined>
+  : TServiceDef['item']
 
-type DerivePatch<TServiceDef extends ServiceTypeDefinition> = [
-  Exclude<TServiceDef['patch'], undefined>,
-] extends [never]
-  ? Partial<TServiceDef['item']>
-  : Exclude<TServiceDef['patch'], undefined>
+type DerivePatch<TServiceDef extends ServiceTypeDefinition> = 'patch' extends keyof TServiceDef
+  ? Exclude<TServiceDef['patch'], undefined>
+  : Partial<TServiceDef['item']>
 
 type DeriveMethods<TServiceDef extends ServiceTypeDefinition> =
   TServiceDef['methods'] extends undefined
@@ -229,9 +223,11 @@ export type RelationshipOf<
  * TNested flows through from refine callbacks in `.related(name, c => c.related(...))`
  * so deeply-nested relations are reflected in the outer shape.
  */
-type MergeNestedRelation<TItem, TNested extends object> = TItem extends unknown
-  ? Omit<TItem, keyof TNested> & TNested
-  : never
+type MergeNestedRelation<TItem, TNested extends object> = [keyof TNested] extends [never]
+  ? TItem
+  : TItem extends unknown
+    ? Omit<TItem, keyof TNested> & TNested
+    : never
 
 export type ResolveRelatedItem<
   S extends Schema,

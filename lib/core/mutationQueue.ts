@@ -186,6 +186,11 @@ export class MutationQueue<S extends Schema> {
     return this.#snapshot.error
   }
 
+  /** @internal Whether this queue has been detached and can no longer accept work. */
+  get detached(): boolean {
+    return this.#detached
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener)
     return () => {

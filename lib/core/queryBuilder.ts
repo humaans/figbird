@@ -56,12 +56,14 @@ export type WhereClause<TItem> = {
   [K in keyof TItem & string]?: FilterValue<TItem[K]> | FieldOperators<FilterValue<TItem[K]>>
 } & Record<string, unknown>
 
+type ElementOf<V> = V extends readonly (infer E)[] ? E : never
+
 /**
  * Plain string fields also take a `Date`, which `.where()` sends as its ISO timestamp.
- * That suits timestamp fields; filter date-only fields (`'2025-01-01'`) with
- * date-only strings, since a timestamp never equals a date and sorts after it.
+ * Array fields also accept a single element (matching any row whose array contains it,
+ * matching Mongo/Feathers/sift semantics).
  */
-type FilterValue<V> = string extends V ? V | Date : V
+type FilterValue<V> = (string extends V ? V | Date : V) | ElementOf<V>
 
 /**
  * Query AST that represents a query with optional relations.
@@ -580,9 +582,11 @@ export function queryBuilderUsesSchema(builder: object, schema: Schema): boolean
  * Default `TRelated = {}` makes `keyof TRelated` resolve to `never`, so no fields are
  * removed. After `.related()` calls, only the declared relation keys are replaced.
  */
-type MergeRelated<TItem, TRelated extends object> = TItem extends unknown
-  ? Omit<TItem, keyof TRelated> & TRelated
-  : never
+type MergeRelated<TItem, TRelated extends object> = [keyof TRelated] extends [never]
+  ? TItem
+  : TItem extends unknown
+    ? Omit<TItem, keyof TRelated> & TRelated
+    : never
 
 /**
  * Type-level: extract the final assembled result type of a QueryBuilder, taking its

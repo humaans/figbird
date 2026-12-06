@@ -1183,7 +1183,12 @@ export class QueryStore<
       return isCurrent ? { kind: 'failed', error } : { kind: 'stale' }
     } finally {
       this.#fetchEventJournal.end(journalCursor)
-      this.#trimUnreferencedEntities(trace.serviceName)
+      const service = this.#state.get(trace.serviceName)
+      if (service && service.queries.size === 0) {
+        this.#pruneService(trace.serviceName)
+      } else {
+        this.#trimUnreferencedEntities(trace.serviceName)
+      }
     }
   }
 
@@ -2739,12 +2744,15 @@ export class QueryStore<
     if (service?.materialized || this.#dependencyOwners.has(serviceName)) return
     if (service) {
       const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
+      const spared: EntityKey[] = []
       for (const key of service.entities.keys()) {
-        if (!journaled.has(key) && this.#isUnreferenced(service, serviceName, key)) {
-          service.entities.delete(key)
+        if (this.#isUnreferenced(service, serviceName, key)) {
+          if (journaled.has(key)) spared.push(key)
+          else service.entities.delete(key)
         }
       }
       service.droppedEntityIds?.clear()
+      if (spared.length > 0) this.#trimUnreferencedEntities(serviceName, spared)
       if (service.queries.size > 0 || service.entities.size > 0) return
       this.#state.delete(serviceName)
     }

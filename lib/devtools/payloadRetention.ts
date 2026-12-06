@@ -44,6 +44,13 @@ export class PayloadRetention {
   }
 
   clear(): void {
+    for (let i = this.#start; i < this.#items.length; i++) {
+      const handle = this.#items[i]
+      if (handle) {
+        handle.active = false
+        handle.evict = noop
+      }
+    }
     this.#activeCount = 0
     this.#cost = 0
     this.#items = []
