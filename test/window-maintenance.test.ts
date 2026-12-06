@@ -595,6 +595,13 @@ test('a find served from a complete local collection keeps its observed default 
   t.deepEqual(figbird.inspect().find(row => row.query?.tag === 'x')?.classificationReasons, [
     { code: 'window-filter', detail: 'observed server page cap: 2' },
   ])
+
+  // Realtime events on the materialized service must also respect the observed page cap.
+  serverCreate(notes, { id: 5, text: 'e', rank: 5, tag: 'x', updatedAt: 1 })
+  await settle()
+  t.deepEqual(texts(), ['a', 'b'])
+  t.is(total(), 5)
+  t.is(notes.counts.find, finds)
 })
 
 test('server page cap: an in-place patch still merges without a refetch', async t => {
