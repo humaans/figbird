@@ -481,6 +481,8 @@ function createCursorWindowApp(
 ) {
   let rows = initialRows
   let failure: Error | null = null
+  let failAtIndex: number | null = null
+  let failAtError: Error | null = null
   let emptyPageAt: number | null = null
   const calls: CursorCall[] = []
   const listeners = new Map<string, Set<(item: unknown) => void>>()
@@ -492,6 +494,7 @@ function createCursorWindowApp(
       calls.push({ after, limit: requestedLimit })
       if (failure) throw failure
       const start = after ? Number(after.slice('cursor:'.length)) : 0
+      if (failAtError && start === failAtIndex) throw failAtError
       if (start === emptyPageAt) {
         // A broken server: more rows promised, none returned.
         return { data: [], limit: requestedLimit, hasNextPage: true, endCursor: 'cursor:stuck' }
@@ -537,6 +540,10 @@ function createCursorWindowApp(
     figbird,
     failWith(error: Error | null) {
       failure = error
+    },
+    failAt(index: number | null, error: Error | null) {
+      failAtIndex = index
+      failAtError = error
     },
     replaceRows(next: Item[]) {
       rows = next
@@ -1233,4 +1240,131 @@ it('useWindowQuery: ErrorBoundary retry recovers from a held cursor protocol err
   t.is($('.deep')?.textContent, '6')
   t.falsy($('.err'))
   unmount()
+})
+
+test('window query: failed cursor chain rebuild surfaces error instead of hanging in loading', async t => {
+  const app = createCursorWindowApp(makeRows(8))
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const deepRange = { start: 4, end: 6 }
+  const read = readSettledWindow(ref, deepRange)
+  const initial = await read.promise
+  t.is(initial.status, 'success')
+  if (initial.status !== 'success') return
+  t.is(initial.data.get(4)?.id, 5)
+  t.is(initial.data.get(5)?.id, 6)
+
+  // Insert a row at the front so page 0's realtime refetch retires pages 2 and 4
+  // and rebuilds cached page 2 (`cursor:2`), whose revalidation fails.
+  const inserted: Item = { id: 99, ownerId: 1, rank: 0, title: 'Inserted' }
+  app.replaceRows([inserted, ...makeRows(8)])
+  app.failAt(2, new Error('rebuild failed'))
+
+  const rebuildResult = new Promise<WindowQueryState<Item>>(resolve => {
+    const unsubscribe = ref.subscribe(
+      () => {
+        const snapshot = ref.getSnapshot(deepRange)
+        if (snapshot.status === 'error') {
+          unsubscribe()
+          resolve(snapshot)
+        }
+      },
+      { range: deepRange },
+    )
+  })
+  app.emit('created', inserted)
+
+  const failed = await rebuildResult
+  t.is(failed.status, 'error')
+  t.is(failed.error?.message, 'rebuild failed')
+  t.false(failed.isFetching)
+  t.is(failed.data.get(0)?.id, 99)
+  t.is(failed.data.get(2), undefined)
+  await t.throwsAsync(ref.suspensePromise(deepRange), { message: 'rebuild failed' })
+
+  // Clearing the failure and refetching recovers the rebuilt chain.
+  app.failAt(null, null)
+  const recovered = new Promise<WindowQueryState<Item>>(resolve => {
+    const unsubscribe = ref.subscribe(
+      () => {
+        const snapshot = ref.getSnapshot(deepRange)
+        if (
+          snapshot.status === 'success' &&
+          !snapshot.isFetching &&
+          snapshot.data.get(4)?.id === 4
+        ) {
+          unsubscribe()
+          resolve(snapshot)
+        }
+      },
+      { range: deepRange },
+    )
+  })
+  ref.refetch()
+  const ok = await recovered
+  t.is(ok.status, 'success')
+  t.is(ok.data.get(4)?.id, 4)
+  read.unsubscribe()
+})
+
+test('window query: scrolling with staleTime 0 does not refetch retained pages', async t => {
+  const { figbird, feathers } = createTestApp(schema, {
+    items: { data: keyed(makeRows(60)) },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 10,
+    preloadPages: 1,
+    maxPages: 5,
+  })
+
+  const first = readSettledWindow(ref, { start: 0, end: 5 }, 0)
+  await first.promise
+  t.is(feathers.service('items').counts.find, 2)
+
+  // Synchronous unsubscribe + subscribe mimics useSyncExternalStore on range scroll.
+  first.unsubscribe()
+  const second = readSettledWindow(ref, { start: 10, end: 15 }, 0)
+  await second.promise
+  // Only the newly preloaded page 20 should fetch; pages 0 and 10 stay retained.
+  t.is(feathers.service('items').counts.find, 3)
+
+  // Scrolling back into retained pages performs zero refetches.
+  second.unsubscribe()
+  const back = readSettledWindow(ref, { start: 0, end: 5 }, 0)
+  await back.promise
+  t.is(feathers.service('items').counts.find, 3)
+  back.unsubscribe()
+})
+
+test('window query: unmounting last reader with leftover settled cold read does not refetch before cleanup', async t => {
+  const { figbird, feathers } = createTestApp(schema, {
+    items: { data: keyed(makeRows(80)) },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+  const query = figbird.q.items.orderBy('rank', 'asc')
+  const config = { pageSize: 10, preloadPages: 0, maxPages: 4 }
+  const ref = figbird.window(query, config)
+
+  // Settle an abandoned cold read with staleTime: 0 on [20, 25].
+  await ref.suspensePromise({ start: 20, end: 25 }, 0)
+  t.is(feathers.service('items').counts.find, 1)
+
+  // Subscribe a real owner with staleTime: 60_000 on [0, 5].
+  const owner = readSettledWindow(ref, { start: 0, end: 5 }, 60_000)
+  await owner.promise
+  const findsBeforeUnmount = feathers.service('items').counts.find
+  t.is(findsBeforeUnmount, 2)
+
+  // Unmounting the last owner must clean up without refetching retained pages.
+  owner.unsubscribe()
+  await new Promise<void>(resolve => setTimeout(resolve, 20))
+  t.is(feathers.service('items').counts.find, findsBeforeUnmount)
+  t.not(figbird.window(query, config), ref)
 })

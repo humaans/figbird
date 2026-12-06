@@ -166,6 +166,7 @@ export class WindowQueryRef<
   #failedReadRetries = new Map<string, FailedReadRetry>()
   #syncScheduled = false
   #notifyScheduled = false
+  #hasUnclaimedColdRead = false
   #clock = 0
   #version = 0
   #pagerEpoch = 0
@@ -246,6 +247,8 @@ export class WindowQueryRef<
     const staleTime = this.#resolveStaleTime(options.staleTime)
     const wasUnowned = this.#lifetime.owners.size === 0
     const hadPagesBefore = this.#pages.size > 0
+    const hadUnclaimedColdRead = this.#hasUnclaimedColdRead
+    this.#hasUnclaimedColdRead = false
     this.#lifetime.acquire(listener, {
       listener,
       range,
@@ -258,7 +261,9 @@ export class WindowQueryRef<
       this.#releaseColdRead(key)
     }
     this.#syncPages({
-      forceFreshnessCheck: wasUnowned && hadPagesBefore && claim === null,
+      // Only re-check freshness when an unowned cold read expired past COLD_START_ADOPTION_MS;
+      // synchronous owner handoffs (range scroll or StrictMode resubscribe) keep retained pages.
+      forceFreshnessCheck: wasUnowned && hadPagesBefore && hadUnclaimedColdRead && claim === null,
       fetchedAfter: claim?.kind === 'check' ? claim.fetchedAfter : undefined,
     })
 
@@ -424,11 +429,9 @@ export class WindowQueryRef<
     this.#failedReadRetries.delete(key)
     return this.#lifetime.read(key, { range, staleTime }, () => {
       if (this.#pages.size === 0) {
-        this.#renderRead.started(
-          this.#lifetime.owners.size === 0,
-          staleTime,
-          this.#host.queryStore.fetchRevision,
-        )
+        const unowned = this.#lifetime.owners.size === 0
+        if (unowned) this.#hasUnclaimedColdRead = true
+        this.#renderRead.started(unowned, staleTime, this.#host.queryStore.fetchRevision)
       }
       this.#syncPages()
       this.#settleColdReads()
@@ -572,10 +575,12 @@ export class WindowQueryRef<
     const state = page.ref.getSnapshot()
     const wasRevalidating = page.revalidating
     if (!state.isFetching) page.revalidating = false
-    // A revalidating or errored page's cached rows must not advance the chain or re-trigger protocol checks.
+    // A revalidating page's cached rows must not advance the chain or re-trigger protocol checks.
     if (state.status === 'success' && !page.revalidating) {
-      if (state.error) {
-        if (wasRevalidating && !this.#retired) page.failure = state.error
+      if (state.error && wasRevalidating) {
+        // Both chain-rebuild revalidations and protocol-error retries cannot trust
+        // stale cached rows when the refetch fails; surface the failure directly.
+        page.failure = state.error
       } else {
         const metadata = page.ref.rootMetadata()
         page.failure = undefined
@@ -636,6 +641,7 @@ export class WindowQueryRef<
     }
     const pages = Array.from(this.#pages.values()).sort((a, b) => a.start - b.start)
     for (const page of pages) {
+      if (page.failure) continue
       const state = page.ref.getSnapshot()
       if (state.status !== 'success') continue
       state.data.forEach((item, index) => data.set(page.start + index, item))
@@ -663,8 +669,9 @@ export class WindowQueryRef<
   }
 
   #syncPageFreshness(force = false, fetchedAfter?: number): void {
-    // Do not downgrade page staleTime when the last owner just left before cleanup.
-    if (this.#lifetime.owners.size === 0 && this.#lifetime.reads.size === 0) return
+    // Do not downgrade page staleTime when the last owner just left before cleanup,
+    // even if a leftover settled cold read is still in #lifetime.reads.
+    if (this.#lifetime.owners.size === 0 && !this.#hasPendingColdReads()) return
     const staleTime = this.#effectiveStaleTime()
     for (const page of this.#pages.values()) {
       if (!force && page.staleTime === staleTime) continue
@@ -684,8 +691,9 @@ export class WindowQueryRef<
     const state = page.ref.getSnapshot()
     return {
       start,
-      status: page.revalidating ? 'loading' : state.status,
-      rowCount: state.status === 'success' && !page.revalidating ? state.data.length : 0,
+      status: page.revalidating ? 'loading' : page.failure ? 'error' : state.status,
+      rowCount:
+        state.status === 'success' && !page.revalidating && !page.failure ? state.data.length : 0,
     }
   }
 
@@ -831,6 +839,7 @@ export class WindowQueryRef<
     this.#lifetime.scheduleCleanup(
       () => {
         if (this.#hasPendingColdReads()) {
+          this.#hasUnclaimedColdRead = true
           this.#renderRead.handoffToAwaitingRender(() =>
             this.#handleLeaseExpired(() => this.#onLeaseExpired?.()),
           )
@@ -865,6 +874,7 @@ export class WindowQueryRef<
     this.#total = undefined
     this.#snapshotCache.clear()
     this.#failedReadRetries.clear()
+    this.#hasUnclaimedColdRead = false
     this.#renderRead.reset()
     this.#lifetime.reset()
     this.#onEvict?.()
