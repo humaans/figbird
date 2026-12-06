@@ -4,6 +4,8 @@ import { Figbird } from '../lib/core/figbird'
 import { createSchema, service } from '../lib/core/schema'
 import { compareValues, type ValueComparator } from '../lib/core/sort'
 import { mockFeathers } from './helpers'
+import { flushTasks } from './clock'
+import { deferred } from './mutation-test-helpers'
 
 /**
  * Window maintenance: server-window finds merge realtime events locally when the
@@ -86,6 +88,7 @@ async function watch(
   }
   return {
     unsub,
+    refetch: () => ref.refetch(),
     texts: () => (snapshot().data as Note[]).map(note => note.text),
     total: () => (snapshot().meta as { total: number }).total,
   }
@@ -555,6 +558,52 @@ test('server page cap: a plain filter page does not grow past the cap', async t 
   unsub()
 })
 
+test('an observed default cap survives a complete refetch and bounds subsequent creates', async t => {
+  const { figbird, notes } = createApp({ defaultLimit: 2 })
+  const { texts, total, unsub } = await watch(figbird, { tag: 'x' })
+  t.teardown(unsub)
+  serverRemove(notes, 1)
+  await settle()
+  serverRemove(notes, 2)
+  await settle()
+  t.deepEqual(texts(), ['c', 'd'])
+  t.is(total(), 2)
+
+  serverCreate(notes, { id: 5, text: 'e', rank: 5, tag: 'x', updatedAt: 1 })
+  await settle()
+  t.deepEqual(texts(), ['c', 'd'])
+  t.is(total(), 3)
+  const inspected = figbird.inspect()[0]!
+  t.is(inspected.classification, 'server-window')
+  t.is(inspected.realtimeStrategy, 'refetch')
+})
+
+test('a find served from a complete local collection keeps its observed default cap', async t => {
+  const { figbird, notes } = createApp({ defaultLimit: 2, defaultSort: { rank: 1 } })
+  const { texts, total, unsub, refetch } = await watch(figbird, { tag: 'x' })
+  t.teardown(unsub)
+  const all = figbird.query(figbird.q.notes.all())
+  t.teardown(all.subscribe(() => {}))
+  await settle()
+  const finds = notes.counts.find
+
+  refetch()
+  await settle()
+  t.deepEqual(texts(), ['a', 'b'])
+  t.is(total(), 4)
+  t.is(notes.counts.find, finds)
+  t.deepEqual(figbird.inspect().find(row => row.query?.tag === 'x')?.classificationReasons, [
+    { code: 'window-filter', detail: 'observed server page cap: 2' },
+  ])
+
+  // Realtime events on the materialized service must also respect the observed page cap.
+  serverCreate(notes, { id: 5, text: 'e', rank: 5, tag: 'x', updatedAt: 1 })
+  await settle()
+  t.deepEqual(texts(), ['a', 'b'])
+  t.is(total(), 5)
+  t.is(notes.counts.find, finds)
+})
+
 test('server page cap: an in-place patch still merges without a refetch', async t => {
   for (const query of [{ $sort: { rank: 1 } }, { tag: 'x' }]) {
     const { figbird, notes } = createApp({ defaultLimit: 2 })
@@ -690,5 +739,135 @@ test('server page cap: query reapply reconciles instead of rebuilding from the e
   )
   await settle()
   t.is(notes.counts.find, finds + 1)
+  unsub()
+})
+
+test('server page cap: in-flight removal replayed onto a capped page removes the visible row', async t => {
+  const { figbird, notes } = createApp({ defaultLimit: 2 })
+  t.teardown(() => figbird.dispose())
+  const captured = deferred<void>()
+  const releaseResponse = deferred<void>()
+  const originalFind = notes.find.bind(notes)
+  notes.find = async params => {
+    const snapshot = await originalFind(params)
+    captured.resolve()
+    await releaseResponse.promise
+    return snapshot
+  }
+
+  const ref = figbird.queryDesc(
+    { serviceName: 'notes', method: 'find', params: { query: { tag: 'x' } } },
+    { realtime: 'merge' },
+  )
+  const snapshots: Array<{ ids: number[]; total: number | undefined }> = []
+  t.teardown(
+    ref.subscribe(state => {
+      if (state.status === 'success') {
+        snapshots.push({ ids: state.data.map(row => row.id), total: state.meta.total })
+      }
+    }),
+  )
+  await captured.promise
+
+  // The response has already captured rows [1, 2] and total 4.
+  serverRemove(notes, 1)
+  await flushTasks()
+  notes.find = originalFind
+  releaseResponse.resolve()
+  await flushTasks()
+
+  // Inspect the first published success, before a trailing refetch can hide a missed replay.
+  t.deepEqual(snapshots[0], { ids: [2], total: 3 })
+})
+
+test('server page cap: stale-entity rebase keeps capped page membership intact', async t => {
+  const { figbird, notes } = createApp({ defaultLimit: 2 })
+  // Cache entity 1 via a get query, then update it to a newer revision that no
+  // longer matches tag: 'x' while the find response still returns the stale row.
+  const getRef = figbird.queryDesc(
+    { serviceName: 'notes', method: 'get', resourceId: 1 },
+    { realtime: 'merge' },
+  )
+  const unsubGet = getRef.subscribe(() => {})
+  await settle()
+  notes.emit('patched', { id: 1, text: 'a', rank: 1, tag: 'other', updatedAt: 5 })
+  await settle()
+
+  const ref = figbird.queryDesc(
+    { serviceName: 'notes', method: 'find', params: { query: { tag: 'x' } } },
+    { realtime: 'merge' },
+  )
+  const unsub = ref.subscribe(() => {})
+  await settle()
+
+  // Server returned [1(v1), 2(v1)] with total 4 (observed cap 2). Because the
+  // page is treated as a server-window (not local-exact), rebaseMembership is
+  // disabled and the newer entity is kept in place rather than shrinking the page.
+  const rows = (ref.getSnapshot()?.data ?? []) as Note[]
+  t.is(rows.length, 2)
+  t.is(rows[0]?.id, 1)
+  t.is(rows[0]?.tag, 'other')
+  unsub()
+  unsubGet()
+})
+
+test('server page cap: a larger server response clears a previously observed cap', async t => {
+  let limit = 2
+  const feathers = mockFeathers({ notes: { data: seed() } }, { queryAwareFind: true })
+  const notes = feathers.service('notes')
+  const originalFind = notes.find.bind(notes)
+  notes.find = async params => {
+    const res = await originalFind({
+      ...params,
+      query: { ...(params?.query ?? {}), $limit: limit },
+    })
+    return res
+  }
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+    eventBatchInterval: 0,
+    reconcileCooldown: 0,
+  })
+
+  const { texts, unsub } = await watch(figbird, { tag: 'x' })
+  t.deepEqual(texts(), ['a', 'b'])
+  t.is(figbird.inspect()[0]?.classification, 'server-window')
+
+  // Server raises its default page size to 10; refetch disproves cap 2.
+  limit = 10
+  await figbird.refetch('notes')
+  await settle()
+
+  t.deepEqual(texts(), ['a', 'b', 'c', 'd'])
+  t.is(figbird.inspect()[0]?.classification, 'local-exact')
+  t.is(figbird.inspect()[0]?.realtimeStrategy, 'merge')
+
+  const finds = notes.counts.find
+  serverCreate(notes, { id: 9, text: 'z', rank: 9, tag: 'x', updatedAt: 1 })
+  await settle()
+  t.is(notes.counts.find, finds)
+  t.deepEqual(texts(), ['a', 'b', 'c', 'd', 'z'])
+  unsub()
+})
+
+test('server page cap: a $skip page without $limit retains its observed cap', async t => {
+  const { figbird, notes } = createApp({ defaultLimit: 2 })
+  const { texts, unsub } = await watch(figbird, { tag: 'x', $skip: 1 })
+  t.deepEqual(texts(), ['b', 'c'])
+  t.is(figbird.inspect()[0]?.classification, 'server-window')
+
+  // Removing row 4 leaves total 3 (skip 1 + 2 rows = 3 -> no longer truncated),
+  // but the previously observed cap of 2 must still be retained.
+  serverRemove(notes, 4)
+  await figbird.refetch('notes')
+  await settle()
+  t.deepEqual(texts(), ['b', 'c'])
+  t.is(figbird.inspect()[0]?.classification, 'server-window')
+
+  // Creating a new row must not grow the page past the retained cap of 2.
+  serverCreate(notes, { id: 9, text: 'z', rank: 9, tag: 'x', updatedAt: 1 })
+  await settle()
+  t.true(texts().length <= 2)
   unsub()
 })
