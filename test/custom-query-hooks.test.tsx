@@ -320,3 +320,55 @@ for (const gcTime of [1000, 0]) {
     d.unmount()
   })
 }
+
+it('custom q: a failed non-Suspense read that unmounts does not poison a later Suspense mount', async t => {
+  const { figbird: original, adapter } = app()
+  original.dispose()
+  const clock = new TestClock()
+  const figbird = new Figbird({ schema, adapter, clock, retry: false, gcTime: 60_000 })
+  t.teardown(() => figbird.dispose())
+  let calls = 0
+  adapter.call = async () => {
+    calls++
+    if (calls === 1) throw new Error('transient failure')
+    return { id: 1, status: 'recovered' }
+  }
+  const builder = q.jobs.getCheck({ id: 1 })
+
+  function NonSuspense() {
+    const result = useQueryResult(builder, { suspense: false })
+    return <span className='state'>{result.status}</span>
+  }
+  function SuspenseReader() {
+    const data = useQuery(builder)
+    return <span className='status'>{data.status}</span>
+  }
+
+  const d1 = dom()
+  d1.render(
+    <FigbirdProvider figbird={figbird}>
+      <NonSuspense />
+    </FigbirdProvider>,
+  )
+  await d1.flush()
+  t.is(d1.$('.state')?.textContent, 'error')
+  t.is(calls, 1)
+  d1.unmount()
+  await flushTasks()
+
+  const d2 = dom({ onCaughtError: () => {} })
+  d2.render(
+    <FigbirdProvider figbird={figbird}>
+      <FailureBoundary>
+        <Suspense fallback={<div className='loading'>Loading</div>}>
+          <SuspenseReader />
+        </Suspense>
+      </FailureBoundary>
+    </FigbirdProvider>,
+  )
+  await d2.flush()
+  t.falsy(d2.$('.failed'))
+  t.is(d2.$('.status')?.textContent, 'recovered')
+  t.is(calls, 2)
+  d2.unmount()
+})

@@ -19,6 +19,7 @@ interface CustomQueryHost<T> {
   onActive(): void
   onIdle(): void
   onSettled(): void
+  onLeaseExpired(): void
   onAbandoned(): void
 }
 
@@ -94,6 +95,7 @@ export class CustomQueryRef<T> {
     if (
       this.#state.status === 'idle' ||
       this.#invalidated ||
+      (this.#state.status === 'success' && this.#state.error !== null && !this.#pending) ||
       (freshness.kind === 'check' &&
         !isWithinStaleTime(this.#fetchedAt, freshness.staleTime, this.#host.clock.now()))
     ) {
@@ -110,13 +112,18 @@ export class CustomQueryRef<T> {
           if (this.#pending) {
             // A render is suspended on this read; hand it over so settling keeps the lease.
             if (this.#lifetime.awaited) {
-              this.#lifetime.handoffToAwaitingRender(() => this.#host.onSettled())
+              this.#lifetime.handoffToAwaitingRender(() => this.#host.onLeaseExpired())
             }
             return false
           }
           return true
         },
-        () => this.#host.onIdle(),
+        () => {
+          // Don't idle-retain a failed read: there is no cached value to reuse, and a
+          // later Suspense mount would throw the stale error without fetching.
+          if (this.#state.status === 'error') this.#host.onAbandoned()
+          else this.#host.onIdle()
+        },
       )
       this.#host.onChange()
     }
@@ -329,8 +336,16 @@ export class CustomQueryRef<T> {
     this.#settle()
     this.#notify()
     if (!this.#lifetime.owned) {
-      if (this.#adopted && !this.#lifetime.leased) this.#host.onIdle()
-      else this.#host.onSettled()
+      if (this.#state.status === 'error') {
+        if (this.#lifetime.leased || this.#lifetime.awaited) this.#host.onSettled()
+        else this.#host.onAbandoned()
+      } else if (this.#adopted) {
+        // Retention postpones expiry while renderReadRetained is true, so handed-off
+        // results stay alive for their lease and expire cleanly if the render abandons.
+        this.#host.onIdle()
+      } else {
+        this.#host.onSettled()
+      }
     }
   }
 

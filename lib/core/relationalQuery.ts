@@ -188,6 +188,7 @@ export interface RelationalRootOverride {
 
 interface RelationalQueryOptions {
   onIdle?: () => void
+  onLeaseExpired?: () => void
   defaultStaleTime?: number
   root?: RelationalRootOverride
 }
@@ -268,6 +269,7 @@ export class RelationalQueryRef<
   }
 
   #onIdle: (() => void) | null
+  #onLeaseExpired: (() => void) | null
   #onEvict: (() => void) | null = null
   #name: string | undefined
   #rootOverride: RelationalRootOverride | null
@@ -288,6 +290,7 @@ export class RelationalQueryRef<
     this.#relationPlans = compileRelations(ast, schema, ast.snapshot ? 'disabled' : 'merge')
     this.#queryId = `rq/${hashObject(options?.root ? { ast, root: options.root } : ast)}`
     this.#onIdle = options?.onIdle ?? null
+    this.#onLeaseExpired = options?.onLeaseExpired ?? null
     this.#onEvict = onEvict ?? null
     this.#defaultStaleTime = options?.defaultStaleTime ?? 0
     this.#lifetime = new RelationalQueryLifetime(host.clock, this.#defaultStaleTime)
@@ -482,7 +485,7 @@ export class RelationalQueryRef<
         if (!this.#lifetime.awaited) return true
         // A render is suspended on this read. Tearing the graph down would leave its
         // promise unsettled, so the read stays and is handed over to that render.
-        this.#lifetime.handoffToAwaitingRender(() => this.#onIdle?.())
+        this.#lifetime.handoffToAwaitingRender(() => this.#onLeaseExpired?.())
         return false
       },
       () => this.#cleanup(),

@@ -603,3 +603,66 @@ test('custom q: inspect reports itemCount 0 for null or undefined results', asyn
     unsub()
   }
 })
+
+test('custom q: an abandoned handed-off read expires after its render lease under gcTime 0', async t => {
+  const { figbird: original, adapter } = app()
+  original.dispose()
+  const clock = new TestClock()
+  const figbird = new Figbird({ schema, adapter, clock, gcTime: 0, staleTime: 0, retry: false })
+  t.teardown(() => figbird.dispose())
+  const gate = deferred<{ id: number; status: string }>()
+  adapter.call = () => gate.promise
+
+  const builder = figbird.q.jobs.getCheck({ id: 1 })
+  const prepared = figbird.prepare(builder)
+  const firstRef = figbird.query(builder)
+  const read = firstRef.suspensePromise()
+
+  // Release the pin before settlement; the awaiting render takes over the lease, then abandons.
+  prepared.release()
+  await clock.advance(0)
+  gate.resolve({ id: 1, status: 'handed-off' })
+  await read
+  await clock.advance(10)
+  t.is(figbird.inspect().length, 1, 'retained while the render lease is active')
+
+  // Once the render lease expires, idle retention disposes and evicts the abandoned entry.
+  await clock.advance(RENDER_READ_LEASE_MS)
+  t.deepEqual(figbird.inspect(), [])
+  t.not(figbird.query(builder), firstRef)
+})
+
+test('custom q: a warm query with a background refetch error retries on a new subscription', async t => {
+  const { figbird: original, adapter } = app()
+  original.dispose()
+  const clock = new TestClock()
+  const figbird = new Figbird({ schema, adapter, clock, staleTime: 60_000, retry: false })
+  t.teardown(() => figbird.dispose())
+  let calls = 0
+  adapter.call = async () => {
+    calls++
+    if (calls === 2) throw new Error('background failure')
+    return { id: 1, status: `v${calls}` }
+  }
+
+  const builder = figbird.q.jobs.getCheck({ id: 1 })
+  const ref = figbird.query(builder)
+  const unsub1 = ref.subscribe(() => {})
+  await waitFor(() => ref.getSnapshot().status === 'success', 'initial fetch')
+  t.deepEqual(ref.getSnapshot().data, { id: 1, status: 'v1' })
+
+  ref.refetch()
+  await waitFor(() => ref.getSnapshot().error !== null, 'background refetch failure')
+  t.is(ref.getSnapshot().status, 'success')
+  t.is(ref.getSnapshot().error?.message, 'background failure')
+
+  // A new subscriber arriving within staleTime retries the failed background refetch.
+  const unsub2 = ref.subscribe(() => {}, { staleTime: 60_000 })
+  await waitFor(
+    () => calls === 3 && !ref.getSnapshot().isFetching && ref.getSnapshot().error === null,
+    'recovery fetch',
+  )
+  t.deepEqual(ref.getSnapshot().data, { id: 1, status: 'v3' })
+  unsub1()
+  unsub2()
+})

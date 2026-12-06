@@ -551,6 +551,7 @@ export class Figbird<
         {
           defaultStaleTime: this.#staleTime,
           onIdle: () => trimAbandonedReads(this.#relationalQueryCache, ref),
+          onLeaseExpired: () => trimAbandonedReads(this.#relationalQueryCache, undefined),
         },
       )
       // oxlint-disable-next-line @typescript-eslint/no-explicit-any
@@ -585,6 +586,7 @@ export class Figbird<
           if (this.#customQueryCache.get(key) === ref) this.#customRetention.retain(key)
         },
         onSettled: () => trimAbandonedReads(this.#customQueryCache, ref),
+        onLeaseExpired: () => trimAbandonedReads(this.#customQueryCache, undefined),
         onAbandoned: () => {
           if (this.#customQueryCache.get(key) !== ref) return
           this.#customQueryCache.delete(key)
