@@ -7,13 +7,12 @@
  * `max(chunk, data)` instead of `chunk + data`.
  *
  * Write-side lessons on this screen:
- * - Optimistic writes to the same record serialize automatically and rebase over
- *   server responses and failures — no need to lock the toolbar during edits.
- * - `useMutating` surfaces a live "Syncing" indicator (and mirrors it on the
- *   matching row in IssueList).
+ * - Fire-and-forget optimistic writes call `m` directly — writes to the same
+ *   record serialize and rebase automatically without locking the toolbar.
+ * - `useMutating` surfaces a live "syncing" pill (mirrored on IssueList).
  * - Archive commits across two services atomically via `figbird.transaction()`.
- * - Delete uses `m.issues.confirmed.remove()` so destructive removal waits for
- *   the server ack before disappearing.
+ * - Delete uses `m.issues.confirmed.remove()` + `useAction` so destructive
+ *   removal holds its pending label and waits for the server ack.
  */
 
 import { isItemRemovedError } from 'figbird'
@@ -78,50 +77,8 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
   // Preloaded reference sets — answered locally from the materialized cache.
   const [users, teams, labels] = useQueries([q.users, q.teams, q.labels])
 
-  // Inline property edits and toolbar actions. Writes to the same record serialize
-  // automatically on Figbird's per-record lane and rebase over responses/failures,
-  // so rapid clicks (e.g. Boost 3× or Close + Reassign on Slow latency) stack
-  // optimistically without locking the UI.
-  const setAssignee = useAction('reassign', (assigneeId: number) =>
-    m.issues.patch(issue!.id, { assigneeId }),
-  )
-  const setTeam = useAction('move-team', (teamId: number) => m.issues.patch(issue!.id, { teamId }))
-  const boost = useAction('boost', () =>
-    m.issues.patch(issue!.id, { priorityScore: Math.min(99, issue!.priorityScore + 12) }),
-  )
-  const toggleStatus = useAction('toggle-status', () =>
-    m.issues.patch(issue!.id, { status: issue!.status === 'open' ? 'closed' : 'open' }),
-  )
-  const addLabel = useAction('add-label', (labelId: number) =>
-    // Creating the junction row is enough — the realtime event on issueLabels flows
-    // through the two-hop 'labels' relation and the new label appears in place.
-    m.issueLabels.create({ id: nextClientId(), issueId: issue!.id, labelId }),
-  )
-  const removeLabel = useAction('remove-label', (junctionId: number) =>
-    m.issueLabels.remove(junctionId),
-  )
-
-  // Atomic multi-service transaction: create the archive record and remove the
-  // active issue in one server commit (or roll back both together on failure).
-  const archive = useAction('archive', async () => {
-    const target = issue!
-    const pending = figbird.transaction(tx => {
-      tx.m.archivedIssues.create({
-        id: target.id,
-        title: target.title,
-        assigneeId: target.assigneeId,
-        teamId: target.teamId,
-        deletedAt: new Date().toISOString(),
-        deletionReason: 'Archived from workspace',
-      })
-      tx.m.issues.remove(target.id)
-    })
-    navigate('/')
-    await pending
-  })
-
-  // Confirmed write: destructive deletion waits for the server ack before removing
-  // the record from cache and leaving the screen.
+  // Confirmed write with local pending/error UI: destructive deletion waits for
+  // the server ack before removing the record from cache and leaving the screen.
   const remove = useAction('delete', async () => {
     await m.issues.confirmed.remove(issue!.id)
     navigate('/')
@@ -151,6 +108,31 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
     )
   }
 
+  // Atomic multi-service transaction: create the archive record and remove the
+  // active issue in one server commit (or roll back both together on failure).
+  const archive = () => {
+    void figbird
+      .transaction(tx => {
+        tx.m.archivedIssues.create({
+          id: issue.id,
+          title: issue.title,
+          assigneeId: issue.assigneeId,
+          teamId: issue.teamId,
+          deletedAt: new Date().toISOString(),
+          deletionReason: 'Archived from workspace',
+        })
+        tx.m.issues.remove(issue.id)
+      })
+      .catch(() => {})
+    navigate('/')
+  }
+
+  // Optimistic patches settle in the background; global `EventToasts` reports
+  // any rollback via `figbird.events`.
+  const patchIssue = (patch: Partial<typeof issue>) => {
+    void m.issues.patch(issue.id, patch).catch(() => {})
+  }
+
   // The foreign key is part of the optimistic root projection. Resolve it against
   // the already-materialized reference lists as a final UI fallback while a cold
   // relational leaf is fetched.
@@ -158,7 +140,6 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
   const team = issue.team ?? teams.find(candidate => candidate.id === issue.teamId)
   const existingLabelIds = new Set(issue.labels.map(label => label.id))
   const availableLabels = labels.filter(label => !existingLabelIds.has(label.id))
-  const junctionByLabelId = new Map(issue.issueLabels.map(link => [link.labelId, link.id]))
 
   return (
     <main className='detail'>
@@ -213,7 +194,7 @@ queries: ({ params }) => [
             <select
               aria-label='Assignee'
               value={issue.assigneeId}
-              onChange={e => void setAssignee.run(Number(e.target.value))}
+              onChange={e => patchIssue({ assigneeId: Number(e.target.value) })}
             >
               {users.map(user => (
                 <option key={user.id} value={user.id}>
@@ -234,7 +215,7 @@ queries: ({ params }) => [
             <select
               aria-label='Team'
               value={issue.teamId}
-              onChange={e => void setTeam.run(Number(e.target.value))}
+              onChange={e => patchIssue({ teamId: Number(e.target.value) })}
             >
               {teams.map(candidate => (
                 <option key={candidate.id} value={candidate.id}>
@@ -246,15 +227,15 @@ queries: ({ params }) => [
         </div>
         <div className='label-row'>
           {issue.labels.map(label => {
-            const junctionId = junctionByLabelId.get(label.id)
+            const link = issue.issueLabels.find(row => row.labelId === label.id)
             return (
               <span key={label.id} className={`label ${label.tone}`}>
                 {label.name}
-                {junctionId != null ? (
+                {link ? (
                   <button
                     type='button'
                     className='label-remove'
-                    onClick={() => void removeLabel.run(junctionId)}
+                    onClick={() => void m.issueLabels.remove(link.id).catch(() => {})}
                     aria-label={`Remove ${label.name} label`}
                     title={`Remove ${label.name}`}
                   >
@@ -270,8 +251,12 @@ queries: ({ params }) => [
               aria-label='Add label'
               value=''
               onChange={e => {
-                const nextId = Number(e.target.value)
-                if (Number.isFinite(nextId) && nextId > 0) void addLabel.run(nextId)
+                const labelId = Number(e.target.value)
+                if (Number.isFinite(labelId) && labelId > 0) {
+                  void m.issueLabels
+                    .create({ id: nextClientId(), issueId: issue.id, labelId })
+                    .catch(() => {})
+                }
               }}
             >
               <option value=''>+ label</option>
@@ -290,15 +275,21 @@ queries: ({ params }) => [
       <TasksPanel key={issue.id} issueId={issue.id} users={users} />
 
       <div className='action-toolbar'>
-        <button className='link' onClick={() => void boost.run()}>
+        <button
+          className='link'
+          onClick={() => patchIssue({ priorityScore: Math.min(99, issue.priorityScore + 12) })}
+        >
           Boost +12
         </button>
         <Sep />
-        <button className='link' onClick={() => void toggleStatus.run()}>
+        <button
+          className='link'
+          onClick={() => patchIssue({ status: issue.status === 'open' ? 'closed' : 'open' })}
+        >
           {issue.status === 'open' ? 'Close' : 'Reopen'}
         </button>
         <Sep />
-        <button className='link' onClick={() => void archive.run()}>
+        <button className='link' onClick={archive}>
           Archive
         </button>
         <Sep />
@@ -314,9 +305,8 @@ queries: ({ params }) => [
         <span className='spacer' />
         <Explain
           label='Serialized optimistic writes, transactions & confirmed'
-          query={`// optimistic writes to one record serialize and
-// rebase automatically — try rapid-clicking
-// Boost +12 under Slow latency:
+          query={`// optimistic writes call m directly — writes to one
+// record serialize and rebase automatically:
 m.issues.patch(issue.id, { priorityScore: next })
 
 // Archive moves across two services atomically:
@@ -325,20 +315,24 @@ figbird.transaction(tx => {
   tx.m.issues.remove(issue.id)
 })
 
-// Delete opts into confirmed (waits for ack):
-await m.issues.confirmed.remove(issue.id)
+// Delete opts into confirmed + useAction for pending UI:
+const remove = useAction('delete', async () => {
+  await m.issues.confirmed.remove(issue.id)
+  navigate('/')
+})
 
 // cross-surface indicator (also shown on IssueList):
 const syncing = useMutating({
   service: 'issues', id: issue.id })`}
         >
-          Optimistic writes to the same record serialize on a per-record lane and rebase over server
-          responses and failures — so there is no need to lock the toolbar. Try switching latency to{' '}
+          Fire-and-forget optimistic writes call <code>m</code> directly with no hook setup — writes
+          to the same record serialize on a per-record lane and rebase over server responses and
+          failures, so there is no need to lock the toolbar. Try switching latency to{' '}
           <strong>slow</strong> and rapid-clicking <strong>Boost +12</strong> or changing Assignee
           and Status in quick succession. <strong>Archive</strong> runs an atomic two-service{' '}
-          <code>figbird.transaction()</code> (both sides project and roll back together), while{' '}
-          <strong>Delete</strong> uses <code>m.issues.confirmed.remove()</code> to wait for server
-          confirmation before disappearing.
+          <code>figbird.transaction()</code>, while <strong>Delete</strong> uses{' '}
+          <code>m.issues.confirmed.remove()</code> with <code>useAction</code> to hold its pending
+          state until the server confirms.
         </Explain>
         <button className='link' onClick={refetch} disabled={isFetching}>
           Refetch

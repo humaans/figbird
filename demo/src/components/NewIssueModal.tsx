@@ -71,24 +71,18 @@ function NewIssueForm({ onClose }: { onClose: () => void }) {
       commentIds: [] as number[],
     }
 
-    if (selectedLabelIds.length > 0) {
-      // Atomic multi-service transaction: the issue and its label junction rows
-      // project together in one frame and commit or roll back as one operation.
-      void figbird
-        .transaction(tx => {
-          tx.m.issues.create(payload)
-          for (const labelId of selectedLabelIds) {
-            tx.m.issueLabels.create({ id: nextClientId(), issueId: id, labelId })
-          }
-        })
-        .catch(() => {
-          // Global `figbird.events` toast reports unawaited mutation rollbacks.
-        })
-    } else {
-      void m.issues.create(payload).catch(() => {
-        // Global `figbird.events` toast reports unawaited mutation rollbacks.
-      })
-    }
+    // Global `EventToasts` reports any rollback via `figbird.events` even after
+    // this modal unmounts.
+    const write =
+      selectedLabelIds.length > 0
+        ? figbird.transaction(tx => {
+            tx.m.issues.create(payload)
+            for (const labelId of selectedLabelIds) {
+              tx.m.issueLabels.create({ id: nextClientId(), issueId: id, labelId })
+            }
+          })
+        : m.issues.create(payload)
+    void write.catch(() => {})
 
     onClose()
     navigate(`/issues/${id}`)

@@ -41,6 +41,13 @@ interface CommentThread {
   replies: CommentWithRelations[]
 }
 
+interface ReactionGroup {
+  emoji: string
+  count: number
+  names: string[]
+  myReactionId: number | null
+}
+
 export function CommentsPanel({ issueId }: { issueId: number }) {
   const { data: comments, isFetching } = useQueryResult(issueCommentsQuery({ id: issueId }))
   const users = useQuery(q.users)
@@ -48,24 +55,7 @@ export function CommentsPanel({ issueId }: { issueId: number }) {
   const currentUser = users.find(u => u.id === currentUserId)
   const [replyTo, setReplyTo] = useState<number | null>(null)
 
-  const threads = useMemo<CommentThread[]>(() => {
-    const compareComments = (a: CommentWithRelations, b: CommentWithRelations) =>
-      a.createdAt.localeCompare(b.createdAt) || a.id - b.id
-    const repliesByParent = new Map<number, CommentWithRelations[]>()
-    for (const comment of comments) {
-      if (comment.parentId == null) continue
-      const list = repliesByParent.get(comment.parentId) ?? []
-      list.push(comment)
-      repliesByParent.set(comment.parentId, list)
-    }
-    for (const list of repliesByParent.values()) {
-      list.sort(compareComments)
-    }
-    return comments
-      .filter(comment => comment.parentId == null)
-      .sort(compareComments)
-      .map(root => ({ root, replies: repliesByParent.get(root.id) ?? [] }))
-  }, [comments])
+  const threads = useMemo(() => buildThreads(comments), [comments])
 
   return (
     <section className='comments'>
@@ -140,13 +130,6 @@ prepare(issueCommentsQuery({ id }))`}
   )
 }
 
-interface ReactionGroup {
-  emoji: string
-  count: number
-  names: string[]
-  myReactionId: number | null
-}
-
 function CommentCard({
   comment,
   currentUserId,
@@ -157,35 +140,23 @@ function CommentCard({
   const m = useMutations()
 
   const toggleReaction = (emoji: string, myReactionId: number | null) => {
-    if (myReactionId != null) {
-      void m.reactions.remove(myReactionId)
-    } else {
-      void m.reactions.create({
-        id: nextClientId(),
-        commentId: comment.id,
-        userId: currentUserId,
-        emoji,
-        createdAt: new Date().toISOString(),
-      })
-    }
+    const write =
+      myReactionId != null
+        ? m.reactions.remove(myReactionId)
+        : m.reactions.create({
+            id: nextClientId(),
+            commentId: comment.id,
+            userId: currentUserId,
+            emoji,
+            createdAt: new Date().toISOString(),
+          })
+    void write.catch(() => {})
   }
 
-  const groups = useMemo<ReactionGroup[]>(() => {
-    const byEmoji = new Map<string, ReactionGroup>()
-    for (const reaction of comment.reactions) {
-      let group = byEmoji.get(reaction.emoji)
-      if (!group) {
-        group = { emoji: reaction.emoji, count: 0, names: [], myReactionId: null }
-        byEmoji.set(reaction.emoji, group)
-      }
-      group.count++
-      const name = reaction.user?.name ?? `user ${reaction.userId}`
-      if (!group.names.includes(name)) group.names.push(name)
-      if (reaction.userId === currentUserId) group.myReactionId = reaction.id
-    }
-    return [...byEmoji.values()]
-  }, [comment.reactions, currentUserId])
-
+  const groups = useMemo(
+    () => groupReactions(comment.reactions, currentUserId),
+    [comment.reactions, currentUserId],
+  )
   const existingEmojis = new Set(groups.map(g => g.emoji))
   const addableEmojis = QUICK_EMOJIS.filter(emoji => !existingEmojis.has(emoji))
 
@@ -304,4 +275,44 @@ function CommentComposer({
       </div>
     </form>
   )
+}
+
+function compareComments(a: CommentWithRelations, b: CommentWithRelations): number {
+  return a.createdAt.localeCompare(b.createdAt) || a.id - b.id
+}
+
+function buildThreads(comments: readonly CommentWithRelations[]): CommentThread[] {
+  const repliesByParent = new Map<number, CommentWithRelations[]>()
+  for (const comment of comments) {
+    if (comment.parentId == null) continue
+    const list = repliesByParent.get(comment.parentId) ?? []
+    list.push(comment)
+    repliesByParent.set(comment.parentId, list)
+  }
+  for (const list of repliesByParent.values()) {
+    list.sort(compareComments)
+  }
+  return comments
+    .filter(comment => comment.parentId == null)
+    .sort(compareComments)
+    .map(root => ({ root, replies: repliesByParent.get(root.id) ?? [] }))
+}
+
+function groupReactions(
+  reactions: readonly ReactionWithUser[],
+  currentUserId: number,
+): ReactionGroup[] {
+  const byEmoji = new Map<string, ReactionGroup>()
+  for (const reaction of reactions) {
+    let group = byEmoji.get(reaction.emoji)
+    if (!group) {
+      group = { emoji: reaction.emoji, count: 0, names: [], myReactionId: null }
+      byEmoji.set(reaction.emoji, group)
+    }
+    group.count++
+    const name = reaction.user?.name ?? `user ${reaction.userId}`
+    if (!group.names.includes(name)) group.names.push(name)
+    if (reaction.userId === currentUserId) group.myReactionId = reaction.id
+  }
+  return [...byEmoji.values()]
 }

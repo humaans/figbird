@@ -63,21 +63,7 @@ export function IssueListPane() {
   const toggleHighPriority = () => filterTransition(() => setHighPriority(value => !value))
 
   const filters: ListFilters = { status, teamId, highPriority }
-
-  // The Explain snippet mirrors the chips you actually have active.
-  const whereLines = [
-    ...(status !== 'all' ? [`  status: '${status}',`] : []),
-    ...(teamId != null
-      ? [`  'assignee.teamId': ${teamId}, // ${teams.find(t => t.id === teamId)?.name}`]
-      : []),
-    ...(highPriority
-      ? [`  $priorityBand: 'high', // custom operator registered on FeathersAdapter`]
-      : []),
-  ]
-  const filterSnippet =
-    whereLines.length > 0
-      ? `q.issues.where({\n${whereLines.join('\n')}\n})`
-      : `// no filters active — toggle some chips and\n// reopen this popover; it reflects live state\nq.issues.where({})`
+  const filterSnippet = formatFilterSnippet(filters, teams)
 
   return (
     <aside className='list'>
@@ -347,4 +333,21 @@ function ListSkeleton() {
       <SkeletonRows count={8} />
     </>
   )
+}
+
+function formatFilterSnippet(filters: ListFilters, teams: readonly Team[]): string {
+  const lines = [
+    ...(filters.status !== 'all' ? [`  status: '${filters.status}',`] : []),
+    ...(filters.teamId != null
+      ? [
+          `  'assignee.teamId': ${filters.teamId}, // ${teams.find(t => t.id === filters.teamId)?.name}`,
+        ]
+      : []),
+    ...(filters.highPriority
+      ? [`  $priorityBand: 'high', // custom operator registered on FeathersAdapter`]
+      : []),
+  ]
+  return lines.length > 0
+    ? `q.issues.where({\n${lines.join('\n')}\n})`
+    : `// no filters active — toggle some chips and\n// reopen this popover; it reflects live state\nq.issues.where({})`
 }
