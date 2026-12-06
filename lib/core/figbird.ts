@@ -671,6 +671,7 @@ export class Figbird<
             if (this.#windowQueryCache.get(hash) === ref) this.#windowQueryCache.delete(hash)
           },
           onIdle: () => trimAbandonedReads(this.#windowQueryCache, ref),
+          onLeaseExpired: () => trimAbandonedReads(this.#windowQueryCache, undefined),
         },
       )
       // oxlint-disable-next-line @typescript-eslint/no-explicit-any

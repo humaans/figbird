@@ -1,11 +1,11 @@
-import { useLayoutEffect } from 'react'
+import { Component, Suspense, useLayoutEffect, useState, type ReactNode } from 'react'
 import test from 'ava'
-import { Suspense, useState } from 'react'
 import {
   createSchema,
   cursorPagination,
   FeathersAdapter,
   Figbird,
+  FigbirdProvider,
   service,
   useWindowQuery,
   type FeathersClient,
@@ -14,6 +14,14 @@ import {
   type WindowQueryState,
   type WindowRange,
 } from '../lib/index.js'
+import { RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease.js'
+import {
+  CursorWindowPager,
+  OffsetWindowPager,
+  type PagerPage,
+  type PagerView,
+} from '../lib/core/windowQueryPager.js'
+import { TestClock } from './clock.js'
 import { dom, it } from './dom.js'
 import { createTestApp } from './helpers.js'
 
@@ -236,24 +244,33 @@ test('window query: concurrent cold reads stay warm beyond the page retention bu
   ref.releaseColdStart(deep)
 })
 
-test('window query: settled cold reads survive delayed retries and remain bounded', async t => {
-  const { figbird, feathers } = createTestApp(schema, {
+test('window query: settled cold reads survive parallel siblings within lease and evict after expiry', async t => {
+  const {
+    figbird: original,
+    feathers,
+    adapter,
+  } = createTestApp(schema, {
     items: { data: keyed(makeRows(20)) },
     owners: { data: {} },
   })
+  original.dispose()
+  const clock = new TestClock()
+  const figbird = new Figbird({ schema, adapter, clock })
+  t.teardown(() => figbird.dispose())
   const query = figbird.q.items.orderBy('rank', 'asc')
   const config = { pageSize: 10, preloadPages: 0, maxPages: 2 }
   const abandoned = figbird.window(query, config)
 
   await abandoned.suspensePromise({ start: 0, end: 5 })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await clock.advance(10)
   const retry = figbird.window(query, config)
 
   t.is(retry, abandoned)
   t.is(retry.getSnapshot({ start: 0, end: 5 }).status, 'success')
   t.is(feathers.service('items').counts.find, 1)
 
-  const pressure = Array.from({ length: 20 }, (_, index) => {
+  // Over 20 parallel window cold reads stay warm while their render leases are active.
+  const pressure = Array.from({ length: 22 }, (_, index) => {
     const ref = figbird.window(query, {
       pageSize: 100 + index,
       preloadPages: 0,
@@ -262,7 +279,10 @@ test('window query: settled cold reads survive delayed retries and remain bounde
     return ref.suspensePromise({ start: 0, end: 1 })
   })
   await Promise.all(pressure)
+  t.is(abandoned.getSnapshot({ start: 0, end: 5 }).status, 'success')
 
+  // Once the render lease expires, abandoned reads beyond the cache budget evict cleanly.
+  await clock.advance(RENDER_READ_LEASE_MS + 1)
   t.not(figbird.window(query, config), abandoned)
 })
 
@@ -868,4 +888,223 @@ test('window query: value-only page 0 refetch preserves inferred end when server
   t.is(settled.data.get(0)?.title, 'Patched')
   await ref.suspensePromise(range)
   read.unsubscribe()
+})
+
+it('useWindowQuery: Suspense cold start honors caller staleTime without redundant refetch', async t => {
+  const {
+    figbird: original,
+    feathers,
+    adapter,
+  } = createTestApp(schema, {
+    items: { data: keyed(makeRows(20)) },
+    owners: { data: {} },
+  })
+  original.dispose()
+  const clock = new TestClock()
+  const figbird = new Figbird({ schema, adapter, clock })
+  t.teardown(() => figbird.dispose())
+  const { render, flush, $, unmount } = dom()
+  const query = figbird.q.items.orderBy('rank', 'asc')
+
+  // Keep page 0 warm in queryStore via a first window ref with maxPages: 2.
+  const warmRef = figbird.window(query, { pageSize: 10, preloadPages: 0, maxPages: 2 })
+  const warmRead = readSettledWindow(warmRef, { start: 0, end: 5 }, 60_000)
+  await warmRead.promise
+  t.is(feathers.service('items').counts.find, 1)
+
+  await clock.advance(10_000)
+
+  // A second WindowQueryRef (different maxPages) cold-starting with staleTime: 60_000
+  // should render immediately from the warm page in queryStore without suspending or fetching.
+  let suspended = false
+  function Fallback() {
+    suspended = true
+    return <div className='loading' />
+  }
+  function View() {
+    const { data } = useWindowQuery(query, {
+      pageSize: 10,
+      preloadPages: 0,
+      maxPages: 3,
+      range: { start: 0, end: 5 },
+      staleTime: 60_000,
+    })
+    return <div className='rows'>{data.get(0)?.id}</div>
+  }
+
+  render(
+    <FigbirdProvider figbird={figbird}>
+      <Suspense fallback={<Fallback />}>
+        <View />
+      </Suspense>
+    </FigbirdProvider>,
+  )
+  await flush()
+  t.is($('.rows')?.textContent, '1')
+  t.false(suspended)
+  t.is(feathers.service('items').counts.find, 1)
+
+  warmRead.unsubscribe()
+  unmount()
+})
+
+it('useWindowQuery: ErrorBoundary retry recovers even while another reader holds the window', async t => {
+  const { App, feathers, figbird } = createTestApp(schema, {
+    items: { data: keyed(makeRows(80)) },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+  const { render, flush, act, $, unmount } = dom({ onCaughtError: () => {} })
+  const items = feathers.service('items')
+  const realFind = items.find.bind(items)
+  let failDeep = true
+  items.find = ((params: { query?: Record<string, unknown> } = {}) => {
+    if (failDeep && params.query?.$skip === 50) {
+      return Promise.reject(new Error('page 50 failed'))
+    }
+    return realFind(params)
+  }) as never
+
+  const query = figbird.q.items.orderBy('rank', 'asc')
+  const config = { pageSize: 10, preloadPages: 0, maxPages: 4 }
+
+  let resetBoundary = () => {}
+  class Boundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+    override state: { error: Error | null } = { error: null }
+    static getDerivedStateFromError(error: Error) {
+      return { error }
+    }
+    override render() {
+      resetBoundary = () => this.setState({ error: null })
+      if (this.state.error) return <div className='err'>{this.state.error.message}</div>
+      return this.props.children
+    }
+  }
+
+  function Holder() {
+    const { data } = useWindowQuery(query, { ...config, range: { start: 0, end: 5 } })
+    return <div className='holder'>{data.get(0)?.id}</div>
+  }
+
+  function Deep() {
+    const { data } = useWindowQuery(query, { ...config, range: { start: 50, end: 55 } })
+    return <div className='deep'>{data.get(50)?.id}</div>
+  }
+
+  render(
+    <App>
+      <Suspense fallback={<div className='loading' />}>
+        <Holder />
+      </Suspense>
+      <Boundary>
+        <Suspense fallback={<div className='deep-loading' />}>
+          <Deep />
+        </Suspense>
+      </Boundary>
+    </App>,
+  )
+  await flush()
+  t.is($('.holder')?.textContent, '1')
+  t.is($('.err')?.textContent, 'page 50 failed')
+
+  // Clear the failure and retry the boundary while Holder keeps the WindowQueryRef alive.
+  failDeep = false
+  act(resetBoundary)
+  await flush()
+  t.is($('.holder')?.textContent, '1')
+  t.is($('.deep')?.textContent, '51')
+  t.falsy($('.err'))
+  unmount()
+})
+
+test('window query pagers: planSync and pageSucceeded are pure unidirectional plans', t => {
+  const ast = {
+    kind: 'find' as const,
+    service: 'items',
+    cardinality: 'many' as const,
+    query: {},
+    related: {},
+  }
+  const makeView = (pages: PagerPage[], total?: number): PagerView => {
+    const map = new Map(pages.map(page => [page.start, page]))
+    return {
+      total,
+      page: start => map.get(start),
+      pages: () => map.values(),
+    }
+  }
+
+  // OffsetWindowPager returns drop plan when server caps page size.
+  const offsetPager = new OffsetWindowPager({ pageSize: 10, serviceName: 'items', ast })
+  const offsetPlan = offsetPager.planSync(new Set([0, 10]))
+  t.deepEqual(offsetPlan, { ensure: [0, 10], touch: [] })
+  const capEffect = offsetPager.pageSucceeded(
+    {
+      start: 0,
+      rowCount: 4,
+      ids: [1, 2, 3, 4],
+      continuation: { kind: 'offset', offset: 4 },
+      total: 20,
+    },
+    makeView([
+      { start: 0, status: 'success', rowCount: 4 },
+      { start: 10, status: 'loading', rowCount: 0 },
+    ]),
+  )
+  t.deepEqual(capEffect, { updateTotal: true, total: 20, drop: [10] })
+
+  // CursorWindowPager returns pure ensure/touch plans and retire/fail/total effects.
+  const cursorPager = new CursorWindowPager({ pageSize: 3, serviceName: 'items', ast }, undefined)
+  t.deepEqual(cursorPager.planSync(new Set([3]), makeView([])), { ensure: [0], touch: [] })
+
+  const page0Effect = cursorPager.pageSucceeded(
+    {
+      start: 0,
+      rowCount: 3,
+      ids: [1, 2, 3],
+      continuation: { kind: 'cursor', cursor: 'c3' },
+      total: 8,
+    },
+    makeView([{ start: 0, status: 'success', rowCount: 3 }]),
+  )
+  t.deepEqual(page0Effect, { updateTotal: true, total: 8 })
+  t.deepEqual(
+    cursorPager.planSync(new Set([3]), makeView([{ start: 0, status: 'success', rowCount: 3 }], 8)),
+    { ensure: [0, 3], touch: [] },
+  )
+
+  // Membership change on page 0 retires descendant pages without calling back into WindowQueryRef.
+  const rebuildEffect = cursorPager.pageSucceeded(
+    {
+      start: 0,
+      rowCount: 3,
+      ids: [99, 1, 2],
+      continuation: { kind: 'cursor', cursor: 'c2' },
+      total: 9,
+    },
+    makeView(
+      [
+        { start: 0, status: 'success', rowCount: 3 },
+        { start: 3, status: 'success', rowCount: 3 },
+      ],
+      8,
+    ),
+  )
+  t.deepEqual(rebuildEffect, { updateTotal: true, total: 9, retire: [3] })
+
+  // Empty page claiming hasMore returns a fail effect.
+  const protocolErrorEffect = cursorPager.pageSucceeded(
+    {
+      start: 3,
+      rowCount: 0,
+      ids: [],
+      continuation: { kind: 'cursor', cursor: 'stuck' },
+      total: undefined,
+    },
+    makeView([{ start: 0, status: 'success', rowCount: 3 }], 9),
+  )
+  t.is(
+    protocolErrorEffect.fail?.message,
+    'Native window page reported hasMore without returning rows',
+  )
 })

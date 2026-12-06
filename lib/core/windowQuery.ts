@@ -1,4 +1,5 @@
 import { QueryLifetime } from './queryLifetime.js'
+import { RenderRead } from './renderReadLease.js'
 import { hashObject } from './hash.js'
 import type { QueryAST } from './queryBuilder.js'
 import { RelationalQueryRef, type RelationalQueryHost } from './relationalQuery.js'
@@ -9,6 +10,8 @@ import {
   CursorWindowPager,
   OffsetWindowPager,
   type PagerPage,
+  type PagerSuccessEffect,
+  type PagerView,
   type WindowPager,
 } from './windowQueryPager.js'
 
@@ -77,6 +80,11 @@ interface WindowSubscriber<T> {
   listener: (state: WindowQueryState<T>) => void
 }
 
+interface WindowColdRead {
+  range: WindowRange
+  staleTime: number
+}
+
 interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, unknown>, TQuery> {
   start: number
   ref: RelationalQueryRef<T[], S, TParams, TMeta, TQuery>
@@ -93,6 +101,13 @@ interface WindowQueryOptions {
   defaultStaleTime?: number
   onEvict?: () => void
   onIdle?: () => void
+  onLeaseExpired?: () => void
+}
+
+interface FailedReadRetry {
+  range: WindowRange
+  armed: boolean
+  generation: number
 }
 
 const EMPTY_DATA: ReadonlyMap<number, never> = new Map<number, never>()
@@ -139,13 +154,16 @@ export class WindowQueryRef<
   #defaultStaleTime: number
   #onEvict: (() => void) | null
   #onIdle: (() => void) | null
+  #onLeaseExpired: (() => void) | null
 
   #pages = new Map<number, WindowPage<T, S, TParams, TMeta, TQuery>>()
   #lifetime = new QueryLifetime<
     (state: WindowQueryState<T>) => void,
     WindowSubscriber<T>,
-    WindowRange
+    WindowColdRead
   >()
+  readonly #renderRead: RenderRead
+  #failedReadRetries = new Map<string, FailedReadRetry>()
   #syncScheduled = false
   #notifyScheduled = false
   #clock = 0
@@ -157,6 +175,7 @@ export class WindowQueryRef<
   // query cache, which still holds rows fetched along the old chain.
   #retired: Map<number, T> | null = null
   #snapshotCache = new Map<string, { version: number; state: WindowQueryState<T> }>()
+  readonly #pagerView: PagerView
 
   constructor(
     host: RelationalQueryHost<TParams, TMeta, TQuery>,
@@ -174,40 +193,28 @@ export class WindowQueryRef<
     this.#defaultStaleTime = options?.defaultStaleTime ?? 0
     this.#onEvict = options?.onEvict ?? null
     this.#onIdle = options?.onIdle ?? null
+    this.#onLeaseExpired = options?.onLeaseExpired ?? null
+    this.#renderRead = new RenderRead(host.clock)
+
+    const getTotal = () => this.#total
+    this.#pagerView = {
+      get total() {
+        return getTotal()
+      },
+      page: (start: number) => this.#pagerPage(start),
+      pages: () => Array.from(this.#pages.keys(), start => this.#pagerPage(start)!),
+    }
 
     const serviceName = resolveServicePath(schema, ast.service)
-    const context = {
+    const pagerConfig = {
       pageSize: config.pageSize,
       serviceName,
       ast,
-      access: {
-        page: (start: number) => this.#pagerPage(start),
-        pages: () => Array.from(this.#pages.keys(), start => this.#pagerPage(start)!),
-        ensure: (start: number) => this.#ensurePage(start),
-        drop: (start: number) => this.#dropPage(start),
-        retire: (start: number) => {
-          const retired = (this.#retired ??= new Map())
-          const state = this.#pages.get(start)?.ref.getSnapshot()
-          if (state?.status === 'success') {
-            state.data.forEach((item, index) => retired.set(start + index, item))
-          }
-          this.#dropPage(start)
-        },
-        touch: (start: number) => this.#touchPage(start),
-        fail: (start: number, error: Error) => {
-          const page = this.#pages.get(start)
-          if (page) page.failure = error
-        },
-        total: () => this.#total,
-        setTotal: (total: number | undefined) => {
-          this.#total = total
-        },
-      },
     }
     const pageSource = host.adapter.pageSource?.(serviceName)
     this.#pager = pageSource
-      ? new CursorWindowPager(context, pageSource.cursorStability)
-      : new OffsetWindowPager(context)
+      ? new CursorWindowPager(pagerConfig, pageSource.cursorStability)
+      : new OffsetWindowPager(pagerConfig)
   }
 
   hash(): string {
@@ -218,31 +225,41 @@ export class WindowQueryRef<
     if (name && !this.#name) this.#name = name
   }
 
+  /** @internal Seed a Suspense render using that reader's range and freshness policy. */
+  prepareRead(rangeInput: WindowRange, staleTime?: number): void {
+    const range = normalizeRange(rangeInput)
+    const resolvedStaleTime = this.#resolveStaleTime(staleTime)
+    const key = rangeKey(range)
+    if (this.#lifetime.reads.has(key)) return
+    if (this.getSnapshot(range).status !== 'loading') return
+    this.#startColdRead(key, range, resolvedStaleTime)
+  }
+
   subscribe(
     listener: (state: WindowQueryState<T>) => void,
     options: { range: WindowRange; staleTime?: number },
   ): () => void {
     const range = normalizeRange(options.range)
-    const staleTime =
-      options.staleTime === undefined
-        ? this.#defaultStaleTime
-        : validateStaleTime(options.staleTime, 'useWindowQuery(): staleTime')
+    const staleTime = this.#resolveStaleTime(options.staleTime)
+    const wasUnowned = this.#lifetime.owners.size === 0
+    const hadPagesBefore = this.#pages.size > 0
     this.#lifetime.acquire(listener, {
       listener,
       range,
       staleTime,
     })
-    const coldRead = this.#lifetime.reads.get(rangeKey(range))
+    const claim = this.#renderRead.claim(staleTime)
+    const key = rangeKey(range)
+    const coldRead = this.#lifetime.reads.get(key)
     if (coldRead?.status === 'settled') {
-      this.#releaseColdRead(rangeKey(range))
+      this.#releaseColdRead(key)
     }
-    this.#syncPages()
+    this.#syncPages(wasUnowned && hadPagesBefore && claim === null)
 
     return () => {
       this.#lifetime.release(listener)
       this.#scheduleSync()
-      if (this.#lifetime.owners.size === 0 && this.#lifetime.reads.size === 0)
-        this.#scheduleCleanup()
+      if (this.#lifetime.owners.size === 0) this.#scheduleCleanup()
     }
   }
 
@@ -252,11 +269,12 @@ export class WindowQueryRef<
     const cached = this.#snapshotCache.get(key)
     if (cached?.version === this.#version) return cached.state
 
-    const required = this.#pager.requiredStarts(range).flatMap(start => {
+    const required = this.#pager.requiredStarts(range, this.#pagerView).flatMap(start => {
       const page = this.#pages.get(start)
       return page ? [page] : []
     })
-    const missing = !this.#pager.rangeReady(range) && !this.#retiredRowsCover(range)
+    const missing =
+      !this.#pager.rangeReady(range, this.#pagerView) && !this.#retiredRowsCover(range)
     let isFetching = false
     let coldError: Error | null = null
     let backgroundError: Error | null = null
@@ -269,7 +287,11 @@ export class WindowQueryRef<
         backgroundError ??= state.error
       }
     }
-    for (const start of this.#pager.fetchingStarts(range, this.#config.preloadPages)) {
+    for (const start of this.#pager.fetchingStarts(
+      range,
+      this.#config.preloadPages,
+      this.#pagerView,
+    )) {
       if (this.#pages.get(start)?.ref.getSnapshot().isFetching) isFetching = true
     }
 
@@ -304,37 +326,77 @@ export class WindowQueryRef<
   }
 
   refetch(): void {
-    for (const page of this.#pages.values()) page.ref.refetch()
+    this.#failedReadRetries.clear()
+    for (const page of this.#pages.values()) {
+      if (page.failure) {
+        page.failure = undefined
+        page.revalidating = true
+      }
+      page.ref.refetch()
+    }
     this.#version += 1
     this.#snapshotCache.clear()
   }
 
-  suspensePromise(rangeInput: WindowRange): Promise<void> {
+  suspensePromise(rangeInput: WindowRange, staleTime?: number): Promise<void> {
     const range = normalizeRange(rangeInput)
     const state = this.getSnapshot(range)
     if (state.status === 'success') return Promise.resolve()
     if (state.status === 'error') return Promise.reject(state.error)
 
     const key = rangeKey(range)
-    return this.#lifetime.read(key, range, () => {
-      this.#syncPages()
-      this.#settleColdReads()
-    })
+    const resolvedStaleTime = this.#resolveStaleTime(staleTime)
+    // A cold refetch needs a pending promise rather than an earlier settled read.
+    if (this.#lifetime.reads.get(key)?.status === 'settled') {
+      this.#lifetime.releaseRead(key)
+    }
+    return this.#startColdRead(key, range, resolvedStaleTime)
+  }
+
+  retryColdStart(rangeInput: WindowRange): boolean {
+    const range = normalizeRange(rangeInput)
+    const key = rangeKey(range)
+    if (this.getSnapshot(range).status !== 'error' || !this.#consumeFailedReadRetry(key)) {
+      return false
+    }
+    this.#lifetime.releaseRead(key)
+    for (const start of this.#pager.requiredStarts(range, this.#pagerView)) {
+      const page = this.#pages.get(start)
+      if (!page) continue
+      const state = page.ref.getSnapshot()
+      if (state.status === 'error' || page.failure) {
+        page.failure = undefined
+        page.ref.refetch()
+      }
+    }
+    this.#rebuildData()
+    this.#version += 1
+    this.#snapshotCache.clear()
+    this.#scheduleNotify()
+    return true
   }
 
   releaseColdStart(rangeInput: WindowRange): void {
     const range = normalizeRange(rangeInput)
     const key = rangeKey(range)
+    if (this.getSnapshot(range).status === 'error') {
+      this.#failedReadObserved(key, range)
+      return
+    }
     this.#releaseColdRead(key)
+  }
+
+  /** @internal Protect uncommitted reads before budget-driven eviction. */
+  retainRenderRead(onExpire: () => void): void {
+    if (this.#lifetime.owners.size === 0) {
+      this.#renderRead.retain(() => this.#handleLeaseExpired(onExpire))
+    }
   }
 
   /** @internal Evicts an abandoned render-phase read under Figbird cache pressure. */
   canEvictAbandonedRead(): boolean {
-    if (this.#lifetime.owners.size > 0 || this.#lifetime.reads.size === 0) return false
-    for (const read of this.#lifetime.reads.values()) {
-      if (read.status === 'pending') return false
-    }
-    return true
+    if (this.#lifetime.owners.size > 0 || this.#renderRead.active) return false
+    return !this.#hasPendingColdReads()
   }
 
   evictAbandonedRead(): boolean {
@@ -343,28 +405,80 @@ export class WindowQueryRef<
     return true
   }
 
+  #resolveStaleTime(staleTime: number | undefined): number {
+    return staleTime === undefined
+      ? this.#defaultStaleTime
+      : validateStaleTime(staleTime, 'useWindowQuery(): staleTime')
+  }
+
+  #startColdRead(key: string, range: WindowRange, staleTime: number): Promise<void> {
+    return this.#lifetime.read(key, { range, staleTime }, () => {
+      if (this.#pages.size === 0) {
+        this.#renderRead.started(
+          this.#lifetime.owners.size === 0,
+          staleTime,
+          this.#host.queryStore.fetchRevision,
+        )
+      }
+      this.#syncPages()
+      this.#settleColdReads()
+    })
+  }
+
+  #effectiveStaleTime(): number {
+    let staleTime = Infinity
+    for (const owner of this.#lifetime.owners.values()) {
+      staleTime = Math.min(staleTime, owner.staleTime)
+    }
+    for (const read of this.#lifetime.reads.values()) {
+      staleTime = Math.min(staleTime, read.value.staleTime)
+    }
+    return staleTime === Infinity ? this.#defaultStaleTime : staleTime
+  }
+
   #desiredStarts(): Set<number> {
     const starts = new Set<number>()
     for (const subscriber of this.#lifetime.owners.values()) {
-      for (const start of this.#pager.targetStarts(subscriber.range, this.#config.preloadPages)) {
+      for (const start of this.#pager.targetStarts(
+        subscriber.range,
+        this.#config.preloadPages,
+        this.#total,
+      )) {
         starts.add(start)
       }
     }
     for (const read of this.#lifetime.reads.values()) {
-      for (const start of this.#pager.targetStarts(read.value, this.#config.preloadPages)) {
+      for (const start of this.#pager.targetStarts(
+        read.value.range,
+        this.#config.preloadPages,
+        this.#total,
+      )) {
         starts.add(start)
       }
     }
     return starts
   }
 
-  #syncPages(): void {
-    const desired = this.#desiredStarts()
-    this.#pager.sync(desired)
+  #syncPages(forceFreshnessCheck = false): void {
+    const ensuredThisSync = new Set<number>()
+    let desired = this.#desiredStarts()
+    while (true) {
+      const plan = this.#pager.planSync(desired, this.#pagerView)
+      for (const start of plan.touch) this.#touchPage(start)
+      let progressed = false
+      for (const start of plan.ensure) {
+        const isNew = !this.#pages.has(start)
+        if (isNew && ensuredThisSync.has(start)) continue
+        if (isNew) ensuredThisSync.add(start)
+        if (this.#ensurePage(start)) progressed = true
+      }
+      if (!progressed) break
+      desired = this.#desiredStarts()
+    }
     const rebuilt = this.#retired !== null && !this.#anyPageFetching()
     if (rebuilt) this.#retired = null
-    this.#syncPageFreshness()
-    if (this.#evictPages(this.#pager.protectedStarts(desired)) || rebuilt) {
+    this.#syncPageFreshness(forceFreshnessCheck)
+    if (this.#evictPages(this.#pager.protectedStarts(desired, this.#pagerView)) || rebuilt) {
       this.#rebuildData()
       this.#version += 1
       this.#snapshotCache.clear()
@@ -372,11 +486,11 @@ export class WindowQueryRef<
     }
   }
 
-  #ensurePage(start: number): void {
+  #ensurePage(start: number): boolean {
     const existing = this.#pages.get(start)
     if (existing) {
       existing.lastUsed = ++this.#clock
-      return
+      return false
     }
 
     const ref = new RelationalQueryRef<T[], S, TParams, TMeta, TQuery>(
@@ -390,7 +504,7 @@ export class WindowQueryRef<
       },
     )
     ref.setDisplayName(this.#name ? `${this.#name} [${start}]` : undefined)
-    const staleTime = this.#lifetime.staleTime()
+    const staleTime = this.#effectiveStaleTime()
     const page: WindowPage<T, S, TParams, TMeta, TQuery> = {
       start,
       ref,
@@ -409,6 +523,13 @@ export class WindowQueryRef<
       ref.refetch()
     }
     this.#pageChanged(start)
+    const current = this.#pages.get(start)
+    return (
+      current === page &&
+      !page.revalidating &&
+      page.failure === undefined &&
+      page.ref.getSnapshot().status === 'success'
+    )
   }
 
   #pageChanged(start: number): void {
@@ -420,20 +541,50 @@ export class WindowQueryRef<
     if (state.status === 'success' && !page.revalidating) {
       const metadata = page.ref.rootMetadata()
       page.failure = undefined
-      this.#pager.pageSucceeded({
-        start,
-        rowCount: state.data.length,
-        ids: state.data.map(item => this.#host.adapter.getId(item)),
-        continuation: metadata.continuation,
-        total: metadata.total,
-      })
+      const effect = this.#pager.pageSucceeded(
+        {
+          start,
+          rowCount: state.data.length,
+          ids: state.data.map(item => this.#host.adapter.getId(item)),
+          continuation: metadata.continuation,
+          total: metadata.total,
+        },
+        this.#pagerView,
+      )
+      this.#applyPageSuccessEffect(start, effect)
     }
     this.#rebuildData()
     this.#version += 1
     this.#snapshotCache.clear()
+    this.#pruneRecoveredFailedReadRetries()
     this.#settleColdReads()
     this.#scheduleSync()
     this.#scheduleNotify()
+  }
+
+  #applyPageSuccessEffect(start: number, effect: PagerSuccessEffect): void {
+    if (effect.retire) {
+      for (const retiredStart of effect.retire) this.#retirePage(retiredStart)
+    }
+    if (effect.drop) {
+      for (const droppedStart of effect.drop) this.#dropPage(droppedStart)
+    }
+    if (effect.updateTotal) {
+      this.#total = effect.total
+    }
+    if (effect.fail) {
+      const page = this.#pages.get(start)
+      if (page) page.failure = effect.fail
+    }
+  }
+
+  #retirePage(start: number): void {
+    const retired = (this.#retired ??= new Map())
+    const state = this.#pages.get(start)?.ref.getSnapshot()
+    if (state?.status === 'success') {
+      state.data.forEach((item, index) => retired.set(start + index, item))
+    }
+    this.#dropPage(start)
   }
 
   #rebuildData(): void {
@@ -454,12 +605,13 @@ export class WindowQueryRef<
     let settled = false
     for (const [key, read] of this.#lifetime.reads) {
       if (read.status === 'settled') continue
-      const state = this.getSnapshot(read.value)
+      const state = this.getSnapshot(read.value.range)
       if (state.status === 'loading') continue
       this.#lifetime.settle(key, read.value, state.status === 'error' ? state.error : null)
       settled = true
     }
     if (settled) {
+      if (this.#lifetime.owners.size === 0) this.#renderRead.settled()
       // Settled render-phase reads stay warm independently of maxPages so
       // concurrent Suspense retries cannot evict one another. The separate cap
       // bounds abandoned renders until React commits and subscribes a reader.
@@ -468,12 +620,12 @@ export class WindowQueryRef<
     }
   }
 
-  #syncPageFreshness(): void {
-    // Do not downgrade page staleTime to 0 when the last owner just left before cleanup.
-    if (this.#lifetime.owners.size === 0) return
-    const staleTime = this.#lifetime.staleTime()
+  #syncPageFreshness(force = false): void {
+    // Do not downgrade page staleTime when the last owner just left before cleanup.
+    if (this.#lifetime.owners.size === 0 && this.#lifetime.reads.size === 0) return
+    const staleTime = this.#effectiveStaleTime()
     for (const page of this.#pages.values()) {
-      if (page.staleTime === staleTime) continue
+      if (!force && page.staleTime === staleTime) continue
       const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start), { staleTime })
       page.unsubscribe()
       page.unsubscribe = unsubscribe
@@ -506,6 +658,75 @@ export class WindowQueryRef<
       if (page.ref.getSnapshot().isFetching) return true
     }
     return false
+  }
+
+  #hasPendingColdReads(): boolean {
+    for (const read of this.#lifetime.reads.values()) {
+      if (read.status === 'pending') return true
+    }
+    return false
+  }
+
+  #hasOnlyFailedColdReads(): boolean {
+    if (this.#lifetime.reads.size === 0 || this.#hasPendingColdReads()) return false
+    for (const read of this.#lifetime.reads.values()) {
+      if (this.getSnapshot(read.value.range).status !== 'error') return false
+    }
+    return true
+  }
+
+  #failedReadObserved(key: string, range: WindowRange): void {
+    if (this.#lifetime.owners.size > 0) {
+      this.#armFailedReadRetry(key, range)
+      this.#lifetime.releaseRead(key)
+      this.#scheduleSync()
+      return
+    }
+    // A reader in the same commit subscribes after this render, so look again after it.
+    queueMicrotask(() => {
+      if (this.getSnapshot(range).status !== 'error') return
+      if (this.#lifetime.owners.size > 0) {
+        this.#armFailedReadRetry(key, range)
+        this.#lifetime.releaseRead(key)
+        this.#scheduleSync()
+      } else {
+        this.#releaseColdRead(key)
+      }
+    })
+  }
+
+  #armFailedReadRetry(key: string, range: WindowRange): void {
+    const prev = this.#failedReadRetries.get(key)
+    const generation = (prev?.generation ?? 0) + 1
+    this.#failedReadRetries.set(key, { range, armed: false, generation })
+    queueMicrotask(() => {
+      const current = this.#failedReadRetries.get(key)
+      if (current && current.generation === generation) current.armed = true
+    })
+  }
+
+  #consumeFailedReadRetry(key: string): boolean {
+    const entry = this.#failedReadRetries.get(key)
+    if (!entry?.armed) return false
+    this.#failedReadRetries.delete(key)
+    return true
+  }
+
+  #pruneRecoveredFailedReadRetries(): void {
+    if (this.#failedReadRetries.size === 0) return
+    for (const [key, entry] of this.#failedReadRetries) {
+      if (this.getSnapshot(entry.range).status !== 'error') {
+        this.#failedReadRetries.delete(key)
+      }
+    }
+  }
+
+  #handleLeaseExpired(fallback: () => void): void {
+    if (this.#lifetime.owners.size === 0 && this.#hasOnlyFailedColdReads()) {
+      this.#cleanup()
+      return
+    }
+    fallback()
   }
 
   #touchPage(start: number): void {
@@ -557,7 +778,15 @@ export class WindowQueryRef<
 
   #scheduleCleanup(): void {
     this.#lifetime.scheduleCleanup(
-      () => this.#lifetime.reads.size === 0,
+      () => {
+        if (this.#hasPendingColdReads()) {
+          this.#renderRead.handoffToAwaitingRender(() =>
+            this.#handleLeaseExpired(() => this.#onLeaseExpired?.()),
+          )
+          return false
+        }
+        return this.#lifetime.reads.size === 0
+      },
       () => this.#cleanup(),
     )
   }
@@ -582,6 +811,8 @@ export class WindowQueryRef<
     this.#data = EMPTY_DATA
     this.#total = undefined
     this.#snapshotCache.clear()
+    this.#failedReadRetries.clear()
+    this.#renderRead.reset()
     this.#lifetime.reset()
     this.#onEvict?.()
   }
