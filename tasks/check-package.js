@@ -30,7 +30,7 @@ try {
   // The devtools panel builds from the repo; only the core bridge ships.
   const files = packed.files.map(file => file.path)
   assert.deepEqual(
-    files.filter(path => path.includes('/devtools/')),
+    files.filter(path => path.startsWith('devtools/') || path.includes('/devtools/')),
     [],
     'devtools panel files are not published',
   )

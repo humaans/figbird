@@ -2,7 +2,10 @@ import type { Clock } from './clock.js'
 import { RelationalQueryLifetime, type ColdReadGroup } from './relationalQueryLifetime.js'
 import { compileRelations, type RelationPlan } from './relationPlan.js'
 import { RelationTree } from './relationTree.js'
-import { subscribeRelationalFilterInvalidations } from './relationalFilterInvalidation.js'
+import {
+  subscribeRelationalFilterInvalidations,
+  type RelationalFilterInvalidationStore,
+} from './relationalFilterInvalidation.js'
 import { hashObject } from './hash.js'
 import type { MatcherContext, PageSource } from '../adapters/adapter.js'
 import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMaintenance.js'
@@ -12,12 +15,10 @@ import type { QueryRef } from './queryRef.js'
 import type { QueryLifecycleConfig } from './queryIdentity.js'
 import type {
   MatchResult,
-  ProcessedProjectionEvent,
   ProcessedCacheEvent,
   QueryConfig,
   QueryDescriptor,
   QueryGraphRef,
-  RealtimeInvalidation,
   ServiceState,
 } from './queryTypes.js'
 import {
@@ -63,14 +64,9 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
     pageSource?(serviceName: string): PageSource<TParams, TMeta> | undefined
   }
   clock: Clock
-  queryStore: {
+  queryStore: RelationalFilterInvalidationStore & {
     isObservabilityActive(): boolean
     readonly fetchRevision: number
-    subscribeToProcessedEvents(fn: (event: ProcessedCacheEvent) => void): () => void
-    subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void
-    subscribeToProjectionSettlements(fn: (event: ProcessedProjectionEvent) => void): () => void
-    ensureRealtimeSubscription(serviceName: string): () => void
-    reapplyQuery(queryId: string, mutationLaneKeys: ReadonlySet<string>): void
     /** The instance's value comparator, shared with every store-side sort. */
     readonly compare: ValueComparator
   }
@@ -503,7 +499,7 @@ export class RelationalQueryRef<
 
   /**
    * While the root is fetching but we already have a successful snapshot, keep it on
-   * screen. Relation loading is handled node-by-node in #gatherRelationData instead.
+   * screen. Relation loading is handled node-by-node in RelationTree.gather instead.
    */
   #fetchingSnapshot(): RelationalQueryState<T> {
     if (this.#lastSnapshot?.status === 'success') {

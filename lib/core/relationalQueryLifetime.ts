@@ -152,9 +152,9 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
   observeColdFailure(observed: boolean, stillFailed: () => boolean, abandon: () => void): void {
     if (observed) {
       this.#coldReadGroup.observed = true
-      this.failedReadObserved(stillFailed, abandon)
+      this.#failedReadObserved(stillFailed, abandon)
     } else if (this.#coldReadGroup.observed) {
-      this.failedReadObserved(stillFailed, abandon)
+      this.#failedReadObserved(stillFailed, abandon)
     }
   }
 
@@ -174,7 +174,7 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
    * Any active owner (subscriber, `prepare()`, prefetch) keeps it alive, so the
    * retry is armed to refetch in place instead.
    */
-  failedReadObserved(stillFailed: () => boolean, abandon: () => void): void {
+  #failedReadObserved(stillFailed: () => boolean, abandon: () => void): void {
     if (this.owned) {
       this.#armFailedReadRetry()
       return

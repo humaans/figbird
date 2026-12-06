@@ -19,4 +19,4 @@ npm run devtools:build
 
 The reconstructed Firefox extension is in `extensions/build/firefox`. Its files correspond to the root of the submitted XPI. No environment variables, network services, or generated source files are needed for the build after `npm ci` finishes.
 
-The build entry point is `tasks/build-devtools.js`. It bundles the files in `extensions/src` and their imports from `lib`, copies the HTML and icon assets, and injects the version from `extensions/version.json` into the Firefox manifest.
+The build entry point is `tasks/build-devtools.js`. It bundles the files in `extensions/src` and their imports from `devtools` and `lib`, copies the HTML and icon assets, and injects the version from `extensions/version.json` into the Firefox manifest.

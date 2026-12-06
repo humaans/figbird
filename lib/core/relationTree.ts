@@ -120,13 +120,20 @@ export class RelationTree<TMeta extends Record<string, unknown>> {
   gather(
     plans: RelationPlan[],
     previousAssembly: ReadonlyMap<string, AssembledRelationData> | null,
-    acc: GatherResult = {
+  ): GatherResult {
+    return this.#gather(plans, previousAssembly, {
       kind: 'ready',
       error: null,
       isFetching: false,
       dataRefs: new Map(),
       assembly: new Map(),
-    },
+    })
+  }
+
+  #gather(
+    plans: RelationPlan[],
+    previousAssembly: ReadonlyMap<string, AssembledRelationData> | null,
+    acc: GatherResult,
   ): GatherResult {
     const loading = () => {
       if (acc.kind === 'ready') acc.kind = 'loading'
@@ -178,7 +185,7 @@ export class RelationTree<TMeta extends Record<string, unknown>> {
           track(s)
           acc.dataRefs.set(key, s.rows)
           acc.assembly.set(key, { kind: 'fanIn', items: s.rows })
-          this.gather(plan.children, previousAssembly, acc)
+          this.#gather(plan.children, previousAssembly, acc)
           break
         }
         case 'junction': {
@@ -195,7 +202,7 @@ export class RelationTree<TMeta extends Record<string, unknown>> {
           track(ds)
           acc.dataRefs.set(key, ds.rows)
           acc.assembly.set(key, { kind: 'junction', items: ds.rows, junctionItems: js.rows })
-          this.gather(plan.children, previousAssembly, acc)
+          this.#gather(plan.children, previousAssembly, acc)
           break
         }
         case 'perParent': {
@@ -224,7 +231,7 @@ export class RelationTree<TMeta extends Record<string, unknown>> {
             byParent.set(childKey, s.data as unknown[])
           }
           acc.assembly.set(key, { kind: 'perParent', byParent })
-          this.gather(plan.children, previousAssembly, acc)
+          this.#gather(plan.children, previousAssembly, acc)
           break
         }
       }

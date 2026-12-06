@@ -1314,49 +1314,31 @@ export class QueryStore<
     return { ...result, data }
   }
 
-  /**
-   * Pending optimistic creates are readable before the server acknowledges them.
-   * Otherwise, answer a get locally when the service is fully materialized (an `.all()` query
-   * succeeded): the entity cache is the complete row set, so a present entity is
-   * the answer with no roundtrip — realtime events, the reconnect sweep, and
-   * complete-set fetch diffs keep it fresh, the same soundness argument local finds
-   * rely on. Conditions (`.get(id).where(...)`) evaluate locally too when they're
-   * locally decidable — same matcher, same custom-operator registry as finds.
-   *
-   * Falls through to the server whenever the local answer would be an *error*: a
-   * missing entity or a present entity failing the predicate. Completeness makes a
-   * local not-found sound in principle, but those cases are rare, a roundtrip there
-   * is cheap, and the server's error carries the adapter's real error shape (which
-   * apps match on) rather than a synthesized one. Non-local conditions (`$regex`),
-   * `network-only`, and `.server()` reads always go out.
-   */
-  #localReadContext(): LocalReadContext<TMeta> {
-    return {
-      service: serviceName => this.#state.get(serviceName),
-      isReconciliationOwed: queryId => this.#reconciliation.isOwed(queryId),
-      hasOptimisticCreate: (serviceName, id) =>
-        this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
-      findMeta: window => this.#adapter.findMeta(window),
-    }
+  readonly #localReadContext: LocalReadContext<TMeta> = {
+    service: serviceName => this.#state.get(serviceName),
+    isReconciliationOwed: queryId => this.#reconciliation.isOwed(queryId),
+    hasOptimisticCreate: (serviceName, id) =>
+      this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
+    findMeta: window => this.#adapter.findMeta(window),
   }
 
   #tryLocalGet(
     query: Query<unknown, TMeta, unknown>,
   ): QueryResponse<unknown, TMeta | undefined> | null {
-    return tryLocalGet(query, this.#localReadContext())
+    return tryLocalGet(query, this.#localReadContext)
   }
 
   #selectMaterializedFind(
     query: Query<unknown, TMeta, unknown>,
   ): { data: unknown[]; meta: TMeta } | null {
-    return selectMaterializedFind(query, this.#localReadContext())
+    return selectMaterializedFind(query, this.#localReadContext)
   }
 
   #reapplyMaterializedFind(
     service: ServiceState<TMeta>,
     query: Query<unknown, TMeta>,
   ): 'unavailable' | 'unchanged' | 'changed' {
-    return reapplyMaterializedFind(service, query, this.#localReadContext())
+    return reapplyMaterializedFind(service, query, this.#localReadContext)
   }
 
   #fetching({ queryId }: { queryId: string }): void {
@@ -1891,7 +1873,7 @@ export class QueryStore<
           queryId !== excludeQueryId &&
           queryPolicy(query.maintenance).mergeEvents &&
           query.state.status === 'success' &&
-          hasMaterializedFindSource(query, this.#localReadContext())
+          hasMaterializedFindSource(query, this.#localReadContext)
         ) {
           selectedQueries.add(queryId)
         }

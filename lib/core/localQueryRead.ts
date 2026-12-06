@@ -21,9 +21,20 @@ export interface LocalReadContext<TMeta extends Record<string, unknown>> {
 }
 
 /**
- * Answer a `get` locally when the service is freshly materialized and contains the row
- * (or when an optimistic create owns it). Missing rows still fall through to the server
- * so the real adapter error shape is preserved.
+ * Pending optimistic creates are readable before the server acknowledges them.
+ * Otherwise, answer a get locally when the service is fully materialized (an `.all()` query
+ * succeeded): the entity cache is the complete row set, so a present entity is
+ * the answer with no roundtrip — realtime events, the reconnect sweep, and
+ * complete-set fetch diffs keep it fresh, the same soundness argument local finds
+ * rely on. Conditions (`.get(id).where(...)`) evaluate locally too when they're
+ * locally decidable — same matcher, same custom-operator registry as finds.
+ *
+ * Falls through to the server whenever the local answer would be an *error*: a
+ * missing entity or a present entity failing the predicate. Completeness makes a
+ * local not-found sound in principle, but those cases are rare, a roundtrip there
+ * is cheap, and the server's error carries the adapter's real error shape (which
+ * apps match on) rather than a synthesized one. Non-local conditions (`$regex`),
+ * `network-only`, and `.server()` reads always go out.
  */
 export function tryLocalGet<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
