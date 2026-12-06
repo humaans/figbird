@@ -1,17 +1,20 @@
 /**
  * A deep, relational archive driven by Figbird's viewport query and rendered with
  * TanStack Virtual. Query windows and DOM windows stay independent and bounded.
+ * Rows can be restored back to the live workspace via an atomic `figbird.transaction()`.
  */
 
 import { Suspense, startTransition, useRef, useState } from 'react'
 import { useVirtualizer, type Virtualizer } from '@tanstack/react-virtual'
 import { useDebouncedTransition } from 'figbird'
-import { q, useWindowQuery } from '../../figbird'
+import { useCurrentUserId } from '../../currentUser'
+import { q, useFigbird, useWindowQuery } from '../../figbird'
 import {
   ArchiveLedgerRow,
   ArchiveSkeleton,
   ArchiveToolbar,
   ArchiveWindowPlaceholder,
+  type ArchiveRow,
   type ArchiveSort,
 } from './components'
 
@@ -57,7 +60,8 @@ export function ArchivePage() {
           </p>
         </div>
         <div className='archive-head-note'>
-          Grab the scrollbar or reload deep in the list. Only that window is fetched.
+          Grab the scrollbar or reload deep in the list. Only that window is fetched — and Restore
+          moves a row back to Issues in one atomic transaction.
         </div>
       </header>
       <Suspense fallback={<ArchiveSkeleton />}>
@@ -111,6 +115,8 @@ function ArchiveWindow({
 }: ArchiveWindowProps) {
   'use no memo'
 
+  const figbird = useFigbird()
+  const currentUserId = useCurrentUserId()
   const [initialPosition] = useState(readSavedPosition)
   const [range, setRange] = useState(() => {
     const start = initialPosition?.index ?? 0
@@ -163,6 +169,30 @@ function ArchiveWindow({
     virtualizer.scrollToOffset(0)
   }
 
+  // Atomic two-service restore: recreate the active issue (keeping its id so its
+  // issueLabels junction rows stay attached) and remove the archive row together.
+  const restoreRow = (row: ArchiveRow) => {
+    void figbird
+      .transaction(tx => {
+        tx.m.issues.create({
+          id: row.id,
+          title: row.title,
+          description: `Restored from archive (${row.deletionReason}).`,
+          status: 'open',
+          creatorId: currentUserId,
+          assigneeId: row.assigneeId,
+          teamId: row.teamId,
+          priorityScore: 50,
+          updatedAt: new Date().toISOString(),
+          commentIds: [],
+        })
+        tx.m.archivedIssues.remove(row.id)
+      })
+      .catch(() => {
+        // Global `figbird.events` toast reports transaction failures and rollbacks.
+      })
+  }
+
   return (
     <section className='archive-ledger'>
       <ArchiveToolbar
@@ -185,6 +215,7 @@ function ArchiveWindow({
         <span>Assignee</span>
         <span>Labels</span>
         <span>Deleted</span>
+        <span />
       </div>
 
       {total === 0 ? (
@@ -207,7 +238,11 @@ function ArchiveWindow({
                 }}
               >
                 {row ? (
-                  <ArchiveLedgerRow row={row} index={virtualRow.index} />
+                  <ArchiveLedgerRow
+                    row={row}
+                    index={virtualRow.index}
+                    onRestore={() => restoreRow(row)}
+                  />
                 ) : (
                   <ArchiveWindowPlaceholder />
                 )}

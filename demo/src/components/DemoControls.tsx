@@ -5,63 +5,22 @@
 
 import { useEffect, useState } from 'react'
 import { socket } from '../figbird'
-import { demoControl, type DemoState, type LatencyProfile } from '../demoControl'
+import { demoControl, useDemoState, type LatencyProfile } from '../demoControl'
 
 export function DemoControls() {
   const [open, setOpen] = useState(false)
-  const [demoState, setDemoState] = useState<DemoState | null>(null)
+  const demoState = useDemoState()
   const [resetting, setResetting] = useState(false)
 
   useEffect(() => {
-    let cancelled = false
-    demoControl
-      .getState()
-      .then(state => {
-        if (!cancelled) setDemoState(state)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
+    if (open) void demoControl.getState().catch(() => {})
   }, [open])
 
-  useEffect(() => {
-    if (!demoState?.chaosArmed) return
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const refresh = async () => {
-      try {
-        const state = await demoControl.getState()
-        if (cancelled) return
-        setDemoState(state)
-        if (!state.chaosArmed) return
-      } catch {
-        if (cancelled) return
-      }
-      timer = setTimeout(() => void refresh(), 500)
-    }
-    timer = setTimeout(() => void refresh(), 500)
-    return () => {
-      cancelled = true
-      if (timer) clearTimeout(timer)
-    }
-  }, [demoState?.chaosArmed])
-
-  const applyDemoPatch = async (patch: Partial<DemoState>) => {
-    if (!demoState) return
-    const previous = demoState
-    setDemoState({ ...demoState, ...patch })
-    try {
-      setDemoState(await demoControl.set(patch))
-    } catch {
-      setDemoState(previous)
-    }
-  }
-
-  const setLatency = (latency: LatencyProfile) => void applyDemoPatch({ latency })
+  const setLatency = (latency: LatencyProfile) => void demoControl.set({ latency }).catch(() => {})
   const toggleTeammate = () =>
-    void applyDemoPatch({ backgroundEnabled: !demoState?.backgroundEnabled })
-  const armChaos = () => void applyDemoPatch({ chaosArmed: !demoState?.chaosArmed })
+    void demoControl.set({ backgroundEnabled: !demoState?.backgroundEnabled }).catch(() => {})
+  const armChaos = () =>
+    void demoControl.set({ chaosArmed: !demoState?.chaosArmed }).catch(() => {})
 
   const dropConnection = () => {
     const engine = (socket.io as unknown as { engine?: { close: () => void } }).engine
@@ -111,7 +70,7 @@ export function DemoControls() {
             className={`link ${demoState?.chaosArmed ? 'armed' : ''}`}
             onClick={armChaos}
             disabled={demoState === null}
-            title='Make the next mutation fail'
+            title='Make the next mutation or transaction fail'
           >
             {demoState?.chaosArmed ? 'Chaos: armed' : 'Fail next mutation'}
           </button>

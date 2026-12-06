@@ -22,19 +22,24 @@ export const issueDetailQuery = defineQuery(({ id }: { id: number }) =>
     .related('creator')
     .related('assignee')
     .related('team')
-    // Transparent two-hop junction (issues → issueLabels → labels): consumers
-    // get Label[] directly, the join is hidden by the schema relationship.
+    // Junction rows for removing individual labels; transparent two-hop
+    // `.related('labels')` below still gives Label[] directly for rendering.
+    .related('issueLabels')
     .related('labels'),
 )
 
 /**
  * Declared alongside the detail query so the comment thread lands warm.
  * Deliberately unwindowed (no sort/limit): the query classifies local-exact, so a
- * teammate's new comment or reply merges into the thread straight from the socket
- * event — no refetch. Ordering and threading are assembled in the component.
+ * teammate's new comment, reply, or reaction merges straight from the socket
+ * event — no refetch. Reactions nest `.related('user')` to show real names from
+ * the preloaded users cache with zero extra network calls.
  */
 export const issueCommentsQuery = defineQuery(({ id }: { id: number }) =>
-  q.comments.where({ issueId: id }).related('author').related('reactions'),
+  q.comments
+    .where({ issueId: id })
+    .related('author')
+    .related('reactions', r => r.related('user')),
 )
 
 /** A local-exact task set; assignees resolve from the preloaded users cache. */

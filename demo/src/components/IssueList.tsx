@@ -1,6 +1,8 @@
 /**
- * Left pane of the issues workspace: search, filter chips, and the infinite
- * paginated issue list, including route-aware prefetching for issue rows.
+ * Left pane of the issues workspace: search, filter chips (including a
+ * relational dotted-path filter and a client-evaluated custom operator), and
+ * the paginated live issue list with hover prefetch and cross-surface
+ * `useMutating` activity indicators.
  */
 
 import { Suspense, useState, useTransition } from 'react'
@@ -8,6 +10,7 @@ import { Link, useRoute } from 'react-space-router'
 import { useDebouncedTransition } from 'figbird'
 import {
   q,
+  useMutating,
   useQuery,
   useQueryResult,
   type Issue,
@@ -30,23 +33,45 @@ function useSelectedIssueId(): number | null {
 
 type StatusFilter = 'all' | 'open' | 'closed'
 
+interface ListFilters {
+  status: StatusFilter
+  teamId: number | null
+  highPriority: boolean
+}
+
+function buildWhere(filters: ListFilters, searchTerm?: string): Record<string, unknown> {
+  const where: Record<string, unknown> = {}
+  if (filters.status !== 'all') where.status = filters.status
+  if (filters.teamId != null) where['assignee.teamId'] = filters.teamId
+  if (filters.highPriority) where.$priorityBand = 'high'
+  if (searchTerm) where.title = { $regex: escapeRegExp(searchTerm), $options: 'i' }
+  return where
+}
+
 export function IssueListPane() {
   const [searchInput, setSearchInput] = useState('')
   const search = useDebouncedTransition(searchInput.trim(), 250)
   const [status, setStatus] = useState<StatusFilter>('all')
   const [teamId, setTeamId] = useState<number | null>(null)
+  const [highPriority, setHighPriority] = useState(false)
   const [isPending, filterTransition] = useTransition()
 
   const teams = useQuery(q.teams)
 
   const setStatusFilter = (next: StatusFilter) => filterTransition(() => setStatus(next))
   const setTeamFilter = (next: number | null) => filterTransition(() => setTeamId(next))
+  const toggleHighPriority = () => filterTransition(() => setHighPriority(value => !value))
+
+  const filters: ListFilters = { status, teamId, highPriority }
 
   // The Explain snippet mirrors the chips you actually have active.
   const whereLines = [
     ...(status !== 'all' ? [`  status: '${status}',`] : []),
     ...(teamId != null
       ? [`  'assignee.teamId': ${teamId}, // ${teams.find(t => t.id === teamId)?.name}`]
+      : []),
+    ...(highPriority
+      ? [`  $priorityBand: 'high', // custom operator registered on FeathersAdapter`]
       : []),
   ]
   const filterSnippet =
@@ -67,17 +92,22 @@ export function IssueListPane() {
           <Explain
             label='Server-authoritative search'
             query={`q.issues
-  .where({ title: { $regex: term, $options: 'i' } })
+  .where({
+    ...activeFilters,
+    title: { $regex: term, $options: 'i' },
+  })
   .orderBy('updatedAt', 'desc')
   .limit(30)
   .related('assignee')
-  .related('team')`}
+  .related('team')
+  .related('labels')`}
           >
-            The search query carries <code>$regex</code>, an operator figbird's local matcher can't
-            evaluate — figbird classifies the query <em>server-authoritative</em> automatically (no{' '}
-            <code>.server()</code> needed): realtime events trigger a refetch instead of a local
-            merge. Typing commits through <code>startTransition</code>, so the previous results stay
-            visible while the next term loads.
+            The search query carries <code>$regex</code>, an unregistered operator figbird's local
+            matcher can't evaluate — figbird classifies the query <em>server-authoritative</em>{' '}
+            automatically (no <code>.server()</code> needed): realtime events trigger a refetch
+            instead of a local merge. Active status, team, and priority chips stay applied while
+            searching, and typing commits through <code>useDebouncedTransition</code> so previous
+            results stay visible while the next term loads.
           </Explain>
         </div>
         <div className='filter-row'>
@@ -90,6 +120,13 @@ export function IssueListPane() {
               {s}
             </button>
           ))}
+          <button
+            className={`chip${highPriority ? ' active' : ''}`}
+            onClick={toggleHighPriority}
+            title='Custom $priorityBand operator (priority ≥ 70) registered on FeathersAdapter'
+          >
+            high priority
+          </button>
           <span className='sep' aria-hidden>
             ·
           </span>
@@ -109,20 +146,22 @@ export function IssueListPane() {
               {team.name}
             </button>
           ))}
-          <Explain label='Relational filter' query={filterSnippet}>
-            The team chips filter by <code>'assignee.teamId'</code> — a field on the{' '}
-            <em>related</em> user, not on the issue. The dotted path resolves to a join on the
-            server; on the client, figbird's matcher evaluates it against the entity cache to keep
-            the result fresh from realtime events.
+          <Explain label='Relational filter & custom operator' query={filterSnippet}>
+            Team chips filter by <code>'assignee.teamId'</code> — a field on the <em>related</em>{' '}
+            user, resolved with a join on the server and evaluated against the entity cache locally.{' '}
+            <strong>high priority</strong> sends <code>$priorityBand: 'high'</code>, a custom
+            operator registered in <code>FeathersAdapter({'{ operators }'})</code>: unlike
+            unregistered <code>$regex</code>, figbird knows how to evaluate it locally so queries
+            using it stay realtime-mergeable.
           </Explain>
         </div>
       </div>
       <div className={`list-body${isPending ? ' pending' : ''}`}>
         <Suspense fallback={<ListSkeleton />}>
           {search !== '' ? (
-            <SearchResults term={search} typing={search !== searchInput.trim()} />
+            <SearchResults term={search} filters={filters} typing={search !== searchInput.trim()} />
           ) : (
-            <PaginatedIssueRows status={status} teamId={teamId} />
+            <PaginatedIssueRows filters={filters} />
           )}
         </Suspense>
       </div>
@@ -130,11 +169,7 @@ export function IssueListPane() {
   )
 }
 
-function PaginatedIssueRows({ status, teamId }: { status: StatusFilter; teamId: number | null }) {
-  const where: Record<string, unknown> = {}
-  if (status !== 'all') where.status = status
-  if (teamId != null) where['assignee.teamId'] = teamId
-
+function PaginatedIssueRows({ filters }: { filters: ListFilters }) {
   const {
     data: issues,
     isFetching,
@@ -144,7 +179,7 @@ function PaginatedIssueRows({ status, teamId }: { status: StatusFilter; teamId: 
     total,
   } = useQueryResult(
     q.issues
-      .where(where)
+      .where(buildWhere(filters))
       .orderBy('updatedAt', 'desc')
       .paginate({ pageSize: 25, includeTotal: true })
       .related('assignee')
@@ -176,15 +211,19 @@ function PaginatedIssueRows({ status, teamId }: { status: StatusFilter; teamId: 
           can change membership invisibly (a row you can't see may now belong), so figbird refetches
           the affected pages instead of guessing. Comment counts come from{' '}
           <code>issue.commentIds</code>, a server-maintained id list — no comments are fetched here
-          at all. Hovering a row asks the router to prefetch the route's declared queries, so the
-          lazy screen chunk and its data warm together before navigation.
+          at all. Each row also calls <code>useMutating({'{ service: "issues", id }'})</code> to
+          pulse while writes from any screen are in flight, and hover prefetches the detail route.
         </Explain>
       </header>
-      <ul className='issue-rows'>
-        {issues.map(issue => (
-          <IssueRow key={issue.id} issue={issue} />
-        ))}
-      </ul>
+      {issues.length === 0 ? (
+        <p className='empty-line'>No issues match these filters.</p>
+      ) : (
+        <ul className='issue-rows'>
+          {issues.map(issue => (
+            <IssueRow key={issue.id} issue={issue} />
+          ))}
+        </ul>
+      )}
       {hasMore ? (
         <div className='list-foot'>
           <button className='link' onClick={loadMore} disabled={isLoadingMore}>
@@ -196,17 +235,25 @@ function PaginatedIssueRows({ status, teamId }: { status: StatusFilter; teamId: 
   )
 }
 
-function SearchResults({ term, typing }: { term: string; typing: boolean }) {
-  const escaped = escapeRegExp(term)
+function SearchResults({
+  term,
+  filters,
+  typing,
+}: {
+  term: string
+  filters: ListFilters
+  typing: boolean
+}) {
   // No `.server()` needed: `$regex` is an operator figbird's local matcher can't
   // evaluate, so the query classifies server-authoritative automatically.
   const { data: issues, isFetching } = useQueryResult(
     q.issues
-      .where({ title: { $regex: escaped, $options: 'i' } })
+      .where(buildWhere(filters, term))
       .orderBy('updatedAt', 'desc')
       .limit(30)
       .related('assignee')
-      .related('team'),
+      .related('team')
+      .related('labels'),
   )
 
   return (
@@ -239,6 +286,9 @@ type IssueRowData = Issue & {
 
 function IssueRow({ issue, highlight }: { issue: IssueRowData; highlight?: string }) {
   const selectedId = useSelectedIssueId()
+  // Cross-surface mutation tracking: lights up while any mutation touches this
+  // issue (e.g., an inline edit on IssueDetail or an optimistic create).
+  const isMutating = useMutating({ service: 'issues', id: issue.id })
   const commentCount = issue.commentIds?.length ?? 0
 
   return (
@@ -248,12 +298,13 @@ function IssueRow({ issue, highlight }: { issue: IssueRowData; highlight?: strin
         className={`issue-row ${issue.id === selectedId ? 'selected' : ''}`}
         prefetch
       >
-        <span className={`status-dot ${issue.status}`} />
+        <span className={`status-dot ${issue.status}${isMutating ? ' mutating' : ''}`} />
         <span className='issue-row-main'>
           <span className='issue-row-title'>
             {highlight ? <HighlightedText text={issue.title} q={highlight} /> : issue.title}
           </span>
           <span className='issue-row-meta'>
+            {isMutating ? <span className='row-syncing'>syncing · </span> : null}
             {issue.assignee?.name ?? 'unassigned'}
             {' · '}
             {issue.team?.name ?? '—'}

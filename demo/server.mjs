@@ -123,7 +123,9 @@ app.on('connection', connection => {
   app.channel('anonymous').join(connection)
 })
 
-app.publish(() => app.channel('anonymous'))
+let suppressRealtimePublish = false
+
+app.publish(() => (suppressRealtimePublish ? null : app.channel('anonymous')))
 
 // ----- Services -----
 
@@ -358,12 +360,15 @@ const seed = async () => {
     for (let n = 0; n < commentCount; n++) {
       // Single-level threading: ~35% of follow-up comments reply to an earlier root.
       const parentId = rootCommentIds.length > 0 && rng() < 0.35 ? pick(rootCommentIds) : null
+      const commentTimeMs =
+        Date.parse(issue.updatedAt) - Math.max(0, commentCount - n) * (12 + Math.floor(rng() * 25)) * 60_000
       const comment = {
         id: commentId,
         issueId: issue.id,
         authorId: pick(userIds),
         parentId,
         body: pick(COMMENT_BODIES),
+        createdAt: new Date(commentTimeMs).toISOString(),
       }
       if (parentId === null) rootCommentIds.push(comment.id)
       comments.store[comment.id] = comment
@@ -377,6 +382,7 @@ const seed = async () => {
             commentId: comment.id,
             userId: pick(userIds),
             emoji: pick(EMOJIS),
+            createdAt: new Date(commentTimeMs + (r + 1) * 4 * 60_000).toISOString(),
           }
           reactionId++
         }
@@ -458,8 +464,12 @@ const refreshSpotlights = async () => {
 }
 
 // Fire-and-forget after any issue change; a no-op recompute emits nothing.
+// Skipped while an atomic transaction is staging — the transaction commits and
+// refreshes spotlights once every operation succeeds.
 const spotlightHook = context => {
-  void refreshSpotlights().catch(() => {})
+  if (!suppressRealtimePublish) {
+    void refreshSpotlights().catch(() => {})
+  }
   return context
 }
 
@@ -515,6 +525,109 @@ app.use('_demo', {
 
 // Don't broadcast _demo events — they're plumbing, not domain data.
 app.service('_demo').publish(() => null)
+
+// ----- Atomic transaction endpoint (`api/transactions`) -----
+// Implements the contract expected by Figbird's `feathersTransactions()` helper:
+// accepts `{ serial: true, calls: [[method, servicePath, ...args], ...] }`, executes
+// them serially, and rolls back every store mutation if any call rejects.
+
+const TRANSACTION_METHODS = new Set(['create', 'update', 'patch', 'remove'])
+const TRANSACTION_EVENT = {
+  create: 'created',
+  update: 'updated',
+  patch: 'patched',
+  remove: 'removed',
+}
+
+app.use('api/transactions', {
+  async create(data) {
+    if (!data || !Array.isArray(data.calls)) {
+      throw new Error('api/transactions expects { serial: true, calls }')
+    }
+
+    // Snapshot every service store and id counter so any rejection leaves the
+    // server state completely untouched.
+    const snapshots = allServices.map(svc => [svc, structuredClone(svc.store)])
+    const savedCounters = {
+      nextIssueId,
+      nextCommentId,
+      nextTaskId,
+      nextIssueLabelId,
+      nextReactionId,
+    }
+
+    const results = []
+    const stagedEvents = []
+    let failed = false
+
+    suppressRealtimePublish = true
+    try {
+      for (const call of data.calls) {
+        if (!Array.isArray(call) || call.length < 2) {
+          throw new Error('Invalid transaction call tuple')
+        }
+        const [method, serviceName, ...args] = call
+        if (!TRANSACTION_METHODS.has(method)) {
+          throw new Error(`Unsupported transaction method: ${String(method)}`)
+        }
+        const svc = app.service(serviceName)
+        if (!svc) {
+          throw new Error(`Unknown service in transaction: ${String(serviceName)}`)
+        }
+        try {
+          const value =
+            method === 'create'
+              ? await svc.create(args[0], { ...(args[1] ?? {}), internal: true })
+              : method === 'remove'
+                ? await svc.remove(args[0], { ...(args[1] ?? {}), internal: true })
+                : await svc[method](args[0], args[1], { ...(args[2] ?? {}), internal: true })
+          results.push({ status: 'fulfilled', value })
+          stagedEvents.push({ serviceName, event: TRANSACTION_EVENT[method], value })
+        } catch (reason) {
+          failed = true
+          results.push({ status: 'rejected', reason: reason?.message ?? String(reason) })
+          break
+        }
+      }
+    } catch (error) {
+      failed = true
+      throw error
+    } finally {
+      if (failed) {
+        for (const [svc, snapshot] of snapshots) {
+          for (const key of Object.keys(svc.store)) delete svc.store[key]
+          Object.assign(svc.store, snapshot)
+        }
+        nextIssueId = savedCounters.nextIssueId
+        nextCommentId = savedCounters.nextCommentId
+        nextTaskId = savedCounters.nextTaskId
+        nextIssueLabelId = savedCounters.nextIssueLabelId
+        nextReactionId = savedCounters.nextReactionId
+      }
+      suppressRealtimePublish = false
+    }
+
+    if (failed) {
+      // Pad remaining entries if aborted early so length matches `calls`.
+      while (results.length < data.calls.length) {
+        results.push({ status: 'rejected', reason: 'Aborted by earlier failure' })
+      }
+      return { data: results }
+    }
+
+    // Commit succeeded — broadcast every staged event and refresh team spotlights.
+    for (const { serviceName, event, value } of stagedEvents) {
+      app.service(serviceName).emit(event, value)
+    }
+    if (stagedEvents.some(e => e.serviceName === 'issues')) {
+      void refreshSpotlights().catch(() => {})
+    }
+
+    return { data: results }
+  },
+})
+
+app.service('api/transactions').publish(() => null)
 
 // When chaos is armed, the next user-originated write fails. Internal writes
 // (the teammate simulator, commentIds maintenance) are exempt so chaos always
@@ -588,8 +701,11 @@ const applyFindWindow = (rows, query, defaultLimit = 50) => {
 app.service('issues').hooks({
   before: {
     find: [
-      // Two query shapes the MemoryService can't evaluate natively:
-      //   - `title.$regex` — figbird's server-authoritative search sends it verbatim.
+      // Three query shapes the MemoryService can't evaluate natively:
+      //   - `title.$regex` — unregistered server-only operator; figbird classifies
+      //     it server-authoritative automatically.
+      //   - `$priorityBand` — custom operator also registered on FeathersAdapter
+      //     (`operators`), so figbird evaluates it locally and stays realtime-mergeable.
       //   - `assignee.teamId` — a relational (dotted-path) filter; resolved with a
       //     join against users, which is exactly the server contract relational
       //     filters require (see DESIGN.md "Filtering By Related Fields").
@@ -597,10 +713,12 @@ app.service('issues').hooks({
         const q = context.params?.query || {}
         const rx = q.title?.$regex
         const assigneeTeam = q['assignee.teamId']
-        if (!rx && assigneeTeam == null) return context
+        const priorityBand = q.$priorityBand
+        if (!rx && assigneeTeam == null && priorityBand == null) return context
 
         const rest = { ...q }
         delete rest['assignee.teamId']
+        delete rest.$priorityBand
         if (rx) delete rest.title
 
         let rows = Object.values(issues.store)
@@ -613,6 +731,11 @@ app.service('issues').hooks({
             const assignee = users.store[issue.assigneeId]
             return assignee ? compare(assignee.teamId, assigneeTeam) : false
           })
+        }
+        if (priorityBand === 'high') {
+          rows = rows.filter(issue => issue.priorityScore >= 70)
+        } else if (priorityBand === 'normal') {
+          rows = rows.filter(issue => issue.priorityScore < 70)
         }
 
         // Short-circuiting skips the service method, so pay the latency here.
@@ -658,6 +781,7 @@ app.service('comments').hooks({
           ...context.data,
           id: context.data.id ?? nextCommentId++,
           parentId: context.data.parentId ?? null,
+          createdAt: context.data.createdAt ?? new Date().toISOString(),
         }
         return context
       },
@@ -734,7 +858,26 @@ app.service('reactions').hooks({
   before: {
     create: [
       async context => {
-        context.data = { ...context.data, id: context.data.id ?? nextReactionId++ }
+        context.data = {
+          ...context.data,
+          id: context.data.id ?? nextReactionId++,
+          createdAt: context.data.createdAt ?? new Date().toISOString(),
+        }
+        return context
+      },
+    ],
+  },
+})
+
+app.service('archivedIssues').hooks({
+  before: {
+    create: [
+      async context => {
+        context.data = {
+          ...context.data,
+          deletedAt: context.data.deletedAt ?? new Date().toISOString(),
+          deletionReason: context.data.deletionReason ?? 'Archived from workspace',
+        }
         return context
       },
     ],

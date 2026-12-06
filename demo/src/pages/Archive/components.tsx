@@ -4,7 +4,7 @@ import type { ArchivedIssue, Label, Team, User } from '../../figbird'
 
 export type ArchiveSort = 'deleted-desc' | 'deleted-asc' | 'title-asc'
 
-type ArchiveRow = ArchivedIssue & {
+export type ArchiveRow = ArchivedIssue & {
   assignee: User | null
   team: Team | null
   labels: Label[]
@@ -78,7 +78,7 @@ export function ArchiveToolbar({
         ↑ Top
       </button>
       <Explain
-        label='Windowed relational query'
+        label='Windowed relational query & atomic restore'
         query={`useWindowQuery(
   q.archivedIssues
     .where(search)
@@ -86,18 +86,20 @@ export function ArchiveToolbar({
     .related('assignee')
     .related('team')
     .related('labels'),
-  {
-    range: { start, end },
-    pageSize: 40,
-    preloadPages: 1,
-    maxPages: 5,
-  },
-)`}
+  { range: { start, end }, pageSize: 40, preloadPages: 1, maxPages: 5 },
+)
+
+// Restore moves a row back to Issues in one atomic transaction:
+figbird.transaction(tx => {
+  tx.m.issues.create({ id: row.id, title: row.title, … })
+  tx.m.archivedIssues.remove(row.id)
+})`}
       >
         TanStack Virtual reports the visible indexes. Figbird fetches those server blocks plus one
-        page on either side, assembles all three relations, and evicts distant blocks. Search and
-        sorting create a new server-authoritative list identity; a deep reload starts at the saved
-        window rather than rebuilding the prefix.
+        page on either side, assembles all three relations, and evicts distant blocks. Clicking{' '}
+        <strong>Restore</strong> commits across <code>issues</code> and <code>archivedIssues</code>{' '}
+        in a single <code>figbird.transaction()</code> — both screens update together and roll back
+        together if Chaos is armed.
       </Explain>
     </div>
   )
@@ -113,7 +115,15 @@ export function ArchiveWindowPlaceholder() {
 
 const DATE_FORMATTER = new Intl.DateTimeFormat('en', { dateStyle: 'medium' })
 
-export function ArchiveLedgerRow({ row, index }: { row: ArchiveRow; index: number }) {
+export function ArchiveLedgerRow({
+  row,
+  index,
+  onRestore,
+}: {
+  row: ArchiveRow
+  index: number
+  onRestore: () => void
+}) {
   return (
     <article className='archive-row' role='listitem'>
       <div className='archive-row-number'>{String(index + 1).padStart(4, '0')}</div>
@@ -137,6 +147,16 @@ export function ArchiveLedgerRow({ row, index }: { row: ArchiveRow; index: numbe
       <time className='archive-date' dateTime={row.deletedAt}>
         {DATE_FORMATTER.format(new Date(row.deletedAt))}
       </time>
+      <div className='archive-row-actions'>
+        <button
+          type='button'
+          className='link archive-restore'
+          onClick={onRestore}
+          title='Restore to active Issues via atomic transaction'
+        >
+          Restore
+        </button>
+      </div>
     </article>
   )
 }

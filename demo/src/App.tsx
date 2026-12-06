@@ -1,6 +1,6 @@
 /**
  * Layout and routing shell. Feature panes live in their own modules:
- * IssueList, ActivityPanel, NewIssueModal, DemoControls, and pages/.
+ * IssueList, ActivityPanel, NewIssueModal, DemoControls, LiveFeedback, and pages/.
  */
 
 import { Component, Suspense, useState, type ReactNode } from 'react'
@@ -9,8 +9,11 @@ import { Link, Router, Routes, useRoute } from 'react-space-router'
 import { ActivityPanel } from './components/ActivityPanel'
 import { DemoControls } from './components/DemoControls'
 import { IssueListPane } from './components/IssueList'
+import { ConnectionStatusPill, EventToasts } from './components/LiveFeedback'
 import { NewIssueModal } from './components/NewIssueModal'
-import { figbird } from './figbird'
+import { setCurrentUserId, useCurrentUserId } from './currentUser'
+import { demoControl, useDemoState } from './demoControl'
+import { figbird, q, useQuery } from './figbird'
 import { issueDetailRouteQueries } from './pages/IssueDetail/queries'
 import { TeamsPage } from './pages/Teams/screen'
 import { ArchivePage } from './pages/Archive/screen'
@@ -19,7 +22,30 @@ import { DetailSkeleton, SkeletonRows } from './components/ui'
 function EmptyDetail() {
   return (
     <main className='detail'>
-      <p className='empty-line'>Pick an issue from the list.</p>
+      <div className='welcome'>
+        <div className='eyebrow'>Figbird demo</div>
+        <h1 className='welcome-title'>Pick an issue from the list</h1>
+        <p className='welcome-lead'>
+          Every panel here is a live relational query. Click any ⓘ icon to inspect the exact query
+          or mutation behind it.
+        </p>
+        <ul className='welcome-tips'>
+          <li>
+            <strong>Open two windows side by side</strong> — switch the active user in the top right
+            and watch edits, comments, reactions, and archives sync live.
+          </li>
+          <li>
+            <strong>Flip Latency → slow</strong> in <em>Demo controls</em> and rapid-click{' '}
+            <em>Boost +12</em>, change Assignee, or type tasks to watch per-record serialization and
+            coalescing queues.
+          </li>
+          <li>
+            <strong>Arm Fail next mutation</strong> before archiving an issue or creating one with
+            labels to watch atomic multi-service rollback and the global <code>figbird.events</code>{' '}
+            toast.
+          </li>
+        </ul>
+      </div>
     </main>
   )
 }
@@ -29,7 +55,7 @@ function EmptyDetail() {
  * from `useQuery` — "this must exist" semantics. This boundary (keyed by issue
  * id alongside the Suspense boundary, so each issue gets a fresh start) renders
  * the not-found screen for that case; realtime removal of an issue you're already
- * viewing keeps the last data and surfaces ItemRemoved, which the screen handles.
+ * viewing keeps the last data and surfaces ItemRemovedError, which the screen handles.
  */
 class DetailErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null }
@@ -49,7 +75,7 @@ class DetailErrorBoundary extends Component<{ children: ReactNode }, { error: Er
                 : 'Could not load issue'}
             </div>
             <div className='detail-empty-hint'>{this.state.error.message}</div>
-            <button className='link' onClick={() => window.location.reload()}>
+            <button className='link' onClick={() => this.setState({ error: null })}>
               Try again
             </button>
           </div>
@@ -72,7 +98,7 @@ function WorkspaceSkeleton() {
       <DetailSkeleton />
       <aside className='aside'>
         <header className='section-head'>
-          <span className='eyebrow'>Teams</span>
+          <span className='eyebrow'>Activity</span>
         </header>
         <SkeletonRows count={4} compact />
       </aside>
@@ -89,6 +115,57 @@ function NavTab({ href, label }: { href: string; label: string }) {
     <Link href={href} className={`nav-link${isActive ? ' active' : ''}`}>
       {label}
     </Link>
+  )
+}
+
+function UserSwitcher() {
+  const users = useQuery(q.users)
+  const currentUserId = useCurrentUserId()
+  const active = users.find(u => u.id === currentUserId)
+
+  return (
+    <label
+      className='user-switcher'
+      title='Per-tab active user (open two windows as different teammates)'
+    >
+      <span aria-hidden>{active?.avatar ?? '○'}</span>
+      <select
+        aria-label='Acting as user'
+        value={currentUserId}
+        onChange={e => setCurrentUserId(Number(e.target.value))}
+      >
+        {users.map(user => (
+          <option key={user.id} value={user.id}>
+            {user.name}
+          </option>
+        ))}
+      </select>
+    </label>
+  )
+}
+
+function DemoStatusPills() {
+  const demoState = useDemoState()
+  if (!demoState) return null
+
+  return (
+    <>
+      {demoState.latency !== 'fast' ? (
+        <span className='nav-pill latency' title='Simulated server latency'>
+          latency: {demoState.latency}
+        </span>
+      ) : null}
+      {demoState.chaosArmed ? (
+        <button
+          type='button'
+          className='nav-pill chaos'
+          onClick={() => void demoControl.set({ chaosArmed: false }).catch(() => {})}
+          title='Next write will fail and roll back — click to disarm'
+        >
+          chaos armed ×
+        </button>
+      ) : null}
+    </>
   )
 }
 
@@ -113,7 +190,11 @@ function Workspace({ children }: { children?: ReactNode }) {
           + New issue
         </button>
         <span className='spacer' />
-        <span className='nav-hint'>tip: open two windows side by side</span>
+        <ConnectionStatusPill />
+        <DemoStatusPills />
+        <Suspense fallback={null}>
+          <UserSwitcher />
+        </Suspense>
       </nav>
       {isFull ? (
         <div className='full grid-fade'>{children}</div>
@@ -172,6 +253,7 @@ export function App() {
           <Routes />
         </Suspense>
       </Router>
+      <EventToasts />
       <DemoControls />
     </div>
   )
