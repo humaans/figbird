@@ -1,0 +1,454 @@
+import type { Adapter, QueryResponse } from '../adapters/adapter.js'
+import type { Clock } from './clock.js'
+import { normalizeError } from './errors.js'
+import type { FetchReason, TraceCause } from './events.js'
+import type { StoreResponse } from './fetchCommit.js'
+import type { FetchEventJournal } from './fetchRebase.js'
+import type { QueryTelemetry } from './queryTelemetry.js'
+import {
+  entityKey,
+  type EntityKey,
+  type FindQueryConfig,
+  type ItemId,
+  type ProcessedCacheEvent,
+  type Query,
+  type QueryGraphRef,
+  type QueryState,
+  type ServiceState,
+} from './queryTypes.js'
+import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
+import { findInsertIndex } from './windowDecision.js'
+import { isCompleteSetQuery } from './windowMaintenance.js'
+
+/** Delay before a retry. `attempt` is one-based: 1 is the first retry. */
+export type RetryDelay = number | ((attempt: number, error: Error) => number)
+
+export interface QueryFetchStats {
+  fetchCount: number
+  errorCount: number
+  lastDurationMs?: number
+  totalDurationMs: number
+  history: QueryFetchHistoryEntry[]
+}
+
+export interface QueryFetchHistoryEntry {
+  fetchId: number
+  startedAt: number
+  durationMs: number
+  ok: boolean
+  reason: FetchReason
+}
+
+export const QUERY_FETCH_HISTORY_LIMIT = 50
+export const DEFAULT_RETRIES = 3
+
+export interface FetchContext {
+  reason: Exclude<FetchReason, 'retry'>
+  causes?: TraceCause[]
+  graph?: QueryGraphRef[]
+}
+
+export interface QueryExecution<TMeta> {
+  readonly serviceName: string
+  readonly generation: number
+  readonly listeners: Set<(state: QueryState<unknown, TMeta>) => void>
+  fetchedRevision: number
+  cancelRetry?: () => void
+  stats?: QueryFetchStats
+  followup?: FetchContext
+  /** Token of the dispatch currently running (fetch or retry backoff), if any. */
+  inFlight?: symbol
+}
+
+type FetchAttemptOutcome =
+  | { kind: 'completed' }
+  | { kind: 'stale' }
+  | { kind: 'failed'; error: Error }
+
+function normalizeRetry(retry: number | false): number | false {
+  if (retry === false || !Number.isFinite(retry) || retry <= 0) return false
+  return Math.floor(retry)
+}
+
+export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unknown>, TQuery> {
+  readonly adapter: Adapter<TParams, TMeta, TQuery>
+  readonly clock: Clock
+  readonly telemetry: QueryTelemetry
+  readonly fetchEventJournal: FetchEventJournal
+  getExecution(queryId: string): QueryExecution<TMeta> | undefined
+  getQuery(queryId: string): Query<unknown, TMeta, unknown> | undefined
+  getService(serviceName: string): ServiceState<TMeta> | undefined
+  hasRetryOwner(queryId: string): boolean
+  causeContext(kind: TraceCause['kind']): { causes?: TraceCause[] }
+  readLocal(query: Query<unknown, TMeta, unknown>): QueryResponse<unknown, TMeta | undefined> | null
+  markFetching(queryId: string): void
+  commitResponse(input: {
+    queryId: string
+    result: StoreResponse<TMeta>
+    source: 'cache' | 'server'
+    journalEvents: readonly ProcessedCacheEvent[]
+    cause?: TraceCause
+  }): void
+  discardResponse(queryId: string): void
+  markFailed(queryId: string, error: Error): void
+  afterFetchAttempt(serviceName: string): void
+}
+
+/**
+ * Owns single-flight fetch dispatch, follow-up coalescing, retry backoff,
+ * adapter transport execution (including complete-set `findByIds` lookups),
+ * journal cursor bracketing, and per-query fetch stats for `QueryStore`.
+ */
+export class QueryFetchRunner<
+  TParams = unknown,
+  TMeta extends Record<string, unknown> = Record<string, unknown>,
+  TQuery = Record<string, unknown>,
+> {
+  readonly #host: QueryFetchRunnerHost<TParams, TMeta, TQuery>
+  readonly #retry: number | false
+  readonly #retryDelay: RetryDelay
+
+  constructor(
+    host: QueryFetchRunnerHost<TParams, TMeta, TQuery>,
+    options: {
+      retry: number | false
+      retryDelay: RetryDelay
+    },
+  ) {
+    this.#host = host
+    this.#retry = normalizeRetry(options.retry)
+    this.#retryDelay = options.retryDelay
+  }
+
+  /**
+   * Start a fetch, or — while one is in flight — record the request as its single
+   * follow-up, so a query never has two concurrent fetches whose older response
+   * could win. In flight means dispatched and not yet committed: a new query reads
+   * `isFetching` before its first dispatch, and a settled dispatch has committed.
+   */
+  dispatch(queryId: string, context: FetchContext): void {
+    const execution = this.#host.getExecution(queryId)
+    if (execution?.inFlight && this.#host.getQuery(queryId)?.state.isFetching) {
+      execution.followup = context
+    } else {
+      void this.#queue(queryId, context)
+    }
+  }
+
+  takeFollowupContext(queryId: string): FetchContext {
+    const execution = this.#host.getExecution(queryId)
+    const context = execution?.followup ?? {
+      reason: 'follow-up' as const,
+      ...this.#host.causeContext('fetch-rebase'),
+    }
+    if (execution) delete execution.followup
+    return context
+  }
+
+  async #queue(queryId: string, context?: FetchContext): Promise<void> {
+    const fetchContext = context ?? {
+      reason: 'subscription' as const,
+      ...this.#host.causeContext('subscription'),
+    }
+    const graph = this.#host.telemetry.beginGraph(queryId, fetchContext.graph)
+    this.#host.markFetching(queryId)
+    const execution = this.#host.getExecution(queryId)
+    if (!execution) {
+      this.#host.telemetry.finishGraph(queryId, graph)
+      return
+    }
+    const dispatch = Symbol('dispatch')
+    execution.inFlight = dispatch
+
+    try {
+      let retryAttempt = 0
+      while (true) {
+        const outcome = await this.#runFetchAttempt(
+          queryId,
+          execution,
+          {
+            reason: retryAttempt === 0 ? fetchContext.reason : 'retry',
+            attempt: retryAttempt,
+            ...(fetchContext.causes ? { causes: fetchContext.causes } : {}),
+          },
+          graph,
+        )
+        if (outcome.kind !== 'failed') return
+
+        const query = this.#host.getQuery(queryId)
+        if (
+          !query ||
+          this.#host.getExecution(queryId) !== execution ||
+          !this.#host.hasRetryOwner(queryId) ||
+          !this.#shouldRetry(query, retryAttempt, outcome.error)
+        ) {
+          if (query && this.#host.getExecution(queryId) === execution) {
+            this.#host.markFailed(queryId, outcome.error)
+          }
+          return
+        }
+
+        retryAttempt++
+        const configuredDelay = query.config.retryDelay ?? this.#retryDelay
+        const delay = this.#resolveRetryDelay(configuredDelay, retryAttempt, outcome.error)
+        await new Promise<void>(resolve => {
+          const cancel = () => {
+            timer.cancel()
+            delete execution.cancelRetry
+            resolve()
+          }
+          const timer = this.#host.clock.setTimeout(cancel, delay)
+          timer.unref()
+          execution.cancelRetry = cancel
+        })
+
+        if (this.#host.getExecution(queryId) !== execution) return
+        if (!this.#host.hasRetryOwner(queryId)) {
+          this.#host.markFailed(queryId, outcome.error)
+          return
+        }
+      }
+    } finally {
+      // A follow-up started from this dispatch's settlement owns the token now.
+      if (execution.inFlight === dispatch) delete execution.inFlight
+      this.#host.telemetry.finishGraph(queryId, graph)
+    }
+  }
+
+  async #runFetchAttempt(
+    queryId: string,
+    execution: QueryExecution<TMeta>,
+    context: { reason: FetchReason; attempt: number; causes?: TraceCause[] },
+    graphRefs: ReadonlyMap<string, QueryGraphRef>,
+  ): Promise<FetchAttemptOutcome> {
+    const query = this.#host.getQuery(queryId)
+    if (!query || this.#host.getExecution(queryId) !== execution) {
+      return { kind: 'stale' }
+    }
+
+    const startedAt = this.#host.clock.now()
+    const fetchId = this.#host.telemetry.nextFetchId()
+    const trace = {
+      generation: execution.generation,
+      serviceName: query.desc.serviceName,
+      method: query.desc.method,
+      ...(query.desc.method === 'get' ? { resourceId: query.desc.resourceId } : {}),
+      params: query.desc.params,
+    }
+    const journalCursor = this.#host.fetchEventJournal.begin(trace.serviceName)
+    const graph = [...graphRefs.values()]
+    this.#host.telemetry.emit({
+      kind: 'fetch:start',
+      timestamp: startedAt,
+      serviceName: trace.serviceName,
+      method: trace.method,
+      queryId,
+      generation: execution.generation,
+      fetchId,
+      reason: context.reason,
+      attempt: context.attempt,
+      ...(context.causes ? { causes: context.causes } : {}),
+      ...(graph.length > 0 ? { graph } : {}),
+      ...('resourceId' in trace ? { resourceId: trace.resourceId } : {}),
+      params: trace.params,
+    })
+
+    try {
+      const local = this.#host.readLocal(query)
+      const answered = await (local ?? this.#fetch(queryId))
+      const endedAt = this.#host.clock.now()
+      const durationMs = endedAt - startedAt
+      const current = this.#host.getQuery(queryId)
+      // A local answer is read again at commit: a materialized root that committed
+      // during the await (this query still loading, so not maintained by it) would
+      // otherwise be overwritten by the older answer.
+      const result = local && current ? (this.#host.readLocal(current) ?? answered) : answered
+      if (current && this.#host.getExecution(queryId) === execution) {
+        const journal = this.#host.fetchEventJournal.read(journalCursor)
+        if (journal.overflowed) {
+          this.#host.discardResponse(queryId)
+        } else {
+          const cacheCause = context.causes?.[0]
+          this.#host.commitResponse({
+            queryId,
+            result,
+            source: local ? 'cache' : 'server',
+            journalEvents: journal.events,
+            ...(cacheCause === undefined ? {} : { cause: cacheCause }),
+          })
+        }
+        this.#recordFetchStats(execution, {
+          fetchId,
+          startedAt,
+          durationMs,
+          ok: true,
+          reason: context.reason,
+        })
+      }
+
+      const data = result.data
+      const itemCount = Array.isArray(data) ? data.length : data ? 1 : 0
+      this.#host.telemetry.emit({
+        kind: 'fetch:end',
+        timestamp: endedAt,
+        serviceName: trace.serviceName,
+        method: trace.method,
+        queryId,
+        generation: execution.generation,
+        fetchId,
+        durationMs,
+        itemCount,
+        ...(graphRefs.size > 0 ? { graph: [...graphRefs.values()] } : {}),
+      })
+      return { kind: 'completed' }
+    } catch (err) {
+      const error = normalizeError(err)
+      const endedAt = this.#host.clock.now()
+      const durationMs = endedAt - startedAt
+      const current = this.#host.getQuery(queryId)
+      const isCurrent = Boolean(current && this.#host.getExecution(queryId) === execution)
+      if (isCurrent) {
+        this.#recordFetchStats(execution, {
+          fetchId,
+          startedAt,
+          durationMs,
+          ok: false,
+          reason: context.reason,
+        })
+      }
+
+      this.#host.telemetry.emit({
+        kind: 'fetch:error',
+        timestamp: endedAt,
+        serviceName: trace.serviceName,
+        method: trace.method,
+        queryId,
+        generation: execution.generation,
+        fetchId,
+        durationMs,
+        error,
+        ...(graphRefs.size > 0 ? { graph: [...graphRefs.values()] } : {}),
+      })
+      return isCurrent ? { kind: 'failed', error } : { kind: 'stale' }
+    } finally {
+      this.#host.fetchEventJournal.end(journalCursor)
+      this.#host.afterFetchAttempt(trace.serviceName)
+    }
+  }
+
+  #shouldRetry(query: Query<unknown, TMeta, unknown>, retryAttempt: number, error: Error): boolean {
+    const retry = normalizeRetry(query.config.retry ?? this.#retry)
+    return (
+      retry !== false &&
+      retryAttempt < retry &&
+      (this.#host.adapter.isRetryableError?.(error) ?? true)
+    )
+  }
+
+  #resolveRetryDelay(delay: RetryDelay, attempt: number, error: Error): number {
+    return resolveRetryDelay(
+      () => (typeof delay === 'function' ? delay(attempt, error) : delay),
+      defaultRetryDelay(attempt),
+    )
+  }
+
+  #fetch(queryId: string): Promise<StoreResponse<TMeta>> {
+    const query = this.#host.getQuery(queryId)
+    if (!query) {
+      return Promise.reject(new Error('Query not found'))
+    }
+
+    const { desc, config } = query
+
+    if (desc.method === 'get') {
+      return this.#host.adapter.get(desc.serviceName, desc.resourceId, desc.params as TParams)
+    }
+    if (desc.page) {
+      const pageSource = this.#host.adapter.pageSource?.(desc.serviceName)
+      if (!pageSource) {
+        return Promise.reject(
+          new Error(`Adapter does not support native pagination for "${desc.serviceName}"`),
+        )
+      }
+      return pageSource.find(desc.params as TParams, desc.page).then(result => {
+        if (!result.pageInfo) throw new Error('Native page response is missing pageInfo')
+        return result
+      })
+    }
+    const findConfig = config as FindQueryConfig<unknown, unknown>
+    if (!findConfig.allPages) {
+      return this.#host.adapter.find(desc.serviceName, desc.params as TParams)
+    }
+    const all = this.#host.adapter.findAll(desc.serviceName, desc.params as TParams)
+    return isCompleteSetQuery(query)
+      ? all.then(result => this.#addUnlistedRows(queryId, result))
+      : all
+  }
+
+  /**
+   * A complete-set response is read page by page, and a remove landing between offset
+   * pages makes the walk step over a row, which the complete-set diff would then
+   * delete service-wide. So before the response commits, the root's rows it lacks are
+   * looked up by id: the ones still there join it — in sort order when the root has
+   * one, appended otherwise — and only the rest read as removed. Events meanwhile land
+   * in this fetch's journal like any other, and an adapter without `findByIds` keeps
+   * reading every unlisted row as removed.
+   */
+  async #addUnlistedRows(
+    queryId: string,
+    result: QueryResponse<unknown[], TMeta>,
+  ): Promise<QueryResponse<unknown[], TMeta>> {
+    const query = this.#host.getQuery(queryId)
+    const service = query && this.#host.getService(query.desc.serviceName)
+    if (!this.#host.adapter.findByIds || !query || !service) return result
+
+    const listed = new Set<EntityKey>()
+    for (const item of result.data) {
+      const id = this.#host.adapter.getId(item)
+      if (id !== undefined) listed.add(entityKey(id))
+    }
+    const unlisted = new Map<EntityKey, ItemId>()
+    for (const key of query.rows.ids) {
+      const entity = listed.has(key) ? undefined : service.entities.get(key)
+      const id = entity === undefined ? undefined : this.#host.adapter.getId(entity)
+      if (id !== undefined) unlisted.set(key, id)
+    }
+    if (unlisted.size === 0) return result
+
+    let found: unknown[]
+    try {
+      found = await this.#host.adapter.findByIds(query.desc.serviceName, [...unlisted.values()])
+    } catch {
+      // The lookup only narrows removals: if the service rejects it (e.g. a strict
+      // query schema without the id field), the unlisted rows read as removed, as
+      // they did before it existed, rather than failing the refetch.
+      return result
+    }
+    const data = [...result.data]
+    const { compare } = query.maintenance
+    for (const item of found) {
+      const id = this.#host.adapter.getId(item)
+      // A server that ignores the id filter answers with rows nobody asked about.
+      if (id === undefined || !unlisted.delete(entityKey(id))) continue
+      data.splice(compare ? findInsertIndex(data, item, compare) : data.length, 0, item)
+    }
+    return { ...result, data }
+  }
+
+  #recordFetchStats(execution: QueryExecution<TMeta>, entry: QueryFetchHistoryEntry): void {
+    const { ok, durationMs } = entry
+    const current = execution.stats ?? {
+      fetchCount: 0,
+      errorCount: 0,
+      totalDurationMs: 0,
+      history: [],
+    }
+    execution.stats = {
+      fetchCount: current.fetchCount + 1,
+      errorCount: current.errorCount + (ok ? 0 : 1),
+      totalDurationMs: current.totalDurationMs + durationMs,
+      lastDurationMs: durationMs,
+      history: [...current.history.slice(-(QUERY_FETCH_HISTORY_LIMIT - 1)), entry],
+    }
+  }
+}
