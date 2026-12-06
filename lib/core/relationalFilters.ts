@@ -356,6 +356,12 @@ export function shouldRefetchRelationalFilterQuery(
   dependencies: RelationalFilterDependency[],
   event: ProcessedCacheEvent,
 ): boolean {
+  // Discovering an uncached row from a fetch does not mean it was newly created on the
+  // server — notably, a self-referential query's own cold fetch commits its rows this way.
+  if (event.mode === 'server' && event.source === 'fetch' && event.type === 'created') {
+    return false
+  }
+
   const dep = dependencies.find(item => item.serviceName === event.serviceName)
   if (!dep) return false
 
