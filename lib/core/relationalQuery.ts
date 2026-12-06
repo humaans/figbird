@@ -332,6 +332,8 @@ export class RelationalQueryRef<
       staleTime?: number | undefined
       /** @internal Identifies non-UI pins in devtools. */
       source?: 'subscriber' | 'prepare' | 'prefetch'
+      /** @internal Fetch revision checkpoint from a composite render-read claim. */
+      fetchedAfter?: number | undefined
     },
   ): () => void {
     const freshness = this.#lifetime.retain(fn, options)
@@ -341,7 +343,7 @@ export class RelationalQueryRef<
     } else {
       this.#root.setStaleTime(this.#staleTime)
       if (freshness.kind === 'check') {
-        this.#ensureFresh(freshness.staleTime, freshness.fetchedAfter)
+        this.#ensureFresh(freshness.staleTime, options?.fetchedAfter ?? freshness.fetchedAfter)
       }
     }
 

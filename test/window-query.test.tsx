@@ -541,7 +541,7 @@ function createCursorWindowApp(
     replaceRows(next: Item[]) {
       rows = next
     },
-    serveEmptyPageAt(index: number) {
+    serveEmptyPageAt(index: number | null) {
       emptyPageAt = index
     },
     emit(event: string, item: Item) {
@@ -1107,4 +1107,130 @@ test('window query pagers: planSync and pageSucceeded are pure unidirectional pl
     protocolErrorEffect.fail?.message,
     'Native window page reported hasMore without returning rows',
   )
+})
+
+test('window query: staleTime Infinity is preserved and stricter claim respects fetchedAfter', async t => {
+  const {
+    figbird: original,
+    feathers,
+    adapter,
+  } = createTestApp(schema, {
+    items: { data: keyed(makeRows(40)) },
+    owners: { data: {} },
+  })
+  original.dispose()
+  const clock = new TestClock()
+  const figbird = new Figbird({ schema, adapter, clock })
+  t.teardown(() => figbird.dispose())
+  const query = figbird.q.items.orderBy('rank', 'asc')
+  const config = { pageSize: 10, preloadPages: 0, maxPages: 4 }
+  const ref = figbird.window(query, config)
+
+  // Explicit staleTime: Infinity must not fall back to the 5-minute default.
+  const infRead = readSettledWindow(ref, { start: 0, end: 5 }, Infinity)
+  await infRead.promise
+  t.is(feathers.service('items').counts.find, 1)
+  await clock.advance(10 * 60_000)
+  const infSecond = readSettledWindow(ref, { start: 0, end: 5 }, Infinity)
+  await infSecond.promise
+  t.is(feathers.service('items').counts.find, 1)
+  infRead.unsubscribe()
+  infSecond.unsubscribe()
+  await new Promise<void>(resolve => queueMicrotask(resolve))
+
+  // A stricter staleTime: 0 subscriber claiming a freshly-fetched cold start within the
+  // adoption window must not redundantly refetch rows this cold start just fetched.
+  const freshRef = figbird.window(query, { pageSize: 10, preloadPages: 0, maxPages: 5 })
+  await freshRef.suspensePromise({ start: 0, end: 5 }, 60_000)
+  t.is(feathers.service('items').counts.find, 2)
+  const strict = readSettledWindow(freshRef, { start: 0, end: 5 }, 0)
+  await strict.promise
+  t.is(feathers.service('items').counts.find, 2)
+  strict.unsubscribe()
+})
+
+test('window query: abandoned settled cold reads do not clamp freshness or block owner cleanup', async t => {
+  const { figbird, feathers } = createTestApp(schema, {
+    items: { data: keyed(makeRows(80)) },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+  const query = figbird.q.items.orderBy('rank', 'asc')
+  const config = { pageSize: 10, preloadPages: 0, maxPages: 4 }
+  const ref = figbird.window(query, config)
+
+  // Start and settle an abandoned cold read with staleTime: 0 on range [20, 25].
+  await ref.suspensePromise({ start: 20, end: 25 }, 0)
+  t.is(feathers.service('items').counts.find, 1)
+
+  // A real subscriber with staleTime: 60_000 on [0, 5] must not be clamped to 0.
+  const owner = readSettledWindow(ref, { start: 0, end: 5 }, 60_000)
+  await owner.promise
+  const findsAfterOwner = feathers.service('items').counts.find
+  const secondOwner = readSettledWindow(ref, { start: 0, end: 5 }, 60_000)
+  await secondOwner.promise
+  t.is(feathers.service('items').counts.find, findsAfterOwner)
+
+  // Unmounting the last owner cleans up the ref even though the abandoned settled read remains.
+  owner.unsubscribe()
+  secondOwner.unsubscribe()
+  await new Promise<void>(resolve => queueMicrotask(resolve))
+  t.not(figbird.window(query, config), ref)
+})
+
+it('useWindowQuery: ErrorBoundary retry recovers from a held cursor protocol error', async t => {
+  const app = createCursorWindowApp(makeRows(8))
+  app.serveEmptyPageAt(4)
+  t.teardown(() => app.figbird.dispose())
+  const { render, flush, act, $, unmount } = dom({ onCaughtError: () => {} })
+  const query = app.figbird.q.items.orderBy('rank', 'asc')
+  const config = { pageSize: 3, preloadPages: 0, maxPages: 4 }
+
+  let resetBoundary = () => {}
+  class Boundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+    override state: { error: Error | null } = { error: null }
+    static getDerivedStateFromError(error: Error) {
+      return { error }
+    }
+    override render() {
+      resetBoundary = () => this.setState({ error: null })
+      if (this.state.error) return <div className='err'>{this.state.error.message}</div>
+      return this.props.children
+    }
+  }
+
+  function Holder() {
+    const { data } = useWindowQuery(query, { ...config, range: { start: 0, end: 3 } })
+    return <div className='holder'>{data.get(0)?.id}</div>
+  }
+
+  function Deep() {
+    const { data } = useWindowQuery(query, { ...config, range: { start: 5, end: 6 } })
+    return <div className='deep'>{data.get(5)?.id}</div>
+  }
+
+  render(
+    <FigbirdProvider figbird={app.figbird}>
+      <Suspense fallback={<div className='loading' />}>
+        <Holder />
+      </Suspense>
+      <Boundary>
+        <Suspense fallback={<div className='deep-loading' />}>
+          <Deep />
+        </Suspense>
+      </Boundary>
+    </FigbirdProvider>,
+  )
+  await flush()
+  t.is($('.holder')?.textContent, '1')
+  t.is($('.err')?.textContent, 'Native window page reported hasMore without returning rows')
+
+  // Fix the server response and retry the boundary while Holder keeps the window alive.
+  app.serveEmptyPageAt(null)
+  act(resetBoundary)
+  await flush()
+  t.is($('.holder')?.textContent, '1')
+  t.is($('.deep')?.textContent, '6')
+  t.falsy($('.err'))
+  unmount()
 })

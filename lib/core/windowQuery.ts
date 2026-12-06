@@ -168,6 +168,7 @@ export class WindowQueryRef<
   #notifyScheduled = false
   #clock = 0
   #version = 0
+  #pagerEpoch = 0
   #data: ReadonlyMap<number, T> = EMPTY_DATA
   #total: number | undefined
   // Set while a cursor chain rebuild replaces retired pages: their rows by index,
@@ -232,7 +233,9 @@ export class WindowQueryRef<
     const key = rangeKey(range)
     if (this.#lifetime.reads.has(key)) return
     if (this.getSnapshot(range).status !== 'loading') return
-    this.#startColdRead(key, range, resolvedStaleTime)
+    // Mark rejections observed: if the page is synchronously errored or the render
+    // aborts before suspensePromise() is called, this must not emit unhandledRejection.
+    void this.#startColdRead(key, range, resolvedStaleTime).catch(() => {})
   }
 
   subscribe(
@@ -254,12 +257,15 @@ export class WindowQueryRef<
     if (coldRead?.status === 'settled') {
       this.#releaseColdRead(key)
     }
-    this.#syncPages(wasUnowned && hadPagesBefore && claim === null)
+    this.#syncPages({
+      forceFreshnessCheck: wasUnowned && hadPagesBefore && claim === null,
+      fetchedAfter: claim?.kind === 'check' ? claim.fetchedAfter : undefined,
+    })
 
     return () => {
       this.#lifetime.release(listener)
       this.#scheduleSync()
-      if (this.#lifetime.owners.size === 0) this.#scheduleCleanup()
+      if (this.#lifetime.owners.size === 0) this.#scheduleCleanup(true)
     }
   }
 
@@ -365,7 +371,10 @@ export class WindowQueryRef<
       if (!page) continue
       const state = page.ref.getSnapshot()
       if (state.status === 'error' || page.failure) {
-        page.failure = undefined
+        if (page.failure) {
+          page.failure = undefined
+          page.revalidating = true
+        }
         page.ref.refetch()
       }
     }
@@ -412,6 +421,7 @@ export class WindowQueryRef<
   }
 
   #startColdRead(key: string, range: WindowRange, staleTime: number): Promise<void> {
+    this.#failedReadRetries.delete(key)
     return this.#lifetime.read(key, { range, staleTime }, () => {
       if (this.#pages.size === 0) {
         this.#renderRead.started(
@@ -427,13 +437,26 @@ export class WindowQueryRef<
 
   #effectiveStaleTime(): number {
     let staleTime = Infinity
+    let hasReader = false
     for (const owner of this.#lifetime.owners.values()) {
       staleTime = Math.min(staleTime, owner.staleTime)
+      hasReader = true
     }
     for (const read of this.#lifetime.reads.values()) {
-      staleTime = Math.min(staleTime, read.value.staleTime)
+      if (read.status === 'pending') {
+        staleTime = Math.min(staleTime, read.value.staleTime)
+        hasReader = true
+      }
     }
-    return staleTime === Infinity ? this.#defaultStaleTime : staleTime
+    // Once owners or pending reads exist, abandoned settled cold reads must not
+    // clamp page freshness below the active readers' staleTime.
+    if (!hasReader) {
+      for (const read of this.#lifetime.reads.values()) {
+        staleTime = Math.min(staleTime, read.value.staleTime)
+        hasReader = true
+      }
+    }
+    return hasReader ? staleTime : this.#defaultStaleTime
   }
 
   #desiredStarts(): Set<number> {
@@ -459,7 +482,9 @@ export class WindowQueryRef<
     return starts
   }
 
-  #syncPages(forceFreshnessCheck = false): void {
+  #syncPages(
+    options: { forceFreshnessCheck?: boolean; fetchedAfter?: number | undefined } = {},
+  ): void {
     const ensuredThisSync = new Set<number>()
     let desired = this.#desiredStarts()
     while (true) {
@@ -470,18 +495,25 @@ export class WindowQueryRef<
         const isNew = !this.#pages.has(start)
         if (isNew && ensuredThisSync.has(start)) continue
         if (isNew) ensuredThisSync.add(start)
-        if (this.#ensurePage(start)) progressed = true
+        if (this.#ensurePage(start)) {
+          progressed = true
+          // Re-plan immediately: synchronous settlement may have updated total,
+          // server page cap, or cursor checkpoints, invalidating later starts in plan.ensure.
+          break
+        }
       }
       if (!progressed) break
       desired = this.#desiredStarts()
     }
     const rebuilt = this.#retired !== null && !this.#anyPageFetching()
     if (rebuilt) this.#retired = null
-    this.#syncPageFreshness(forceFreshnessCheck)
-    if (this.#evictPages(this.#pager.protectedStarts(desired, this.#pagerView)) || rebuilt) {
+    this.#syncPageFreshness(options.forceFreshnessCheck, options.fetchedAfter)
+    const evicted = this.#evictPages(this.#pager.protectedStarts(desired, this.#pagerView))
+    if (evicted || rebuilt) {
       this.#rebuildData()
       this.#version += 1
       this.#snapshotCache.clear()
+      if (evicted) this.#pruneRecoveredFailedReadRetries()
       this.#scheduleNotify()
     }
   }
@@ -493,6 +525,7 @@ export class WindowQueryRef<
       return false
     }
 
+    const epochBefore = this.#pagerEpoch
     const ref = new RelationalQueryRef<T[], S, TParams, TMeta, TQuery>(
       this.#host,
       this.#ast,
@@ -523,6 +556,7 @@ export class WindowQueryRef<
       ref.refetch()
     }
     this.#pageChanged(start)
+    if (this.#pagerEpoch !== epochBefore) return true
     const current = this.#pages.get(start)
     return (
       current === page &&
@@ -536,22 +570,27 @@ export class WindowQueryRef<
     const page = this.#pages.get(start)
     if (!page) return
     const state = page.ref.getSnapshot()
+    const wasRevalidating = page.revalidating
     if (!state.isFetching) page.revalidating = false
-    // A revalidating page's cached rows would advance the chain along old cursors.
+    // A revalidating or errored page's cached rows must not advance the chain or re-trigger protocol checks.
     if (state.status === 'success' && !page.revalidating) {
-      const metadata = page.ref.rootMetadata()
-      page.failure = undefined
-      const effect = this.#pager.pageSucceeded(
-        {
-          start,
-          rowCount: state.data.length,
-          ids: state.data.map(item => this.#host.adapter.getId(item)),
-          continuation: metadata.continuation,
-          total: metadata.total,
-        },
-        this.#pagerView,
-      )
-      this.#applyPageSuccessEffect(start, effect)
+      if (state.error) {
+        if (wasRevalidating && !this.#retired) page.failure = state.error
+      } else {
+        const metadata = page.ref.rootMetadata()
+        page.failure = undefined
+        const effect = this.#pager.pageSucceeded(
+          {
+            start,
+            rowCount: state.data.length,
+            ids: state.data.map(item => this.#host.adapter.getId(item)),
+            continuation: metadata.continuation,
+            total: metadata.total,
+          },
+          this.#pagerView,
+        )
+        this.#applyPageSuccessEffect(start, effect)
+      }
     }
     this.#rebuildData()
     this.#version += 1
@@ -565,12 +604,15 @@ export class WindowQueryRef<
   #applyPageSuccessEffect(start: number, effect: PagerSuccessEffect): void {
     if (effect.retire) {
       for (const retiredStart of effect.retire) this.#retirePage(retiredStart)
+      this.#pagerEpoch += 1
     }
     if (effect.drop) {
       for (const droppedStart of effect.drop) this.#dropPage(droppedStart)
+      this.#pagerEpoch += 1
     }
     if (effect.updateTotal) {
       this.#total = effect.total
+      this.#pagerEpoch += 1
     }
     if (effect.fail) {
       const page = this.#pages.get(start)
@@ -620,13 +662,16 @@ export class WindowQueryRef<
     }
   }
 
-  #syncPageFreshness(force = false): void {
+  #syncPageFreshness(force = false, fetchedAfter?: number): void {
     // Do not downgrade page staleTime when the last owner just left before cleanup.
     if (this.#lifetime.owners.size === 0 && this.#lifetime.reads.size === 0) return
     const staleTime = this.#effectiveStaleTime()
     for (const page of this.#pages.values()) {
       if (!force && page.staleTime === staleTime) continue
-      const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start), { staleTime })
+      const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start), {
+        staleTime,
+        ...(fetchedAfter === undefined ? {} : { fetchedAfter }),
+      })
       page.unsubscribe()
       page.unsubscribe = unsubscribe
       page.staleTime = staleTime
@@ -639,8 +684,8 @@ export class WindowQueryRef<
     const state = page.ref.getSnapshot()
     return {
       start,
-      status: state.status,
-      rowCount: state.status === 'success' ? state.data.length : 0,
+      status: page.revalidating ? 'loading' : state.status,
+      rowCount: state.status === 'success' && !page.revalidating ? state.data.length : 0,
     }
   }
 
@@ -691,6 +736,12 @@ export class WindowQueryRef<
         this.#scheduleSync()
       } else {
         this.#releaseColdRead(key)
+        // If another cold read keeps this ref alive, arm retry so a boundary retry
+        // on this range refetches in place instead of re-throwing the stale error.
+        if (this.#lifetime.reads.size > 0) {
+          this.#armFailedReadRetry(key, range)
+          this.#scheduleSync()
+        }
       }
     })
   }
@@ -776,7 +827,7 @@ export class WindowQueryRef<
     })
   }
 
-  #scheduleCleanup(): void {
+  #scheduleCleanup(fromOwnerUnmount = false): void {
     this.#lifetime.scheduleCleanup(
       () => {
         if (this.#hasPendingColdReads()) {
@@ -785,7 +836,9 @@ export class WindowQueryRef<
           )
           return false
         }
-        return this.#lifetime.reads.size === 0
+        // When the last owner unmounts, orphaned settled cold reads must not pin
+        // subscriptions forever without an active render lease.
+        return fromOwnerUnmount || this.#lifetime.reads.size === 0
       },
       () => this.#cleanup(),
     )
@@ -794,7 +847,7 @@ export class WindowQueryRef<
   #releaseColdRead(key: string): void {
     if (!this.#lifetime.reads.has(key)) return
     this.#lifetime.releaseRead(key)
-    this.#scheduleCleanup()
+    this.#scheduleCleanup(false)
   }
 
   /** @internal Release readers and pending Suspense work when the instance closes. */
