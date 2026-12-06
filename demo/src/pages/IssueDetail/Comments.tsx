@@ -49,6 +49,8 @@ export function CommentsPanel({ issueId }: { issueId: number }) {
   const [replyTo, setReplyTo] = useState<number | null>(null)
 
   const threads = useMemo<CommentThread[]>(() => {
+    const compareComments = (a: CommentWithRelations, b: CommentWithRelations) =>
+      a.createdAt.localeCompare(b.createdAt) || a.id - b.id
     const repliesByParent = new Map<number, CommentWithRelations[]>()
     for (const comment of comments) {
       if (comment.parentId == null) continue
@@ -57,11 +59,11 @@ export function CommentsPanel({ issueId }: { issueId: number }) {
       repliesByParent.set(comment.parentId, list)
     }
     for (const list of repliesByParent.values()) {
-      list.sort((a, b) => a.id - b.id)
+      list.sort(compareComments)
     }
     return comments
       .filter(comment => comment.parentId == null)
-      .sort((a, b) => a.id - b.id)
+      .sort(compareComments)
       .map(root => ({ root, replies: repliesByParent.get(root.id) ?? [] }))
   }, [comments])
 

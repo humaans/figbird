@@ -1,6 +1,6 @@
 import { Explain } from '../../components/Explain'
 import { StatusDot } from '../../components/ui'
-import type { ArchivedIssue, Label, Team, User } from '../../figbird'
+import { useMutating, type ArchivedIssue, type Label, type Team, type User } from '../../figbird'
 
 export type ArchiveSort = 'deleted-desc' | 'deleted-asc' | 'title-asc'
 
@@ -124,6 +124,8 @@ export function ArchiveLedgerRow({
   index: number
   onRestore: () => void
 }) {
+  const restoring = useMutating({ service: 'archivedIssues', id: row.id })
+
   return (
     <article className='archive-row' role='listitem'>
       <div className='archive-row-number'>{String(index + 1).padStart(4, '0')}</div>
@@ -150,11 +152,12 @@ export function ArchiveLedgerRow({
       <div className='archive-row-actions'>
         <button
           type='button'
-          className='link archive-restore'
+          className={`link archive-restore${restoring ? ' active' : ''}`}
           onClick={onRestore}
+          disabled={restoring}
           title='Restore to active Issues via atomic transaction'
         >
-          Restore
+          {restoring ? 'Restoring…' : 'Restore'}
         </button>
       </div>
     </article>

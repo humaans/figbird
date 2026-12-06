@@ -1826,7 +1826,8 @@ button.link.danger:hover:not(:disabled) {
 }
 
 .archive-row:hover .archive-restore,
-.archive-restore:focus-visible {
+.archive-restore:focus-visible,
+.archive-restore.active {
   opacity: 1;
 }
 

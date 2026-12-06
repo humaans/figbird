@@ -16,11 +16,16 @@ interface ActivityEntry {
 }
 
 export function ActivityPanel() {
-  const [{ data: comments }, { data: reactions }, { data: issues, isFetching }] = useQueryResults([
+  const [
+    { data: comments, isFetching: commentsFetching },
+    { data: reactions, isFetching: reactionsFetching },
+    { data: issues, isFetching: issuesFetching },
+  ] = useQueryResults([
     q.comments.orderBy('createdAt', 'desc').limit(10).related('author'),
     q.reactions.orderBy('createdAt', 'desc').limit(6).related('user'),
     q.issues.orderBy('updatedAt', 'desc').limit(6),
   ])
+  const isFetching = commentsFetching || reactionsFetching || issuesFetching
 
   const entries = useMemo<ActivityEntry[]>(() => {
     const out: ActivityEntry[] = []

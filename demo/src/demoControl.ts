@@ -33,6 +33,53 @@ const demoService = feathersClient.service('_demo') as unknown as {
 let cachedState: DemoState | null = null
 const listeners = new Set<() => void>()
 
+// Single module-level watcher so multiple `useDemoState()` consumers (nav pills
+// + DemoControls drawer) never duplicate polling timers or event listeners.
+let chaosTimer: ReturnType<typeof setTimeout> | null = null
+let chaosUnsub: (() => void) | null = null
+
+function stopChaosWatcher() {
+  if (chaosTimer !== null) {
+    clearTimeout(chaosTimer)
+    chaosTimer = null
+  }
+  if (chaosUnsub !== null) {
+    chaosUnsub()
+    chaosUnsub = null
+  }
+}
+
+function syncChaosWatcher() {
+  const shouldWatch = Boolean(cachedState?.chaosArmed) && listeners.size > 0
+  if (!shouldWatch) {
+    stopChaosWatcher()
+    return
+  }
+  if (chaosUnsub !== null) return
+
+  const schedulePoll = () => {
+    if (chaosTimer !== null) clearTimeout(chaosTimer)
+    chaosTimer = setTimeout(async () => {
+      chaosTimer = null
+      try {
+        await demoControl.getState()
+      } catch {
+        // Retry on the next tick while chaos remains armed.
+      }
+      if (Boolean(cachedState?.chaosArmed) && listeners.size > 0) {
+        schedulePoll()
+      }
+    }, 500)
+  }
+
+  chaosUnsub = figbird.events.subscribe(event => {
+    if (event.kind === 'mutate:error' || event.kind === 'mutate:end') {
+      void demoControl.getState().catch(() => {})
+    }
+  })
+  schedulePoll()
+}
+
 function publish(next: DemoState) {
   if (
     cachedState &&
@@ -40,16 +87,20 @@ function publish(next: DemoState) {
     cachedState.latency === next.latency &&
     cachedState.chaosArmed === next.chaosArmed
   ) {
+    syncChaosWatcher()
     return
   }
   cachedState = next
+  syncChaosWatcher()
   for (const listener of listeners) listener()
 }
 
 function subscribe(listener: () => void) {
   listeners.add(listener)
+  syncChaosWatcher()
   return () => {
     listeners.delete(listener)
+    syncChaosWatcher()
   }
 }
 
@@ -83,34 +134,6 @@ export function useDemoState(): DemoState | null {
       void demoControl.getState().catch(() => {})
     }
   }, [])
-
-  // When chaos is armed, refresh shortly after any mutation settles (or poll lightly)
-  // so the armed badge clears automatically as soon as the server consumes it.
-  useEffect(() => {
-    if (!state?.chaosArmed) return
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const refresh = async () => {
-      try {
-        const latest = await demoControl.getState()
-        if (cancelled || !latest.chaosArmed) return
-      } catch {
-        if (cancelled) return
-      }
-      timer = setTimeout(() => void refresh(), 500)
-    }
-    const unsub = figbird.events.subscribe(event => {
-      if (event.kind === 'mutate:error' || event.kind === 'mutate:end') {
-        void demoControl.getState().catch(() => {})
-      }
-    })
-    timer = setTimeout(() => void refresh(), 500)
-    return () => {
-      cancelled = true
-      unsub()
-      if (timer) clearTimeout(timer)
-    }
-  }, [state?.chaosArmed])
 
   return state
 }

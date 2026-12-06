@@ -69,27 +69,28 @@ class SlowMemoryService extends MemoryService {
     super(opts)
     this._speed = speed
   }
-  async _tick() {
+  async _tick(params) {
+    if (params?.skipLatency) return
     await latencyTick(this._speed)
   }
   async find(params) {
-    await this._tick()
+    await this._tick(params)
     return super.find(params)
   }
   async get(id, params) {
-    await this._tick()
+    await this._tick(params)
     return super.get(id, params)
   }
   async create(data, params) {
-    await this._tick()
+    await this._tick(params)
     return super.create(data, params)
   }
   async patch(id, data, params) {
-    await this._tick()
+    await this._tick(params)
     return super.patch(id, data, params)
   }
   async remove(id, params) {
-    await this._tick()
+    await this._tick(params)
     return super.remove(id, params)
   }
 }
@@ -539,91 +540,109 @@ const TRANSACTION_EVENT = {
   remove: 'removed',
 }
 
+let transactionTail = Promise.resolve()
+
+const runTransactionLocked = fn => {
+  const run = transactionTail.then(fn, fn)
+  transactionTail = run.then(
+    () => {},
+    () => {},
+  )
+  return run
+}
+
 app.use('api/transactions', {
   async create(data) {
     if (!data || !Array.isArray(data.calls)) {
       throw new Error('api/transactions expects { serial: true, calls }')
     }
 
-    // Snapshot every service store and id counter so any rejection leaves the
-    // server state completely untouched.
-    const snapshots = allServices.map(svc => [svc, structuredClone(svc.store)])
-    const savedCounters = {
-      nextIssueId,
-      nextCommentId,
-      nextTaskId,
-      nextIssueLabelId,
-      nextReactionId,
-    }
+    // Pay simulated network latency before entering the atomic critical section
+    // so snapshots and `suppressRealtimePublish` never stay open across timers.
+    await latencyTick(1)
 
-    const results = []
-    const stagedEvents = []
-    let failed = false
-
-    suppressRealtimePublish = true
-    try {
-      for (const call of data.calls) {
-        if (!Array.isArray(call) || call.length < 2) {
-          throw new Error('Invalid transaction call tuple')
-        }
-        const [method, serviceName, ...args] = call
-        if (!TRANSACTION_METHODS.has(method)) {
-          throw new Error(`Unsupported transaction method: ${String(method)}`)
-        }
-        const svc = app.service(serviceName)
-        if (!svc) {
-          throw new Error(`Unknown service in transaction: ${String(serviceName)}`)
-        }
-        try {
-          const value =
-            method === 'create'
-              ? await svc.create(args[0], { ...(args[1] ?? {}), internal: true })
-              : method === 'remove'
-                ? await svc.remove(args[0], { ...(args[1] ?? {}), internal: true })
-                : await svc[method](args[0], args[1], { ...(args[2] ?? {}), internal: true })
-          results.push({ status: 'fulfilled', value })
-          stagedEvents.push({ serviceName, event: TRANSACTION_EVENT[method], value })
-        } catch (reason) {
-          failed = true
-          results.push({ status: 'rejected', reason: reason?.message ?? String(reason) })
-          break
-        }
+    return runTransactionLocked(async () => {
+      // Snapshot every service store and id counter so any rejection leaves the
+      // server state completely untouched.
+      const snapshots = allServices.map(svc => [svc, structuredClone(svc.store)])
+      const savedCounters = {
+        nextIssueId,
+        nextCommentId,
+        nextTaskId,
+        nextIssueLabelId,
+        nextReactionId,
       }
-    } catch (error) {
-      failed = true
-      throw error
-    } finally {
+
+      const results = []
+      const stagedEvents = []
+      let failed = false
+
+      suppressRealtimePublish = true
+      try {
+        for (const call of data.calls) {
+          if (!Array.isArray(call) || call.length < 2) {
+            throw new Error('Invalid transaction call tuple')
+          }
+          const [method, serviceName, ...args] = call
+          if (!TRANSACTION_METHODS.has(method)) {
+            throw new Error(`Unsupported transaction method: ${String(method)}`)
+          }
+          const svc = app.service(serviceName)
+          if (!svc) {
+            throw new Error(`Unknown service in transaction: ${String(serviceName)}`)
+          }
+          try {
+            const subParams = extra => ({ ...(extra ?? {}), internal: true, skipLatency: true })
+            const value =
+              method === 'create'
+                ? await svc.create(args[0], subParams(args[1]))
+                : method === 'remove'
+                  ? await svc.remove(args[0], subParams(args[1]))
+                  : await svc[method](args[0], args[1], subParams(args[2]))
+            results.push({ status: 'fulfilled', value })
+            stagedEvents.push({ serviceName, event: TRANSACTION_EVENT[method], value })
+          } catch (reason) {
+            failed = true
+            results.push({ status: 'rejected', reason: reason?.message ?? String(reason) })
+            break
+          }
+        }
+      } catch (error) {
+        failed = true
+        throw error
+      } finally {
+        if (failed) {
+          for (const [svc, snapshot] of snapshots) {
+            for (const key of Object.keys(svc.store)) delete svc.store[key]
+            Object.assign(svc.store, snapshot)
+          }
+          nextIssueId = savedCounters.nextIssueId
+          nextCommentId = savedCounters.nextCommentId
+          nextTaskId = savedCounters.nextTaskId
+          nextIssueLabelId = savedCounters.nextIssueLabelId
+          nextReactionId = savedCounters.nextReactionId
+        }
+        suppressRealtimePublish = false
+      }
+
       if (failed) {
-        for (const [svc, snapshot] of snapshots) {
-          for (const key of Object.keys(svc.store)) delete svc.store[key]
-          Object.assign(svc.store, snapshot)
+        // Pad remaining entries if aborted early so length matches `calls`.
+        while (results.length < data.calls.length) {
+          results.push({ status: 'rejected', reason: 'Aborted by earlier failure' })
         }
-        nextIssueId = savedCounters.nextIssueId
-        nextCommentId = savedCounters.nextCommentId
-        nextTaskId = savedCounters.nextTaskId
-        nextIssueLabelId = savedCounters.nextIssueLabelId
-        nextReactionId = savedCounters.nextReactionId
+        return { data: results }
       }
-      suppressRealtimePublish = false
-    }
 
-    if (failed) {
-      // Pad remaining entries if aborted early so length matches `calls`.
-      while (results.length < data.calls.length) {
-        results.push({ status: 'rejected', reason: 'Aborted by earlier failure' })
+      // Commit succeeded — broadcast every staged event and refresh team spotlights.
+      for (const { serviceName, event, value } of stagedEvents) {
+        app.service(serviceName).emit(event, value)
       }
+      if (stagedEvents.some(e => e.serviceName === 'issues')) {
+        void refreshSpotlights().catch(() => {})
+      }
+
       return { data: results }
-    }
-
-    // Commit succeeded — broadcast every staged event and refresh team spotlights.
-    for (const { serviceName, event, value } of stagedEvents) {
-      app.service(serviceName).emit(event, value)
-    }
-    if (stagedEvents.some(e => e.serviceName === 'issues')) {
-      void refreshSpotlights().catch(() => {})
-    }
-
-    return { data: results }
+    })
   },
 })
 
@@ -739,7 +758,7 @@ app.service('issues').hooks({
         }
 
         // Short-circuiting skips the service method, so pay the latency here.
-        await issues._tick()
+        await issues._tick(context.params)
         context.result = applyFindWindow(rows, rest)
         return context
       },
@@ -889,7 +908,7 @@ app.service('archivedIssues').hooks({
 // One weighted action per tick, through app.service() so events flow through the
 // publish pipeline and reach socket subscribers.
 setInterval(async () => {
-  if (!backgroundEnabled) return
+  if (!backgroundEnabled || suppressRealtimePublish) return
 
   const issueRows = Object.values(issues.store)
   const userIds = Object.keys(users.store).map(Number)

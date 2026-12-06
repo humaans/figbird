@@ -160,16 +160,6 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
   const availableLabels = labels.filter(label => !existingLabelIds.has(label.id))
   const junctionByLabelId = new Map(issue.issueLabels.map(link => [link.labelId, link.id]))
 
-  const actionError =
-    setAssignee.error ??
-    setTeam.error ??
-    boost.error ??
-    toggleStatus.error ??
-    addLabel.error ??
-    removeLabel.error ??
-    archive.error ??
-    remove.error
-
   return (
     <main className='detail'>
       <header className='detail-head'>
@@ -354,7 +344,14 @@ const syncing = useMutating({
           Refetch
         </button>
       </div>
-      {actionError ? <div className='inline-error detail-error'>{actionError.message}</div> : null}
+      {remove.error ? (
+        <div className='inline-error detail-error'>
+          {remove.error.message}{' '}
+          <button type='button' className='link' onClick={remove.reset}>
+            Dismiss
+          </button>
+        </div>
+      ) : null}
 
       <CommentsPanel issueId={issue.id} />
     </main>
