@@ -1,4 +1,5 @@
 import { TestClock } from './clock'
+import { suspensePromiseAll } from '../lib/core/relationalQuery'
 import { COLD_START_ADOPTION_MS, RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease'
 import { Component, Suspense, type ReactNode } from 'react'
 import {
@@ -601,4 +602,41 @@ it('a staggered held sibling failure in a parallel read arms retry for boundary 
   t.is(d.$('.ready')?.textContent, 'ok-1,ok-2')
   t.deepEqual(calls, [1, 2, 2, 1])
   d.unmount()
+})
+
+it('an unobserved parallel failure is evicted when its render lease expires', async t => {
+  const clock = new TestClock()
+  const { figbird, adapter } = createTestApp(schema, { jobs: { data: {} } }, { clock })
+  t.teardown(() => figbird.dispose())
+  let calls = 0
+  let fail!: (error: Error) => void
+  adapter.get = (_service, id) => {
+    calls++
+    if (calls === 1) {
+      return new Promise((_resolve, reject) => {
+        fail = reject
+      })
+    }
+    return Promise.resolve({ data: { id, status: 'recovered' } })
+  }
+
+  const builder = q.jobs.get(1)
+  const firstRef = figbird.query(builder)
+  const aggregate = suspensePromiseAll([firstRef]).catch(() => {})
+  t.is(calls, 1)
+
+  // Fail and let suspensePromiseAll's timer run without any reader ever throwing it.
+  fail(new Error('offline'))
+  await aggregate
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.is(firstRef.getSnapshot().status, 'error')
+
+  // Once the render lease expires, the abandoned failure is torn down and evicted even
+  // below the abandoned-read budget, so a later read fetches fresh.
+  await clock.advance(RENDER_READ_LEASE_MS)
+  const nextRef = figbird.query(builder)
+  t.not(nextRef, firstRef)
+  await nextRef.suspensePromise()
+  t.is(nextRef.getSnapshot().status, 'success')
+  t.is(calls, 2)
 })

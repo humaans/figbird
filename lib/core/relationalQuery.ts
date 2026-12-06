@@ -490,7 +490,9 @@ export class RelationalQueryRef<
         if (!this.#lifetime.awaited) return true
         // A render is suspended on this read. Tearing the graph down would leave its
         // promise unsettled, so the read stays and is handed over to that render.
-        this.#lifetime.handoffToAwaitingRender(() => this.#onLeaseExpired?.())
+        this.#lifetime.handoffToAwaitingRender(() =>
+          this.#handleLeaseExpired(() => this.#onLeaseExpired?.()),
+        )
         return false
       },
       () => this.#cleanup(),
@@ -1467,7 +1469,15 @@ export class RelationalQueryRef<
 
   /** @internal Protect uncommitted reads before budget-driven eviction. */
   retainRenderRead(onExpire: () => void): void {
-    this.#lifetime.retainRenderRead(onExpire)
+    this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
+  }
+
+  #handleLeaseExpired(fallback: () => void): void {
+    if (!this.#lifetime.owned && this.getSnapshot().status === 'error') {
+      this.#cleanup()
+    } else {
+      fallback()
+    }
   }
 
   canEvictAbandonedRead(): boolean {
