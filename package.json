@@ -69,7 +69,7 @@
   },
   "devDependencies": {
     "@swc/cli": "^0.8.2",
-    "@swc/core": "^1.16.22",
+    "@swc/core": "^1.16.30",
     "@types/jsdom": "^30.0.0",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
