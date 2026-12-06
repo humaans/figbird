@@ -197,6 +197,11 @@ interface RelationalQueryOptions {
  * Reference to a relational query with nested relations.
  * Manages multiple sub-queries and assembles data on-the-fly from entity caches.
  */
+/** Shared identity and failure-observation state for queries suspended together. */
+export interface ColdReadGroup {
+  observed: boolean
+}
+
 export class RelationalQueryRef<
   T,
   S extends Schema = AnySchema,
@@ -257,14 +262,14 @@ export class RelationalQueryRef<
   // not on every sync pass.
   #fanOutWarnedKeys: Set<string> = new Set()
 
-  #coldReadGroup: object = {}
+  #coldReadGroup: ColdReadGroup = { observed: false }
 
   /** @internal Queries suspended together share one abandoned-read retention unit. */
-  get coldReadGroup(): object {
+  get coldReadGroup(): ColdReadGroup {
     return this.#coldReadGroup
   }
 
-  setColdReadGroup(group: object): void {
+  setColdReadGroup(group: ColdReadGroup): void {
     this.#coldReadGroup = group
   }
 
@@ -1424,9 +1429,15 @@ export class RelationalQueryRef<
     if (this.getSnapshot().status === 'error') {
       const stillFailed = () => this.getSnapshot().status === 'error'
       const abandon = () => this.#cleanup()
-      // Only a reader that threw the failure to its boundary may arm a retry.
-      if (observed) this.#lifetime.failedReadObserved(stillFailed, abandon)
-      else this.#lifetime.releaseFailedRead(stillFailed, abandon)
+      // Only a reader that threw the failure to its boundary may arm a retry. If no
+      // reader in a parallel group has rendered the failure yet, leave an unowned error
+      // in place too so a slow render still throws it instead of restarting on its own.
+      if (observed) {
+        this.#coldReadGroup.observed = true
+        this.#lifetime.failedReadObserved(stillFailed, abandon)
+      } else if (this.#coldReadGroup.observed) {
+        this.#lifetime.releaseFailedRead(stillFailed, abandon)
+      }
       return
     }
     if (this.#lifetime.canAbandon()) this.#scheduleCleanup()
@@ -1512,10 +1523,10 @@ export function suspensePromiseAll(
   refs: readonly {
     suspensePromise(): Promise<void>
     releaseColdStart(observed?: boolean): void
-    setColdReadGroup(group: object): void
+    setColdReadGroup(group: ColdReadGroup): void
   }[],
 ): Promise<unknown> {
-  const group = {}
+  const group: ColdReadGroup = { observed: false }
   for (const ref of refs) ref.setColdReadGroup(group)
   const promises = refs.map(ref => ref.suspensePromise())
   const aggregate = Promise.all(promises)

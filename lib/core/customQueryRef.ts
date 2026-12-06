@@ -3,7 +3,7 @@ import type { Clock, ClockTimer } from './clock.js'
 import { normalizeError } from './errors.js'
 import type { InspectedQuery } from './figbird.js'
 import { RelationalQueryLifetime } from './relationalQueryLifetime.js'
-import type { RelationalQueryState } from './relationalQuery.js'
+import type { ColdReadGroup, RelationalQueryState } from './relationalQuery.js'
 import { isWithinStaleTime } from './staleTime.js'
 import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
 import type { RetryDelay } from './queryStore.js'
@@ -46,7 +46,7 @@ export class CustomQueryRef<T> {
   #lastDurationMs: number | undefined
   #totalDurationMs = 0
   #name: string | undefined
-  coldReadGroup: object = {}
+  coldReadGroup: ColdReadGroup = { observed: false }
 
   constructor(
     key: string,
@@ -77,7 +77,7 @@ export class CustomQueryRef<T> {
   setDisplayName(name: string | undefined): void {
     this.#name ??= name
   }
-  setColdReadGroup(group: object): void {
+  setColdReadGroup(group: ColdReadGroup): void {
     this.coldReadGroup = group
   }
   getSnapshot(): RelationalQueryState<T> {
@@ -170,9 +170,15 @@ export class CustomQueryRef<T> {
     if (this.#state.status === 'error') {
       const stillFailed = () => this.#state.status === 'error'
       const abandon = () => this.#host.onAbandoned()
-      // Only a reader that threw the failure to its boundary may arm a retry.
-      if (observed) this.#lifetime.failedReadObserved(stillFailed, abandon)
-      else this.#lifetime.releaseFailedRead(stillFailed, abandon)
+      // Only a reader that threw the failure to its boundary may arm a retry. If no
+      // reader in a parallel group has rendered the failure yet, leave an unowned error
+      // in place too so a slow render still throws it instead of restarting on its own.
+      if (observed) {
+        this.coldReadGroup.observed = true
+        this.#lifetime.failedReadObserved(stillFailed, abandon)
+      } else if (this.coldReadGroup.observed) {
+        this.#lifetime.releaseFailedRead(stillFailed, abandon)
+      }
       return
     }
     if (this.#lifetime.canAbandon() && !this.#pending)

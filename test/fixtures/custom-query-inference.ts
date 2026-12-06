@@ -91,6 +91,8 @@ q.jobs.retry(1)
 // @ts-expect-error - declared reads are not mutation methods
 figbird.m.jobs.getCheck({ id: 1, jobId: 'job' })
 figbird.m.jobs.retry(1)
+// @ts-expect-error - query() requires an explicit method signature type parameter
+query()
 // @ts-expect-error - query markers carry callable method types
 query<string>()
 

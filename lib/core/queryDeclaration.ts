@@ -9,7 +9,12 @@ export interface QueryDeclaration<F extends QueryMethod = QueryMethod> {
   readonly [methodType]?: F
 }
 
-export function query<F extends QueryMethod>(): QueryDeclaration<F> {
+export function query<F extends QueryMethod = never>(
+  ...args: [F] extends [never]
+    ? [missingTypeArgument: 'Pass the query signature: query<(...) => Promise<...>>()']
+    : []
+): QueryDeclaration<F> {
+  void args
   return { [queryMarker]: true }
 }
 

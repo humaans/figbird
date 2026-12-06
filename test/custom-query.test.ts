@@ -390,7 +390,7 @@ test('custom q: abandoned Suspense results are bounded while parallel groups are
   t.is(figbird.inspect().length, 25)
   await clock.advance(RENDER_READ_LEASE_MS)
   t.is(figbird.inspect().length, 20)
-  const group = {}
+  const group = { observed: false }
   const refs = Array.from({ length: 25 }, (_, id) => {
     const ref = figbird.query(figbird.q.jobs.getCheck({ id: id + 100 }))
     ref.setColdReadGroup(group)
@@ -539,8 +539,9 @@ test('custom q: arguments are copied, so later changes cannot alter the query', 
   const extra = { query: { since: new Date('2026-01-01T00:00:00Z'), tag: undefined } }
   const builder = figbird.q.jobs.getCheck(input, extra)
   const key = builder.hash()
-  // The app reuses and changes its own object after building the query.
+  // The app reuses and changes its own object — or mutates builder.args — after building.
   input.id = 2
+  ;(builder.args[0] as { id: number }).id = 999
 
   const ref = figbird.query(builder)
   const release = ref.subscribe(() => {})

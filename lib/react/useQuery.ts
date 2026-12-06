@@ -8,6 +8,7 @@ import {
   type RelationalPaginationState,
   type RelationalQueryState,
 } from '../core/figbird.js'
+import type { ColdReadGroup } from '../core/relationalQuery.js'
 import type { Schema } from '../core/schema.js'
 import { validateStaleTime } from '../core/staleTime.js'
 import { useFigbird } from './context.js'
@@ -70,7 +71,7 @@ export interface QueryRefLike<T> {
   prepareRead?(staleTime?: number): void
   refetch(): void
   loadMore?(): void
-  setColdReadGroup(group: object): void
+  setColdReadGroup(group: ColdReadGroup): void
   suspensePromise(): Promise<void>
   releaseColdStart(observed?: boolean): void
   retryColdStart?(): boolean
