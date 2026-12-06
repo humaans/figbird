@@ -578,7 +578,9 @@ export class PagedQueryRoot<
       previousQueryIds: current.previousQueryIds,
     }
     // Surface the failure where callers already offer a retry; loadMore()
-    // restarts the rebuild.
+    // restarts the rebuild. Drop the failed follow-up page so preserved
+    // #reconcile.rows stay visible instead of short-circuiting to root error.
+    this.#dropFollowupPages()
     this.#loadMoreError = error
     this.#onChange()
   }

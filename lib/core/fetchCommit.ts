@@ -14,7 +14,12 @@ import {
   type ServiceState,
   type TraceCause,
 } from './queryTypes.js'
-import { applyEventsToService, diffCompleteSet, isCompleteSetQuery } from './windowMaintenance.js'
+import {
+  applyEventsToService,
+  canMaterializeService,
+  diffCompleteSet,
+  isCompleteSetQuery,
+} from './windowMaintenance.js'
 
 export type StoreResponse<TMeta> =
   | QueryResponse<unknown, TMeta | undefined>
@@ -35,6 +40,7 @@ export interface FetchCommitPlan<TMeta> {
   query: Omit<Query<unknown, TMeta>, 'rows'> & { fetchedAt: number }
   entityEvents: QueuedEvent[]
   completeSet: CompleteSetCommit | null
+  materialize: boolean
   replayEvents: readonly ProcessedCacheEvent[]
   deferredMutationLaneKeys: readonly string[]
 }
@@ -124,7 +130,7 @@ export function buildFetchCommit<TMeta>({
   }
 
   let completeSet: CompleteSetCommit | null = null
-  if (isCompleteSetQuery(query)) {
+  if (source === 'server' && isCompleteSetQuery(query)) {
     const previousEntities = new Map<EntityKey, unknown>()
     for (const itemId of query.rows.ids) {
       const entity = service.entities.get(itemId)
@@ -163,6 +169,7 @@ export function buildFetchCommit<TMeta>({
     },
     entityEvents,
     completeSet,
+    materialize: completeSet !== null && canMaterializeService(query),
     replayEvents,
     deferredMutationLaneKeys: queryMutationEvents.map(event => event.mutationLaneKey),
   }
@@ -183,7 +190,7 @@ export function applyFetchCommit<TMeta>(
     ...access,
     processedEvents,
   })
-  if (completeSet) {
+  if (plan.materialize) {
     service.materialized = { queryId: query.queryId, fetchedAt: query.fetchedAt }
   }
   commitQuery(service, query)

@@ -1,7 +1,7 @@
 import { normalizeWindowConfig } from '../core/windowQuery.js'
 import { useCallback, useMemo, useState, useSyncExternalStore } from 'react'
 import type { AnyWindowQueryBuilder, QueryBuilderItem } from '../core/queryBuilder.js'
-import type { QueryInput, QueryRequest } from '../core/queryDefinition.js'
+import type { QueryInput } from '../core/queryDefinition.js'
 import type { Schema } from '../core/schema.js'
 import { validateStaleTime } from '../core/staleTime.js'
 import type { WindowQueryConfig, WindowQueryState, WindowRange } from '../core/windowQuery.js'
@@ -51,11 +51,11 @@ export type WindowQueryResult<T> =
 
 type WindowData<T> = ReadonlyMap<number, T>
 
-type SkipAwareWindowData<T, O extends UseWindowQueryOptions> = [O] extends [{ skip: false }]
-  ? WindowData<T>
-  : O extends { skip: boolean }
+type SkipAwareWindowData<T, O extends UseWindowQueryOptions> = 'skip' extends keyof O
+  ? true extends O['skip']
     ? WindowData<T> | undefined
     : WindowData<T>
+  : WindowData<T>
 
 export interface SuspenseWindowQueryResult<T, TData = WindowData<T>> {
   data: TData
@@ -94,11 +94,11 @@ export interface UseWindowQueryHook<S extends Schema = any> {
     options: O,
   ): SuspenseWindowQueryResult<QueryBuilderItem<B>, SkipAwareWindowData<QueryBuilderItem<B>, O>>
   <Args, B extends AnyWindowQueryBuilder<S>>(
-    request: QueryRequest<Args, B> | null,
+    query: QueryInput<B, Args> | null,
     options: UseWindowQueryOptions & { suspense: false },
   ): WindowQueryResult<QueryBuilderItem<B>>
   <Args, B extends AnyWindowQueryBuilder<S>>(
-    request: QueryRequest<Args, B> | null,
+    query: QueryInput<B, Args> | null,
     options: UseWindowQueryOptions,
   ): SuspenseWindowQueryResult<QueryBuilderItem<B>, WindowData<QueryBuilderItem<B>> | undefined>
 }

@@ -310,7 +310,7 @@ function createPageBridge(): DevtoolsPageBridge {
       refreshStartupCaptureMarker()
       refreshExpiry(sessionId, session)
       if (version === session.version) {
-        return `{"protocol":2,"version":${session.version},"read":null}`
+        return `{"protocol":3,"version":${session.version},"read":null}`
       }
       const pendingEvents = session.events.toArray()
       const frameBudget: PayloadBudget = {
@@ -567,7 +567,8 @@ function sanitizePayloadValue(
     return value.description ? `[Symbol ${value.description}]` : '[Symbol]'
   if (typeof value === 'function') return value.name ? `[Function ${value.name}]` : '[Function]'
   if (depth >= PAYLOAD_MAX_DEPTH) return '[Max depth]'
-  if (budget.nodes-- <= 0) return '[Payload truncated]'
+  if (budget.nodes <= 0) return '[Payload truncated]'
+  budget.nodes--
 
   const object = value as object
   const hostDescription = describeHostObject(object)
@@ -600,12 +601,22 @@ function sanitizePayloadValue(
     const result: Record<string, unknown> = {}
     for (let index = 0; index < propertyCount; index++) {
       const key = keys[index]!
-      result[key] = sanitizePayloadValue(
+      const sanitizedValue = sanitizePayloadValue(
         safePropertyValue(object, key),
         depth + 1,
         ancestors,
         budget,
       )
+      if (key === '__proto__') {
+        Object.defineProperty(result, key, {
+          value: sanitizedValue,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        })
+      } else {
+        result[key] = sanitizedValue
+      }
     }
     if (keys.length > propertyCount) {
       result['[truncated]'] = `${keys.length - propertyCount} more properties`

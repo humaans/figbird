@@ -467,6 +467,8 @@ export class WindowQueryRef<
   }
 
   #syncPageFreshness(): void {
+    // Do not downgrade page staleTime to 0 when the last owner just left before cleanup.
+    if (this.#lifetime.owners.size === 0) return
     const staleTime = this.#lifetime.staleTime()
     for (const page of this.#pages.values()) {
       if (page.staleTime === staleTime) continue

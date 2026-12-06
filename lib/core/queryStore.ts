@@ -405,6 +405,8 @@ export class QueryStore<
               ...(event.reason ? { reason: event.reason } : {}),
               reconnecting: event.reconnecting,
             })
+            this.#reconnectSweepTimer?.cancel()
+            this.#reconnectSweepTimer = null
             this.#nextConnectionCycle()
             break
           case 'reconnected':
@@ -1044,6 +1046,7 @@ export class QueryStore<
             resolve()
           }
           const timer = this.#clock.setTimeout(cancel, delay)
+          timer.unref()
           execution.cancelRetry = cancel
         })
 
@@ -1329,8 +1332,17 @@ export class QueryStore<
     if (query.maintenance.classification !== 'get') return null
     const service = this.#state.get(desc.serviceName)
     if (!service) return null
+    const idKey = entityKey(desc.resourceId)
+    const materializedRoot = service.materialized
+      ? service.queries.get(service.materialized.queryId)
+      : undefined
+    const hasFreshMaterializedMember =
+      materializedRoot?.state.status === 'success' &&
+      materializedRoot.state.error === null &&
+      !this.#reconciliation.isOwed(materializedRoot.queryId) &&
+      (service.itemQueryIndex.get(idKey)?.has(materializedRoot.queryId) ?? false)
     if (
-      !service.materialized &&
+      !hasFreshMaterializedMember &&
       (!queryPolicy(query.maintenance).mergeEvents ||
         !this.#mutationExecutor.hasOptimisticCreate(desc.serviceName, desc.resourceId))
     )
@@ -1340,7 +1352,7 @@ export class QueryStore<
     if (config.server) return null
     if (config.fetchPolicy === 'network-only') return null
 
-    const entity = service.entities.get(entityKey(desc.resourceId))
+    const entity = service.entities.get(idKey)
     if (entity === undefined) return null
 
     const q = queryOfParams(desc.params)
@@ -1369,7 +1381,11 @@ export class QueryStore<
     if (!compare) return null
 
     const root = service.queries.get(service.materialized.queryId)
-    return root?.state.status === 'success' ? { service, root, compare } : null
+    return root?.state.status === 'success' &&
+      root.state.error === null &&
+      !this.#reconciliation.isOwed(root.queryId)
+      ? { service, root, compare }
+      : null
   }
 
   /** Select a deterministically ordered find from a complete local service. */
@@ -1543,7 +1559,7 @@ export class QueryStore<
       }
       hadEffectiveJournalEvents = rebasePlan.events.length > 0
       shouldRefetch = this.#executions.get(queryId)?.followup !== undefined
-      if (plan.completeSet) {
+      if (plan.materialize) {
         const previousRoot = service.materialized?.queryId
         if (previousRoot && previousRoot !== queryId && this.#listenerCount(previousRoot) === 0) {
           this.#retention.retain(previousRoot)
@@ -1599,10 +1615,21 @@ export class QueryStore<
     const service = serviceName === undefined ? undefined : this.#state.get(serviceName)
     const isMaterializedRoot = service?.materialized?.queryId === queryId
     const shouldRunFollowup = this.#listenerCount(queryId) > 0 || isMaterializedRoot
+    // Re-read followup after #notify / #publishServiceEventEffects so a re-entrant
+    // refetch started by a listener is not duplicated with a second concurrent #queue.
+    const liveHasFollowup = this.#executions.get(queryId)?.followup !== undefined
 
-    if (shouldRefetch && shouldRunFollowup) {
+    if (liveHasFollowup && shouldRunFollowup) {
       serverMaintainedQueriesToRefetch.delete(queryId)
-      this.#queue(queryId, this.#takeFollowupFetchContext(queryId))
+      this.#dispatch(queryId, this.#takeFollowupFetchContext(queryId))
+    } else if (shouldRefetch && !shouldRunFollowup) {
+      if (liveHasFollowup) this.#takeFollowupFetchContext(queryId)
+      if (
+        !this.#disposed &&
+        (!query || queryPolicy(query.maintenance).responseMode !== 'snapshot')
+      ) {
+        this.#reconciliation.markPending(queryId)
+      }
     } else if (
       hadEffectiveJournalEvents &&
       (!query || queryPolicy(query.maintenance).responseMode !== 'snapshot')
@@ -1645,6 +1672,7 @@ export class QueryStore<
       })
     })
     this.#notify(touched)
+    if (this.#disposed) return
     // Giving up leaves stale or no data, so the query still owes a reconcile: the
     // next reconnect or sweep retries it. A refusal is an answer a retry repeats.
     if (this.#adapter.isRetryableError?.(error) ?? true) {
@@ -1654,8 +1682,12 @@ export class QueryStore<
     const serviceName = this.#executions.get(queryId)?.serviceName
     const isMaterializedRoot =
       serviceName !== undefined && this.#state.get(serviceName)?.materialized?.queryId === queryId
-    if (shouldRefetch && (this.#listenerCount(queryId) > 0 || isMaterializedRoot)) {
-      this.#queue(queryId, this.#takeFollowupFetchContext(queryId))
+    const liveHasFollowup = this.#executions.get(queryId)?.followup !== undefined
+    if (liveHasFollowup && (this.#listenerCount(queryId) > 0 || isMaterializedRoot)) {
+      this.#dispatch(queryId, this.#takeFollowupFetchContext(queryId))
+    } else if (shouldRefetch && !(this.#listenerCount(queryId) > 0 || isMaterializedRoot)) {
+      if (liveHasFollowup) this.#takeFollowupFetchContext(queryId)
+      this.#reconciliation.markPending(queryId)
     }
   }
 
@@ -1854,6 +1886,7 @@ export class QueryStore<
           this.#eventBatchProcessingTimer = null
           this.#processQueuedEvents()
         }, this.#eventBatchInterval)
+        this.#eventBatchProcessingTimer.unref()
       } else {
         // batching is disabled, process each event immediately
         this.#processQueuedEvents()
@@ -2282,11 +2315,10 @@ export class QueryStore<
   #refetchableQueryIds(serviceName: string): string[] {
     const service = this.getState().get(serviceName)
     if (!service) return []
+    // Include inactive refetch queries so ReconcileScheduler marks them pending for
+    // the next subscriber rather than serving stale data within staleTime.
     return [...service.queries.values()]
-      .filter(
-        query =>
-          queryPolicy(query.maintenance).refetchEvents && this.#listenerCount(query.queryId) > 0,
-      )
+      .filter(query => queryPolicy(query.maintenance).refetchEvents)
       .map(query => query.queryId)
   }
 
@@ -2706,9 +2738,13 @@ export class QueryStore<
     const service = this.#state.get(serviceName)
     if (service?.materialized || this.#dependencyOwners.has(serviceName)) return
     if (service) {
+      const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
       for (const key of service.entities.keys()) {
-        if (this.#isUnreferenced(service, serviceName, key)) service.entities.delete(key)
+        if (!journaled.has(key) && this.#isUnreferenced(service, serviceName, key)) {
+          service.entities.delete(key)
+        }
       }
+      service.droppedEntityIds?.clear()
       if (service.queries.size > 0 || service.entities.size > 0) return
       this.#state.delete(serviceName)
     }
@@ -2728,16 +2764,22 @@ export class QueryStore<
   #trimUnreferencedEntities(serviceName: string, touched: readonly EntityKey[] = []): void {
     const service = this.#state.get(serviceName)
     if (!service || service.materialized) {
+      service?.droppedEntityIds?.clear()
       this.#unreferencedEntities.delete(serviceName)
       return
     }
     let keys = this.#unreferencedEntities.get(serviceName)
-    for (const key of touched) {
-      if (!this.#isUnreferenced(service, serviceName, key)) continue
+    const record = (key: EntityKey) => {
+      if (!this.#isUnreferenced(service, serviceName, key)) return
       keys ??= new Set()
       // Re-insert so iteration order stays oldest touch first.
       keys.delete(key)
       keys.add(key)
+    }
+    for (const key of touched) record(key)
+    if (service.droppedEntityIds && service.droppedEntityIds.size > 0) {
+      for (const key of service.droppedEntityIds) record(key)
+      service.droppedEntityIds.clear()
     }
     if (!keys) return
     this.#unreferencedEntities.set(serviceName, keys)

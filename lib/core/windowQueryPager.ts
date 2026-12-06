@@ -214,6 +214,7 @@ export class CursorWindowPager implements WindowPager {
   }
 
   sync(targets: ReadonlySet<number>): void {
+    if (targets.size === 0) return
     // Page zero is the cursor chain's total/reconnect sentinel. Other target blocks
     // start directly once their absolute-index checkpoint has been discovered.
     this.#context.access.ensure(0)
@@ -222,7 +223,20 @@ export class CursorWindowPager implements WindowPager {
         target + this.#context.pageSize - 1,
         (this.#context.access.total() ?? Infinity) - 1,
       )
-      if (lastIndex >= target) this.#ensurePath(lastIndex)
+      // Walk forward across the target block so evicted interior cursor pages are
+      // refetched rather than skipped when only the trailing page is still cached.
+      let index = target
+      while (index <= lastIndex) {
+        if (this.#terminalIndex !== undefined && index >= this.#terminalIndex) break
+        const covering = this.#pageCovering(index)
+        if (covering) {
+          this.#context.access.touch(covering.start)
+          index = covering.start + covering.rowCount
+          continue
+        }
+        this.#ensurePath(index)
+        break
+      }
     }
   }
 
@@ -301,6 +315,7 @@ export class CursorWindowPager implements WindowPager {
       this.#terminalIndex = page.total
     }
     if (page.continuation.kind === 'done') {
+      if (page.start > 0) this.#resetAfter(page.start)
       this.#terminalIndex = page.start + page.rowCount
       if (this.#context.access.total() === undefined) {
         this.#context.access.setTotal(this.#terminalIndex)
@@ -315,7 +330,26 @@ export class CursorWindowPager implements WindowPager {
       return
     }
     if (page.continuation.kind === 'cursor') {
-      this.#cursorAt.set(page.start + page.rowCount, page.continuation.cursor)
+      const nextStart = page.start + page.rowCount
+      if (page.start > 0) {
+        let nextCheckpoint: number | undefined
+        for (const checkpoint of this.#cursorAt.keys()) {
+          if (
+            checkpoint > page.start &&
+            (nextCheckpoint === undefined || checkpoint < nextCheckpoint)
+          ) {
+            nextCheckpoint = checkpoint
+          }
+        }
+        if (
+          nextCheckpoint !== undefined &&
+          (nextCheckpoint !== nextStart ||
+            !sameValue(this.#cursorAt.get(nextCheckpoint), page.continuation.cursor))
+        ) {
+          this.#resetAfter(page.start)
+        }
+      }
+      this.#cursorAt.set(nextStart, page.continuation.cursor)
     }
   }
 
@@ -379,10 +413,16 @@ export class CursorWindowPager implements WindowPager {
   }
 
   #resetDescendants(): void {
+    this.#resetAfter(0)
+  }
+
+  #resetAfter(start: number): void {
     for (const page of Array.from(this.#context.access.pages())) {
-      if (page.start > 0) this.#context.access.retire(page.start)
+      if (page.start > start) this.#context.access.retire(page.start)
     }
-    this.#cursorAt = new Map([[0, undefined]])
-    this.#terminalIndex = undefined
+    for (const checkpoint of Array.from(this.#cursorAt.keys())) {
+      if (checkpoint > start) this.#cursorAt.delete(checkpoint)
+    }
+    if (start === 0) this.#terminalIndex = undefined
   }
 }

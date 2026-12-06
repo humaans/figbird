@@ -82,6 +82,8 @@ export interface ActionEventsHost {
   events: FigbirdEvents
 }
 
+const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect
+
 // Correlates one invocation's action:start/end/error events.
 let nextActionId = 1
 
@@ -166,19 +168,11 @@ export function useActionImpl<TArgs extends unknown[], TResult>(
   const fnRef = useRef(fn)
   const nameRef = useRef(name)
   const emitRef = useRef<EmitFn | null>(null)
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     fnRef.current = fn
     nameRef.current = name
     emitRef.current = emitterOf(figbird)
   }, [fn, name, figbird])
-
-  const mountedRef = useRef(false)
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
 
   const run = useCallback((...args: TArgs): Promise<void> => {
     // Urgent, outside the transition: the pending flip (button label swap)
@@ -187,7 +181,8 @@ export function useActionImpl<TArgs extends unknown[], TResult>(
     const actionId = nextActionId++
     const startedAt = Date.now()
     const label = nameRef.current !== undefined ? { name: nameRef.current } : {}
-    emitRef.current?.({ kind: 'action:start', actionId, ...label, args })
+    const emit = emitRef.current
+    emit?.({ kind: 'action:start', actionId, ...label, args })
     return new Promise<void>(resolve => {
       // The body runs as a React Action (async transition): state updates it
       // causes downstream — suspense-triggering navigations, query re-reads —
@@ -198,10 +193,8 @@ export function useActionImpl<TArgs extends unknown[], TResult>(
       startTransition(async () => {
         try {
           const result = await fnRef.current(...args)
-          if (mountedRef.current) {
-            dispatch({ type: 'success', payload: result })
-          }
-          emitRef.current?.({
+          dispatch({ type: 'success', payload: result })
+          emit?.({
             kind: 'action:end',
             actionId,
             ...label,
@@ -209,10 +202,8 @@ export function useActionImpl<TArgs extends unknown[], TResult>(
           })
         } catch (err) {
           const error = normalizeError(err)
-          if (mountedRef.current) {
-            dispatch({ type: 'failure', payload: error })
-          }
-          emitRef.current?.({
+          dispatch({ type: 'failure', payload: error })
+          emit?.({
             kind: 'action:error',
             actionId,
             ...label,

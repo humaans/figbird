@@ -1079,3 +1079,66 @@ test('an overrun fetch response is discarded and reconciled', async t => {
   t.is(notes.counts.find, 3)
   unsub()
 })
+
+test('fetch rebase does not resurrect a row removed while the fetch was in flight', async t => {
+  const original = { id: 1, content: 'original', rank: 1, updatedAt: 100 }
+  const { figbird, notes } = createApp({ 1: original })
+  t.teardown(() => figbird.dispose())
+
+  // Slow initial find returns a snapshot with a newer updatedAt than the
+  // pre-deletion payload emitted with the `removed` event.
+  const firstFetch = deferred<{ total: number; limit: number; skip: number; data: Note[] }>()
+  const secondFetch = deferred<{ total: number; limit: number; skip: number; data: Note[] }>()
+  let findCalls = 0
+  notes.find = (() => {
+    findCalls++
+    return findCalls === 1 ? firstFetch.promise : secondFetch.promise
+  }) as never
+
+  const ref = figbird.queryDesc({ serviceName: 'notes', method: 'find' })
+  const unsub = ref.subscribe(() => {})
+  t.teardown(unsub)
+
+  await waitFor(() => findCalls === 1, 'slow find to start')
+  // Realtime removal arrives carrying an older updatedAt than the in-flight response.
+  notes.emit('removed', { id: 1, content: 'original', rank: 1, updatedAt: 50 })
+  await flushTasks()
+
+  firstFetch.resolve({
+    total: 1,
+    limit: 100,
+    skip: 0,
+    data: [{ id: 1, content: 'newer before delete', rank: 1, updatedAt: 200 }],
+  })
+  await waitFor(() => ref.getSnapshot()?.status === 'success', 'rebased find')
+
+  t.deepEqual(
+    ref.getSnapshot()!.data,
+    [],
+    'journaled removal must not be dropped by isItemStale against a slow fetch',
+  )
+  secondFetch.resolve({ total: 0, limit: 100, skip: 0, data: [] })
+  await waitFor(() => !ref.getSnapshot()?.isFetching, 'trailing reconcile')
+  t.deepEqual(ref.getSnapshot()!.data, [])
+})
+
+test('snapshot .all() does not materialize the service for live queries', async t => {
+  const { figbird, notes } = createApp({
+    1: { id: 1, content: 'alpha', rank: 1, updatedAt: 1 },
+    2: { id: 2, content: 'beta', rank: 2, updatedAt: 1 },
+  })
+  t.teardown(() => figbird.dispose())
+
+  const snap = figbird.query(figbird.q.notes.snapshot().all())
+  const unsubSnap = snap.subscribe(() => {})
+  t.teardown(unsubSnap)
+  await waitFor(() => snap.getSnapshot().status === 'success', 'snapshot all')
+  t.is(notes.counts.find, 1)
+
+  // A subsequent live filtered query must hit the server, not read from the frozen snapshot.
+  const live = figbird.query(figbird.q.notes.where({ content: 'alpha' }))
+  const unsubLive = live.subscribe(() => {})
+  t.teardown(unsubLive)
+  await waitFor(() => live.getSnapshot().status === 'success', 'live query')
+  t.is(notes.counts.find, 2)
+})

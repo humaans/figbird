@@ -37,6 +37,8 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
   lastPresent: unknown | null
   entries: TEntry[]
   running: boolean
+  /** True once the head entry's transport has actually started (not merely waiting on peer transaction lanes). */
+  inFlight: boolean
   /** The running entry during which realtime reported the row removed. */
   removedDuring: TEntry | undefined
   deferredQueryIds: Set<string>
@@ -115,6 +117,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       lastPresent: cached ?? null,
       entries: [],
       running: false,
+      inFlight: false,
       deferredQueryIds: new Set(),
       deferredProjection: null,
       removedDuring: undefined,
@@ -168,6 +171,14 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     return entry
   }
 
+  /** Mark the head entry as having actually started transport (not merely waiting on peer transaction lanes). */
+  markInFlight(lane: MutationLane, entry: TEntry): void {
+    const state = this.#lanes.get(lane.key)
+    if (state === lane && state.entries[0] === entry && state.running) {
+      state.inFlight = true
+    }
+  }
+
   settle(
     lane: MutationLane,
     entry: TEntry,
@@ -196,7 +207,10 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     if (index === -1) return null
 
     state.entries.splice(index, 1)
-    if (index === 0) state.running = false
+    if (index === 0) {
+      state.running = false
+      state.inFlight = false
+    }
 
     let cancelled: TEntry[] = []
     if (!outcome.ok && entry.desc.method === 'create') {
@@ -266,7 +280,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // here on — including a re-create — and must not replace it. The mark holds
     // until that write settles. A removal of an already-absent row (the echo of our
     // own earlier remove, ahead of a re-create) says nothing about the running write.
-    if (type === 'removed' && state.running && state.base !== ABSENT) {
+    if (type === 'removed' && state.inFlight && state.base !== ABSENT) {
       state.removedDuring = state.entries[0]
     }
     if (!stale) this.#setBase(state, type, item)

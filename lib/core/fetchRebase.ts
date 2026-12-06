@@ -135,6 +135,9 @@ export function planFetchRebase({
   // replay is needed. Missing or equal timestamps remain conservative.
   const supersededItemIds = new Set<EntityKey>()
   for (const [itemId, event] of latestJournalEventById) {
+    // A removal payload carries the pre-deletion row's older updatedAt, so a slower
+    // response carrying a newer revision must never supersede a journaled removal.
+    if (event.type === 'removed') continue
     const responseItem = responseItemsById.get(itemId)
     if (responseItem !== undefined && isItemStale(responseItem, event.item)) {
       supersededItemIds.add(itemId)

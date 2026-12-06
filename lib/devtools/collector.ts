@@ -616,7 +616,8 @@ class FigbirdCollector implements Collector {
     if (frame.cache) this.#remoteCache = frame.cache
     if (frame.relational) this.#remoteRelational = frame.relational
     if (frame.queries || frame.cache || frame.relational) this.#sourceStateDirty = true
-    for (const event of frame.events) this.#recordEvent(event)
+    for (const event of frame.events) this.#recordEvent(event, false)
+    if (frame.events.length > 0) this.#trimTimeline()
     this.#scheduleNotify()
   }
 
@@ -747,7 +748,7 @@ class FigbirdCollector implements Collector {
     }
   }
 
-  #recordEvent(event: FigbirdEvent): void {
+  #recordEvent(event: FigbirdEvent, trim = true): void {
     const wallAt = event.timestamp ?? Date.now()
     const at = wallAt + this.#wallClockOffset
     const capturedEvent = this.#captureEvent(event)
@@ -902,7 +903,7 @@ class FigbirdCollector implements Collector {
         break
     }
     this.#retainEventPayload(captured)
-    this.#trimTimeline()
+    if (trim) this.#trimTimeline()
   }
 
   #refreshQueries(): void {
@@ -1138,8 +1139,10 @@ class FigbirdCollector implements Collector {
     const activeSpan =
       event.fetchId === undefined ? undefined : metrics.activeSpans.get(event.fetchId)
     if (event.fetchId !== undefined) metrics.activeSpans.delete(event.fetchId)
-    const span: QuerySpan = {
-      ...activeSpan,
+    // Reuse `activeSpan` in place so any `params` PayloadHandle registered on fetch:start
+    // stays bound to the finished span (and is released when this span is later evicted).
+    const span: QuerySpan = activeSpan ?? { startAt }
+    Object.assign(span, {
       startAt,
       endAt,
       ok,
@@ -1152,7 +1155,7 @@ class FigbirdCollector implements Collector {
       ...(capturedErrorDetails === undefined
         ? {}
         : { errorDetails: retainedValue(capturedErrorDetails) }),
-    }
+    })
     if (capturedErrorDetails !== undefined) {
       this.#retainSpanPayload(span, capturedErrorDetails, () => {
         span.errorDetails = EVICTED_VALUE
@@ -1520,6 +1523,13 @@ class FigbirdCollector implements Collector {
     for (const [id, read] of this.#reads) {
       if (read.endAt === undefined && read.startAt < cutoff) {
         this.#reads.delete(id)
+        this.#timelineEvictedCount++
+      }
+    }
+    for (const [id, write] of this.#writes) {
+      if (write.status === 'in-flight' && write.startedAt < cutoff) {
+        this.#releaseWritePayloads(id)
+        this.#writes.delete(id)
         this.#timelineEvictedCount++
       }
     }

@@ -23,7 +23,7 @@
  * the data is connected, prefer a single builder with `.related()`.
  */
 
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useMemo, useState, useSyncExternalStore } from 'react'
 import type { RelationalQueryState } from '../core/figbird.js'
 import type { QueryInput, QueryInputBuilder } from '../core/queryDefinition.js'
 import { suspensePromiseAll } from '../core/relationalQuery.js'
@@ -131,35 +131,28 @@ export function useQueryResultsImpl(
   // ref changes, and an evicted-then-re-interned ref is a new instance that
   // correctly busts the pin.
   const refs = useStableArray(queries.map(query => figbird.query(query)))
+  const uniqueRefs = useMemo(() => [...new Set(refs)], [refs])
   // Avoid starting ungrouped cold fetches during render when a sibling has already
   // failed and this render is about to throw to its ErrorBoundary.
-  const hasFailedRead = refs.some(ref => ref.getSnapshot().status === 'error')
+  const hasFailedRead = uniqueRefs.some(ref => ref.getSnapshot().status === 'error')
   if (!hasFailedRead) {
-    for (const ref of refs) ref.prepareRead?.(staleTime)
+    for (const ref of uniqueRefs) ref.prepareRead?.(staleTime)
   }
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
-      const unsubs = refs.map(ref => ref.subscribe(onStoreChange, { staleTime }))
+      const unsubs = uniqueRefs.map(ref => ref.subscribe(onStoreChange, { staleTime }))
       return () => {
         for (const unsub of unsubs) unsub()
       }
     },
-    [refs, staleTime],
+    [uniqueRefs, staleTime],
   )
   // useSyncExternalStore needs a stable snapshot value: rebuild the combined array
   // only when some element's state changed (element states are identity-cached by
-  // RelationalQueryRef, so reference comparison is exact).
-  const snapshotCache = useRef<RelationalQueryState<unknown>[]>([])
-  const getSnapshot = useCallback((): RelationalQueryState<unknown>[] => {
-    const prev = snapshotCache.current
-    const next = refs.map(ref => ref.getSnapshot())
-    if (prev.length === next.length && next.every((state, i) => state === prev[i])) {
-      return prev
-    }
-    snapshotCache.current = next
-    return next
-  }, [refs])
+  // RelationalQueryRef, so reference comparison is exact). Scoping the cache inside
+  // useMemo avoids mutating a component-level ref during concurrent renders.
+  const getSnapshot = useMemo(() => createTupleSnapshotReader(refs), [refs])
 
   const states = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
@@ -183,13 +176,17 @@ export function useQueryResultsImpl(
 
   // Cold errors throw to the ErrorBoundary — the first one, matching useQuery's
   // "cold failure unmounts to the boundary" contract even while siblings are still
-  // in flight. Every errored ref is released (not just the thrown one) so a
-  // boundary retry cold-starts the errored queries instead of instantly re-throwing.
+  // in flight. Deduplicate refs so repeated entries (e.g. `[q.people.get(a), q.people.get(b)]`
+  // when `a === b`) only retry or release once instead of re-throwing on the duplicate.
   let firstError: Error | null = null
+  const seenErrored = new Set<(typeof refs)[number]>()
   for (const [i, state] of states.entries()) {
     if (state.status === 'error') {
-      if (refs[i]?.retryColdStart?.()) continue
-      refs[i]?.releaseColdStart()
+      const ref = refs[i]
+      if (!ref || seenErrored.has(ref)) continue
+      seenErrored.add(ref)
+      if (ref.retryColdStart?.()) continue
+      ref.releaseColdStart()
       firstError ??= state.error
     }
   }
@@ -198,14 +195,14 @@ export function useQueryResultsImpl(
   // A retried failure can now suspend with its siblings. Prepare those siblings
   // with this reader's freshness policy before starting the parallel read.
   if (hasFailedRead) {
-    for (const ref of refs) ref.prepareRead?.(staleTime)
+    for (const ref of uniqueRefs) ref.prepareRead?.(staleTime)
   }
 
   // suspensePromiseAll materializes each pending query's root, so the whole set
   // starts fetching before the throw — that parallelism is the point of this hook.
   // The failure-release choreography lives in core, next to the cleanup contract
   // it depends on.
-  const pending = refs.filter((_, i) => states[i]?.status !== 'success')
+  const pending = [...new Set(refs.filter((_, i) => states[i]?.status !== 'success'))]
   if (pending.length > 0) {
     throw suspensePromiseAll(pending)
   }
@@ -221,4 +218,18 @@ function useStableArray<T>(next: T[]): T[] {
     return next
   }
   return pinned
+}
+
+function createTupleSnapshotReader(
+  refs: readonly { getSnapshot(): RelationalQueryState<unknown> }[],
+): () => RelationalQueryState<unknown>[] {
+  let prev: RelationalQueryState<unknown>[] = []
+  return () => {
+    const next = refs.map(ref => ref.getSnapshot())
+    if (prev.length === next.length && next.every((state, i) => state === prev[i])) {
+      return prev
+    }
+    prev = next
+    return next
+  }
 }

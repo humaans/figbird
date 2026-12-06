@@ -356,3 +356,59 @@ function Fallback({ onRender }: { onRender: () => void }) {
   onRender()
   return <div className='fallback'>Loading...</div>
 }
+
+it('useQueries: duplicate refs recover cleanly on ErrorBoundary retry', async t => {
+  const { render, unmount, flush, $ } = dom()
+  const { App, feathers, figbird } = createApp()
+  let attempts = 0
+  const origGet = feathers.service('issues').get.bind(feathers.service('issues'))
+  feathers.service('issues').get = (async (id: string | number) => {
+    attempts++
+    if (attempts === 1) throw new Error('first attempt failed')
+    return origGet(id)
+  }) as never
+
+  let resetBoundary = () => {}
+  class Boundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+    override state: { error: Error | null } = { error: null }
+    static getDerivedStateFromError(error: Error) {
+      return { error }
+    }
+    override render() {
+      resetBoundary = () => this.setState({ error: null })
+      if (this.state.error) return <div className='error'>{this.state.error.message}</div>
+      return this.props.children
+    }
+  }
+
+  function DuplicateRefs() {
+    const [first, second] = useQueries([figbird.q.issues.get(1), figbird.q.issues.get(1)])
+    return (
+      <div className='ok'>
+        {first?.title}:{second?.title}
+      </div>
+    )
+  }
+
+  // Keep the ref held via prepare so ErrorBoundary reset specifically exercises
+  // retryColdStart() rather than creating a fresh ref after eviction.
+  const prepared = figbird.prepare(figbird.q.issues.get(1))
+  t.teardown(() => prepared.release())
+
+  render(
+    <App>
+      <Boundary>
+        <React.Suspense fallback={<div className='fallback'>Loading...</div>}>
+          <DuplicateRefs />
+        </React.Suspense>
+      </Boundary>
+    </App>,
+  )
+  await flush()
+  t.is($('.error')?.textContent, 'first attempt failed')
+
+  await flush(() => resetBoundary())
+  t.is($('.ok')?.textContent, 'First issue:First issue')
+  t.is(attempts, 2)
+  unmount()
+})

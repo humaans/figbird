@@ -701,3 +701,26 @@ test('custom q: a warm query with a background refetch error retries on a new su
   unsub1()
   unsub2()
 })
+
+test('custom q: retry backoff stops once the last owner leaves and no read awaits', async t => {
+  const { figbird: original, adapter } = app()
+  original.dispose()
+  const clock = new TestClock()
+  const figbird = new Figbird({ schema, adapter, clock, retry: 3, retryDelay: 50 })
+  t.teardown(() => figbird.dispose())
+  let calls = 0
+  adapter.call = async () => {
+    calls++
+    throw new Error('temporary')
+  }
+
+  const ref = figbird.query(figbird.q.jobs.getCheck({ id: 7 }))
+  const unsub = ref.subscribe(() => {})
+  await clock.advance(0)
+  t.is(calls, 1)
+
+  // Unsubscribe while the retry backoff timer is pending.
+  unsub()
+  await clock.advance(500)
+  t.is(calls, 1, 'no background retries should fire after all subscribers leave')
+})

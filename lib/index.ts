@@ -67,10 +67,12 @@ export type { ValueComparator } from './core/sort.js'
 export { createSchema, service } from './core/schema.js'
 export type {
   AnySchema,
+  DefaultServiceDeclaration,
   RelationshipDef,
   RelationshipHelpers,
   RelationshipHop,
   RelationshipsConfig,
+  ResolvedServiceDef,
   Schema,
   SchemaRelationships,
   Service,
@@ -91,7 +93,15 @@ export type {
 } from './core/schema.js'
 
 // query builder
-export type { AnyQuery, QueryAST, QueryBuilder, QueryBuilderProxy } from './core/queryBuilder.js'
+export type {
+  AnyQuery,
+  QueryAST,
+  QueryBuilder,
+  QueryBuilderItem,
+  QueryBuilderKind,
+  QueryBuilderProxy,
+  QueryBuilderResult,
+} from './core/queryBuilder.js'
 
 // query classification report types (returned by figbird.explain / figbird.inspect)
 export type { ClassificationReason, QueryNodeClass } from './core/queryClassification.js'
@@ -124,14 +134,17 @@ export type {
   FeathersOffsetPagination,
   FeathersPagination,
   FeathersTransaction,
+  FeathersTransactionResult,
   FeathersTransactionsOptions,
 } from './adapters/feathers.js'
 export { matcher } from './adapters/matcher.js'
+export type { Query } from './adapters/matcher.js'
 export type { MatchResult } from './core/queryTypes.js'
 
 // Adapter interface and types
 export type {
   Adapter,
+  AdapterConnectionEvent,
   AdapterFindMeta,
   AdapterParams,
   AdapterQuery,
@@ -143,6 +156,7 @@ export type {
   PageRequest,
   PageResponse,
   PageSource,
+  QueryResponse,
   RealtimeEventContext,
 } from './adapters/adapter.js'
 

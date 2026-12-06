@@ -712,6 +712,7 @@ export class MutationExecutor {
       }
       return
     }
+    this.#mutationLanes.markInFlight(lane, entry)
     entry.attempt.start(() =>
       this.#runControlledAttempt(entry.attempt.control, () =>
         this.#adapter.mutate(lane.serviceName, entry.desc.method, [...entry.args]),
@@ -722,6 +723,9 @@ export class MutationExecutor {
   #startTransaction(transaction: QueuedTransaction): void {
     if (transaction.status !== 'waiting') return
     transaction.status = 'running'
+    for (const { lane, entry } of transaction.entries) {
+      this.#mutationLanes.markInFlight(lane, entry)
+    }
 
     const operations: AdapterTransactionOperation[] = transaction.entries.map(
       ({ lane, entry }) => ({
@@ -751,7 +755,7 @@ export class MutationExecutor {
         return results
       },
       (err: unknown) => {
-        const error = err instanceof Error ? err : new Error(String(err))
+        const error = normalizeError(err)
         this.#settleTransaction(transaction, { ok: false, error })
         throw error
       },
@@ -831,9 +835,12 @@ export class MutationExecutor {
   ): void {
     if (!entry.attempt.cancel(error)) return
     const lanes = new Set([lane])
-    const projection = this.#mutationLanes.cancel(lane, entry)
-    if (projection) this.#cache.project(projection, false, cause)
-    this.#abortReferencingWrites(lane, entry, lanes)
+    const settlement = this.#mutationLanes.abort(lane, entry, error)
+    if (settlement) {
+      this.#applyLaneSettlement(lane, entry, { ok: false, error }, settlement, lanes, cause)
+    } else {
+      this.#abortReferencingWrites(lane, entry, lanes)
+    }
     this.#finishLaneSettlements(lanes)
   }
 

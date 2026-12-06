@@ -49,7 +49,7 @@ export interface ServiceCounts {
   remove: number
 }
 
-interface FindParams {
+export interface FindParams {
   query?: {
     $limit?: number
     $skip?: number
@@ -65,7 +65,7 @@ export interface FindResult {
   data: TestItem[]
 }
 
-interface ServiceOptions {
+export interface ServiceOptions {
   /** Omit `total` from find envelopes, like servers that don't count. */
   skipTotal?: boolean
   /** Page size served when a find sends no `$limit`, like `paginate.default`. Defaults to 100. */
@@ -157,8 +157,8 @@ export class MockService {
   async find(params: FindParams = {}): Promise<FindResult> {
     this.counts.find++
     const query = params.query ?? {}
-    const limit = (query.$limit as number | undefined) || this.options.defaultLimit || 100
-    const skip = (query.$skip as number | undefined) || 0
+    const limit = (query.$limit as number | undefined) ?? this.options.defaultLimit ?? 100
+    const skip = (query.$skip as number | undefined) ?? 0
 
     let rows = Object.values(this.data).filter((item): item is TestItem => item !== undefined)
     if (this.options.queryAware) {
@@ -187,25 +187,25 @@ export class MockService {
   ): Promise<TestItem | TestItem[]> {
     if (Array.isArray(data)) {
       this.counts.create += data.length
-      const ids = data.map(datum => datum.id || datum._id)
+      const created: TestItem[] = []
       this.data = { ...this.data }
       for (const datum of data) {
-        const itemId = datum.id || datum._id
+        const itemId = datum.id ?? datum._id
         if (itemId !== undefined) {
-          this.data[itemId] = { ...datum, updatedAt: datum.updatedAt || Date.now() }
-          this.#schedule(() => this.emit('created', this.data[itemId]!))
+          const item = { ...datum, updatedAt: datum.updatedAt ?? Date.now() }
+          this.data[itemId] = item
+          created.push(item)
+          this.#schedule(() => this.emit('created', item))
         }
       }
-      return Promise.all(
-        ids.filter((id): id is string | number => id !== undefined).map(id => this.get(id)),
-      )
+      return Promise.resolve(created)
     }
     this.counts.create++
-    const id = data.id || data._id
+    const id = data.id ?? data._id
     if (id === undefined) {
       return Promise.reject(new Error('Item must have an id or _id'))
     }
-    this.data = { ...this.data, [id]: { ...data, updatedAt: data.updatedAt || Date.now() } }
+    this.data = { ...this.data, [id]: { ...data, updatedAt: data.updatedAt ?? Date.now() } }
     const mutatedItem = this.data[id]!
     this.#schedule(() => this.emit('created', mutatedItem))
     return Promise.resolve(mutatedItem)

@@ -63,7 +63,7 @@ export function installElementPicker(
     textOverflow: 'ellipsis',
   })
   overlay.append(label)
-  document.body.append(overlay)
+  ;(document.body ?? document.documentElement).append(overlay)
   document.documentElement.style.cursor = 'crosshair'
 
   const updateOverlay = () => {
@@ -107,8 +107,12 @@ export function installElementPicker(
     event.preventDefault()
     event.stopPropagation()
     event.stopImmediatePropagation()
-    const result = inspectQueryArea(target)
-    cleanup()
+    let result: InspectedQueryArea
+    try {
+      result = inspectQueryArea(target)
+    } finally {
+      cleanup()
+    }
     onPick(result)
   }
   const onKeyDown = (event: KeyboardEvent) => {
@@ -244,10 +248,6 @@ function scanHookValue(
   depth: number,
 ): void {
   if (!takeHookValue(budget)) return
-  if (isRelationalQueryRef(value)) {
-    keys.add(value.details().queryId)
-    return
-  }
   if (depth >= MAX_VALUE_DEPTH || (typeof value !== 'object' && typeof value !== 'function')) {
     return
   }
@@ -255,6 +255,10 @@ function scanHookValue(
   visited.add(value)
 
   try {
+    if (isRelationalQueryRef(value)) {
+      keys.add(value.details().queryId)
+      return
+    }
     if (Array.isArray(value)) {
       const lengthDescriptor = Object.getOwnPropertyDescriptor(value, 'length')
       const length =
@@ -286,14 +290,15 @@ function scanHookValue(
   }
 }
 
+const RELATIONAL_QUERY_REF_BRAND = Symbol.for('figbird.relationalQueryRef')
+
 function isRelationalQueryRef(value: unknown): value is { details(): { queryId: string } } {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    value.constructor.name === 'RelationalQueryRef' &&
-    'details' in value &&
-    typeof value.details === 'function'
-  )
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<PropertyKey, unknown>
+  const branded =
+    record[RELATIONAL_QUERY_REF_BRAND] === true ||
+    (typeof value.constructor === 'function' && value.constructor.name === 'RelationalQueryRef')
+  return branded && typeof record.details === 'function'
 }
 
 function fiberOutputIsInside(
@@ -313,9 +318,11 @@ function fiberOutputIsInside(
     if (current.stateNode instanceof ElementConstructor) {
       foundHost = true
       if (current.stateNode !== selected && !selected.contains(current.stateNode)) return false
+      if (current.sibling && current !== fiber) stack.push(current.sibling)
       if (current.stateNode !== selected) continue
+    } else if (current.sibling && current !== fiber) {
+      stack.push(current.sibling)
     }
-    if (current.sibling && current !== fiber) stack.push(current.sibling)
     if (current.child) stack.push(current.child)
   }
   return foundHost

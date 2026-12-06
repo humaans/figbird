@@ -54,12 +54,79 @@ function cleanQuery(query: QueryValue, operators: string[], filters: string[]): 
         return
       }
 
-      result[key] = cleaned
+      defineDataProperty(result, key, cleaned)
     })
 
     return result
   }
   return query
+}
+
+function defineDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    })
+  } else {
+    target[key] = value
+  }
+}
+
+function normalizeItemDates(value: unknown, seen?: WeakSet<object>): unknown {
+  if (value instanceof Date) return value.toJSON()
+  if (typeof value !== 'object' || value === null) return value
+  if (seen?.has(value)) return value
+
+  if (Array.isArray(value)) {
+    const nextSeen = seen ?? new WeakSet<object>()
+    nextSeen.add(value)
+    let copy: unknown[] | null = null
+    for (let i = 0; i < value.length; i++) {
+      const original = value[i]
+      const normalized = normalizeItemDates(original, nextSeen)
+      if (normalized !== original && !copy) {
+        copy = value.slice(0, i)
+      }
+      if (copy) copy.push(normalized)
+    }
+    return copy ?? value
+  }
+
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return value
+
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+  let nextSeen = seen
+  let copy: Record<string, unknown> | null = null
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    const original = record[key]
+    let normalized: unknown
+    if (original instanceof Date) {
+      normalized = original.toJSON()
+    } else if (typeof original === 'object' && original !== null) {
+      if (!nextSeen) {
+        nextSeen = new WeakSet<object>()
+        nextSeen.add(value)
+      }
+      normalized = normalizeItemDates(original, nextSeen)
+    } else {
+      normalized = original
+    }
+    if (normalized !== original && !copy) {
+      copy = {}
+      for (let j = 0; j < i; j++) {
+        const prevKey = keys[j]!
+        defineDataProperty(copy, prevKey, record[prevKey])
+      }
+    }
+    if (copy) defineDataProperty(copy, key, normalized)
+  }
+  return copy ?? value
 }
 
 // Feathers control fields that are stripped from queries before matching, and the
@@ -83,7 +150,7 @@ export function prepareQuery(
 }
 
 function isObject(obj: unknown): obj is Query {
-  return typeof obj === 'object' && obj !== null && !Array.isArray(obj)
+  return typeof obj === 'object' && obj !== null && !Array.isArray(obj) && !(obj instanceof RegExp)
 }
 
 export function matcher<T>(
@@ -94,5 +161,5 @@ export function matcher<T>(
   const preparedQuery = prepareQuery(query, options)
   if (!preparedQuery) return () => true
   const sifter = sift(preparedQuery)
-  return (item: T) => sifter(item)
+  return (item: T) => sifter(normalizeItemDates(item) as T)
 }

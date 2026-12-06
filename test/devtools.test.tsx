@@ -1768,3 +1768,76 @@ test('panel event rows tolerate an event kind this build does not know', t => {
   t.is(typeof row.status, 'string')
   t.is(typeof eventDetails(item), 'string')
 })
+
+it('element picker tolerates null-prototype hook values and detects branded minified RelationalQueryRef', t => {
+  dom()
+  const el = window.document.createElement('div')
+  const nullProto = Object.create(null) as Record<string, unknown>
+  nullProto.foo = 'bar'
+  // Simulate a minified RelationalQueryRef whose constructor name is mangled to "a"
+  // but carries the Symbol.for('figbird.relationalQueryRef') brand.
+  const minifiedRef = Object.assign(
+    Object.create({
+      constructor: { name: 'a' },
+      details: () => ({ queryId: 'minified-query-id' }),
+    }),
+    { [Symbol.for('figbird.relationalQueryRef')]: true },
+  )
+  const hostFiber: Record<string, unknown> = {
+    stateNode: el,
+    return: null,
+  }
+  const componentFiber: Record<string, unknown> = {
+    child: hostFiber,
+    return: null,
+    memoizedState: {
+      memoizedState: nullProto,
+      next: {
+        memoizedState: minifiedRef,
+        next: null,
+      },
+    },
+  }
+  hostFiber.return = componentFiber
+  Object.defineProperty(el, '__reactFiber$figbirdMinifiedTest', {
+    value: hostFiber,
+    enumerable: true,
+  })
+  window.document.body.append(el)
+  const inspected = inspectQueryArea(el)
+  t.true(inspected.supported)
+  t.is(inspected.queryCounts.get('minified-query-id'), 1)
+  el.remove()
+})
+
+it('extension bridge unchanged poll reports protocol 3', t => {
+  dom()
+  const simpleSchema = createSchema({
+    services: { items: service<{ item: { id: number } }>() },
+  })
+  const { figbird } = createTestApp(simpleSchema, { items: { data: {} } })
+  t.teardown(() => figbird.dispose())
+  const bridge = (
+    globalThis as typeof globalThis & {
+      __FIGBIRD_DEVTOOLS__: {
+        connect(): { sessionId: string } | null
+        disconnect(sessionId: string): void
+        readJson(sessionId: string, version: number | null): string | null
+      }
+    }
+  ).__FIGBIRD_DEVTOOLS__
+  const session = bridge.connect()!
+  t.teardown(() => bridge.disconnect(session.sessionId))
+  const first = JSON.parse(bridge.readJson(session.sessionId, null)!) as {
+    protocol: number
+    version: number
+  }
+  const unchanged = JSON.parse(bridge.readJson(session.sessionId, first.version)!) as {
+    protocol: number
+    version: number
+    read: null
+  }
+  t.is(first.protocol, 3)
+  t.is(unchanged.protocol, 3)
+  t.is(unchanged.read, null)
+})

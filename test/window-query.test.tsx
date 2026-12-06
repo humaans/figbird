@@ -735,3 +735,38 @@ test('window query: a cursor page with more rows but none returned surfaces an e
   t.is(ref.getSnapshot({ start: 0, end: 4 }).status, 'success')
   read.unsubscribe()
 })
+
+test('window query: unmounting the last subscriber with staleTime does not fire a refetch storm', async t => {
+  const { figbird, feathers } = createTestApp(schema, {
+    items: { data: keyed(makeRows(25)) },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+
+  const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 5,
+    preloadPages: 0,
+    maxPages: 5,
+  })
+  const range = { start: 0, end: 15 }
+  const settled = new Promise<void>(resolve => {
+    const unsub = ref.subscribe(
+      state => {
+        if (state.status === 'success' && !state.isFetching && state.data.size === 15) {
+          resolve()
+          unsub()
+        }
+      },
+      { range, staleTime: 60_000 },
+    )
+  })
+  await settled
+  const findsBeforeUnmount = feathers.service('items').counts.find
+  // Allow cleanup microtasks / scheduled syncs to run after the last subscriber left.
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(
+    feathers.service('items').counts.find,
+    findsBeforeUnmount,
+    'unmounting must not resubmit loaded pages with staleTime: 0',
+  )
+})

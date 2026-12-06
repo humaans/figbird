@@ -53,7 +53,11 @@ export function commitQuery<TMeta>(
       if (newIds.has(id)) continue
       const queries = service.itemQueryIndex.get(id)
       queries?.delete(next.queryId)
-      if (queries?.size === 0) service.itemQueryIndex.delete(id)
+      if (queries?.size === 0) {
+        service.itemQueryIndex.delete(id)
+        if (!service.droppedEntityIds) service.droppedEntityIds = new Set()
+        service.droppedEntityIds.add(id)
+      }
     }
     for (const id of newIds) {
       if (oldIds.has(id)) continue

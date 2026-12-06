@@ -132,9 +132,17 @@ export function FigbirdDevtoolsPanel({
   const subscribe = useCallback((fn: () => void) => collector.subscribe(fn), [collector])
   const getSnapshot = useCallback(() => collector.getSnapshot(), [collector])
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const subscribeInspection = useCallback(
+    (listener: () => void) => (inspection ? inspection.subscribe(listener) : subscribeToNothing()),
+    [inspection],
+  )
+  const getInspectionSnapshot = useCallback(
+    () => (inspection ? inspection.getSnapshot() : getEmptyInspection()),
+    [inspection],
+  )
   const inspectionSnapshot = useSyncExternalStore(
-    inspection ? listener => inspection.subscribe(listener) : subscribeToNothing,
-    inspection ? () => inspection.getSnapshot() : getEmptyInspection,
+    subscribeInspection,
+    getInspectionSnapshot,
     getEmptyInspection,
   )
 
@@ -145,6 +153,7 @@ export function FigbirdDevtoolsPanel({
   const timelineEmpty =
     snapshot.timeline.realtime.length === 0 &&
     snapshot.timeline.connection.length === 0 &&
+    (snapshot.timeline.reads?.length ?? 0) === 0 &&
     snapshot.queries.every(query => query.spans.length === 0) &&
     snapshot.writes.every(write => write.startedAt < snapshot.timeline.startedAt)
   const clearTimeline = useCallback(() => {

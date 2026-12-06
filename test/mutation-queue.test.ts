@@ -1,7 +1,7 @@
 import { TestClock } from './clock.js'
 import test from 'ava'
 import type { FigbirdEvent, QueryState } from '../lib'
-import { isMutationSupersededError } from '../lib'
+import { defineMutationQueue, isMutationSupersededError } from '../lib'
 import type { MutationQueueConfig } from '../lib/core/mutationQueue.js'
 import { createTestApp } from './helpers'
 import { deferred, schema, services, type MockItem, type Note } from './mutation-test-helpers'
@@ -524,4 +524,56 @@ test('mutation queue: discard rolls back the failed and pending optimistic work'
     ['hello', 'world'],
   )
   t.is(queue.getSnapshot().status, 'idle')
+})
+
+test('keyed mutation queue does not self-evict on first enqueue before retain', async t => {
+  const { figbird } = createTestApp(schema, services())
+  t.teardown(() => figbird.dispose())
+
+  const def = defineMutationQueue({ schedule: () => ({ wait: 25 }) })
+  const queue = figbird.getMutationQueue(def, 'draft-1')
+  const write = queue.m.notes.patch(1, { content: 'edited' })
+
+  // Retaining after an early enqueue (before commit/effect) must still find the same queue.
+  const release = figbird.retainMutationQueue(def, 'draft-1', queue)
+  t.is(figbird.getMutationQueue(def, 'draft-1'), queue)
+  queue.flush()
+  await write
+  release()
+})
+
+test('mutation queue: discarding a queued create cancels same-lane dependants', async t => {
+  const { figbird, feathers } = createTestApp(schema, services())
+  t.teardown(() => figbird.dispose())
+
+  const firstGate = deferred<MockItem>()
+  const patchCalls: unknown[] = []
+  feathers.service('notes').patch = ((id: number, data: Partial<Note>) => {
+    patchCalls.push({ id, data })
+    if (id === 1) return firstGate.promise
+    return Promise.resolve({ id, content: data.content ?? '' })
+  }) as never
+
+  const queue = figbird.createMutationQueue()
+  // Block the queue on a failing patch to note 1, queue a create for note 99 behind it,
+  // and enqueue an unqueued patch to note 99 on the same entity lane.
+  const blocked = queue.m.notes.patch(1, { content: 'fail' })
+  const queuedCreate = queue.m.notes.create({ id: 99, content: 'new' })
+  const dependantPatch = figbird.m.notes.patch(99, { content: 'follow-up' })
+
+  const blockedRejected = t.throwsAsync(() => blocked, { message: 'boom' })
+  const createRejected = t.throwsAsync(() => queuedCreate, { message: /discarded/ })
+  const patchRejected = t.throwsAsync(() => dependantPatch, { message: /create mutation failed/ })
+
+  firstGate.reject(new Error('boom'))
+  await new Promise(resolve => setTimeout(resolve, 0))
+  t.is(queue.getSnapshot().status, 'failed')
+
+  queue.discard()
+  await Promise.all([blockedRejected, createRejected, patchRejected])
+  t.is(
+    patchCalls.filter(call => (call as { id: number }).id === 99).length,
+    0,
+    'dependant patch on lane 99 must never reach transport after create is discarded',
+  )
 })

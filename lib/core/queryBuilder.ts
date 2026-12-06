@@ -118,6 +118,8 @@ function mergeWhere(target: FeathersQuery, source: FeathersQuery): FeathersQuery
     } else if (
       isPlainRecord(targetVal) &&
       isPlainRecord(sourceVal) &&
+      isOperatorRecord(targetVal) &&
+      isOperatorRecord(sourceVal) &&
       Object.keys(sourceVal).every(
         op => !Object.hasOwn(targetVal, op) || sameValue(targetVal[op], sourceVal[op]),
       )
@@ -130,6 +132,11 @@ function mergeWhere(target: FeathersQuery, source: FeathersQuery): FeathersQuery
   }
 
   return result
+}
+
+function isOperatorRecord(value: Record<string, unknown>): boolean {
+  const keys = Object.keys(value)
+  return keys.length > 0 && keys.every(key => key.startsWith('$'))
 }
 
 /**
@@ -428,10 +435,7 @@ export class QueryBuilder<
    * @param refine - Optional callback to refine the related query (e.g. add filters,
    *                 limits, nested relations).
    */
-  related<
-    RelName extends RelationNames<S, TService>,
-    TRefinedRelated extends Record<string, unknown> = Record<string, never>,
-  >(
+  related<RelName extends RelationNames<S, TService>, TRefinedRelated extends object = {}>(
     name: RelName,
     // Inner builder is typed over the destination service so that `c.related(...)` inside
     // the refine callback autocompletes to the destination's relations.
@@ -547,7 +551,10 @@ export function createQueryBuilderProxy<S extends Schema>(schema: S): QueryBuild
       return create(serviceName)
     },
     get(target, serviceName: string | symbol) {
-      if (typeof serviceName === 'symbol' || serviceName in target) {
+      if (typeof serviceName === 'symbol') {
+        return Reflect.get(target, serviceName)
+      }
+      if (!Object.hasOwn(schema.services, serviceName) && serviceName in target) {
         return Reflect.get(target, serviceName)
       }
       return create(serviceName)

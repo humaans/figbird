@@ -871,3 +871,51 @@ test('server page cap: a $skip page without $limit retains its observed cap', as
   t.true(texts().length <= 2)
   unsub()
 })
+
+test('duplicate removal echo on an underfilled first page does not drift total or refetch', async t => {
+  const { figbird, notes } = createApp({ defaultLimit: 10 })
+  const { texts, total, unsub } = await watch(figbird, { $sort: { rank: 1 }, $limit: 10 })
+  t.teardown(unsub)
+  t.deepEqual(texts(), ['a', 'b', 'c', 'd'])
+  t.is(total(), 4)
+  const finds = notes.counts.find
+
+  const removed = notes.data[4]!
+  serverRemove(notes, 4)
+  await settle()
+  t.deepEqual(texts(), ['a', 'b', 'c'])
+  t.is(total(), 3)
+  t.is(notes.counts.find, finds)
+
+  // A duplicate removal echo for the already-removed row must be a no-op.
+  notes.emit('removed', removed)
+  await settle()
+  t.deepEqual(texts(), ['a', 'b', 'c'])
+  t.is(total(), 3)
+  t.is(notes.counts.find, finds)
+})
+
+test('inactive realtime: refetch query marks pending on events and refetches on re-subscribe', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+
+  const ref = figbird.queryDesc(
+    { serviceName: 'notes', method: 'find', query: { tag: 'x' } },
+    { realtime: 'refetch', fetchPolicy: 'cache-first' },
+  )
+  const unsub1 = ref.subscribe(() => {})
+  await settle()
+  t.is(notes.counts.find, 1)
+  unsub1()
+
+  // Emit while the query is inactive (0 subscribers) but retained within gcTime.
+  serverCreate(notes, { id: 9, text: 'z', rank: 9, tag: 'x', updatedAt: 1 })
+  await settle()
+  t.is(notes.counts.find, 1)
+
+  // Re-subscribing within staleTime must still refetch because the realtime event invalidated it.
+  const unsub2 = ref.subscribe(() => {})
+  t.teardown(unsub2)
+  await settle()
+  t.is(notes.counts.find, 2)
+})

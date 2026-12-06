@@ -191,6 +191,7 @@ const OFFSET_PAGINATION: FeathersOffsetPagination = { kind: 'offset' }
 const FIND_BY_IDS_CHUNK_SIZE = 100
 
 const defaultIdField: IdExtractor = item => {
+  if (item == null || typeof item !== 'object') return undefined
   const obj = item as Record<string, unknown>
   return (obj.id ?? obj._id) as string | number | undefined
 }
@@ -330,7 +331,7 @@ export interface FeathersTransactionsOptions {
   params?: FeathersParams
 }
 
-interface FeathersTransactionResult {
+export interface FeathersTransactionResult {
   data: Array<{ status: 'fulfilled'; value?: unknown } | { status: 'rejected'; reason: unknown }>
 }
 
@@ -585,8 +586,16 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (Array.isArray(res)) {
       return { data: res, meta: { total: -1, limit: requestedLimit ?? res.length, skip: 0 } }
     } else {
-      const { data, total = -1, limit = requestedLimit ?? data.length, skip = 0, ...rest } = res
-      return { data, meta: { total, limit, skip, ...rest } }
+      const { data, total, limit, skip, ...rest } = res
+      return {
+        data,
+        meta: {
+          ...rest,
+          total: typeof total === 'number' ? total : -1,
+          limit: typeof limit === 'number' ? limit : (requestedLimit ?? data.length),
+          skip: typeof skip === 'number' ? skip : 0,
+        },
+      }
     }
   }
 
@@ -648,7 +657,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     params?: FeathersParams<TQuery>,
   ): Promise<QueryResponse<unknown[], FeathersFindMeta>> {
     const queryLimit = (params?.query as Record<string, unknown>)?.$limit
-    if (this.#defaultPageSize && !queryLimit) {
+    if (this.#defaultPageSize && queryLimit === undefined) {
       return this.#_find(
         serviceName,
         this.#mergeQueryParams(params, { $limit: this.#defaultPageSize }),
@@ -676,7 +685,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     const defaultPageSize = this.#defaultPageSizeWhenFetchingAll || this.#defaultPageSize
     const queryLimit = (params?.query as Record<string, unknown>)?.$limit
     const baseParams =
-      defaultPageSize && !queryLimit
+      defaultPageSize && queryLimit === undefined
         ? this.#mergeQueryParams(params, { $limit: defaultPageSize })
         : params || {}
 
@@ -949,6 +958,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   getId(item: unknown): string | number | undefined {
+    if (item == null || typeof item !== 'object') return undefined
     return typeof this.#idField === 'string'
       ? ((item as Record<string, unknown>)[this.#idField] as string | number | undefined)
       : this.#idField(item)
@@ -959,6 +969,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   #getUpdatedAt(item: unknown): string | Date | number | null | undefined {
+    if (item == null || typeof item !== 'object') return undefined
     return typeof this.#updatedAtField === 'string'
       ? ((item as Record<string, unknown>)[this.#updatedAtField] as
           | string
