@@ -70,7 +70,7 @@ class SlowMemoryService extends MemoryService {
     this._speed = speed
   }
   async _tick(params) {
-    if (params?.skipLatency) return
+    if (params?.skipLatency || suppressRealtimePublish) return
     await latencyTick(this._speed)
   }
   async find(params) {

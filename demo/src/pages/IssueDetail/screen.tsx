@@ -298,8 +298,8 @@ queries: ({ params }) => [
           {issue.status === 'open' ? 'Close' : 'Reopen'}
         </button>
         <Sep />
-        <button className='link' onClick={() => void archive.run()} disabled={archive.pending}>
-          {archive.pending ? 'Archiving…' : 'Archive'}
+        <button className='link' onClick={() => void archive.run()}>
+          Archive
         </button>
         <Sep />
         <button

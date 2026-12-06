@@ -6,7 +6,7 @@
  *   reconciliation sweeps in the top nav.
  */
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { isMutationSupersededError } from 'figbird'
 import { useFigbird } from '../figbird'
 
@@ -18,62 +18,92 @@ interface ToastItem {
   message: string
 }
 
+const MAX_TOASTS = 4
+const TOAST_TTL_MS = 5500
+
 let nextToastId = 1
 
 export function EventToasts() {
   const figbird = useFigbird()
   const [toasts, setToasts] = useState<ToastItem[]>([])
+  const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map())
+  const byErrorRef = useRef<Map<Error, number>>(new Map())
+  const orderRef = useRef<number[]>([])
+
+  const dismiss = useCallback((id: number) => {
+    const timer = timersRef.current.get(id)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timersRef.current.delete(id)
+    }
+    const idx = orderRef.current.indexOf(id)
+    if (idx !== -1) orderRef.current.splice(idx, 1)
+    for (const [error, toastId] of byErrorRef.current) {
+      if (toastId === id) {
+        byErrorRef.current.delete(error)
+        break
+      }
+    }
+    setToasts(current => current.filter(toast => toast.id !== id))
+  }, [])
 
   useEffect(() => {
-    const timers = new Map<number, ReturnType<typeof setTimeout>>()
-
-    const dismiss = (id: number) => {
-      const timer = timers.get(id)
-      if (timer) clearTimeout(timer)
-      timers.delete(id)
-      setToasts(current => current.filter(toast => toast.id !== id))
-    }
+    const timers = timersRef.current
+    const byError = byErrorRef.current
+    const order = orderRef.current
 
     const unsubscribe = figbird.events.subscribe(event => {
       if (event.kind !== 'mutate:error') return
-      if (isMutationSupersededError(event.error)) return
+      const error: Error = event.error
+      if (isMutationSupersededError(error as unknown)) return
 
       const opLabel = `${event.serviceName}.${event.method}`
-      setToasts(current => {
+      const existingId = byError.get(error)
+      if (existingId !== undefined) {
         // Multi-op transactions emit one `mutate:error` per operation with the same
         // Error object — coalesce them into one atomic rollback toast.
-        const existing = current.find(toast => toast.errorRef === event.error)
-        if (existing) {
-          if (existing.operations.includes(opLabel)) return current
-          return current.map(toast =>
-            toast.id === existing.id
+        setToasts(current =>
+          current.map(toast =>
+            toast.id === existingId && !toast.operations.includes(opLabel)
               ? { ...toast, operations: [...toast.operations, opLabel] }
               : toast,
-          )
-        }
+          ),
+        )
+        return
+      }
 
-        const id = nextToastId++
-        const timer = setTimeout(() => dismiss(id), 5500)
-        timers.set(id, timer)
-        return [
-          ...current.slice(-3),
-          {
-            id,
-            errorRef: event.error,
-            operations: [opLabel],
-            optimistic: event.optimistic,
-            message: event.error.message,
-          },
-        ]
-      })
+      while (order.length >= MAX_TOASTS) {
+        const oldest = order[0]
+        if (oldest === undefined) break
+        dismiss(oldest)
+      }
+
+      const id = nextToastId++
+      byError.set(error, id)
+      order.push(id)
+      timers.set(
+        id,
+        setTimeout(() => dismiss(id), TOAST_TTL_MS),
+      )
+
+      const nextToast: ToastItem = {
+        id,
+        errorRef: error,
+        operations: [opLabel],
+        optimistic: event.optimistic,
+        message: error.message,
+      }
+      setToasts(current => [...current.slice(-(MAX_TOASTS - 1)), nextToast])
     })
 
     return () => {
       unsubscribe()
       for (const timer of timers.values()) clearTimeout(timer)
       timers.clear()
+      byError.clear()
+      order.length = 0
     }
-  }, [figbird])
+  }, [figbird, dismiss])
 
   if (toasts.length === 0) return null
 
@@ -96,7 +126,7 @@ export function EventToasts() {
               type='button'
               className='toast-close'
               aria-label='Dismiss notification'
-              onClick={() => setToasts(current => current.filter(t => t.id !== toast.id))}
+              onClick={() => dismiss(toast.id)}
             >
               ×
             </button>
