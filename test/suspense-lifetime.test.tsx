@@ -1,4 +1,5 @@
 import { TestClock } from './clock'
+import { suspensePromiseAll } from '../lib/core/relationalQuery'
 import { COLD_START_ADOPTION_MS, RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease'
 import { Component, Suspense, type ReactNode } from 'react'
 import {
@@ -440,4 +441,202 @@ it('a parallel read does not retry a held failure before a reader has thrown it'
   t.is(d.$('.holder')?.textContent, 'error')
   t.is(calls, 1, 'only a boundary reset may retry')
   d.unmount()
+})
+
+it('a parallel read does not evict an unowned failure before a reader has thrown it', async t => {
+  const { App, figbird, adapter } = createTestApp(schema, { jobs: { data: {} } })
+  t.teardown(() => figbird.dispose())
+  let calls = 0
+  let fail!: (error: Error) => void
+  adapter.get = () => {
+    calls++
+    return new Promise((_resolve, reject) => {
+      fail = reject
+    })
+  }
+  const builder = q.jobs.get(1)
+  function Probe() {
+    return <div className='ready'>{useQueries([builder])[0]?.status}</div>
+  }
+  const d = dom({ onCaughtError: () => {} })
+  d.render(
+    <App>
+      <Boundary>
+        <Suspense fallback={<div>Loading</div>}>
+          <Probe />
+        </Suspense>
+      </Boundary>
+    </App>,
+  )
+  await d.flush()
+  t.is(calls, 1)
+
+  // Let suspensePromiseAll's timer fire before React renders the failure.
+  await d.flush(async () => {
+    fail(new Error('offline'))
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+  await d.flush()
+  t.truthy(d.$('.failed'))
+  t.is(calls, 1, 'unowned failure stays long enough for React to throw it')
+  d.unmount()
+})
+
+it('a staggered sibling failure in a parallel read still cleans up for boundary retry', async t => {
+  const { App, figbird, adapter } = createTestApp(schema, { jobs: { data: {} } })
+  t.teardown(() => figbird.dispose())
+  const calls: Array<string | number> = []
+  let failFirst!: (error: Error) => void
+  let failSecond!: (error: Error) => void
+  let recover = false
+  adapter.get = (_service, id) => {
+    calls.push(id)
+    if (recover) return Promise.resolve({ data: { id, status: `ok-${id}` } })
+    return new Promise((_resolve, reject) => {
+      if (id === 1) failFirst = reject
+      else failSecond = reject
+    })
+  }
+  const first = q.jobs.get(1)
+  const second = q.jobs.get(2)
+  function Probe() {
+    const [a, b] = useQueries([first, second])
+    return (
+      <div className='ready'>
+        {a?.status},{b?.status}
+      </div>
+    )
+  }
+  const d = dom({ onCaughtError: () => {} })
+  const view = (attempt: number) => (
+    <App>
+      <Boundary key={attempt}>
+        <Suspense fallback={<div>Loading</div>}>
+          <Probe />
+        </Suspense>
+      </Boundary>
+    </App>
+  )
+  d.render(view(1))
+  await d.flush()
+  t.deepEqual(calls, [1, 2])
+
+  // First query fails and throws to the boundary while the second is still in flight.
+  await d.flush(() => failFirst(new Error('first failed')))
+  t.truthy(d.$('.failed'))
+
+  // Second query fails afterward while the boundary is already displayed.
+  await d.flush(async () => {
+    failSecond(new Error('second failed'))
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+
+  // Boundary retry must refetch both cleanly instead of throwing the second's stale error.
+  recover = true
+  await d.flush(() => d.render(view(2)))
+  await d.flush()
+  t.falsy(d.$('.failed'))
+  t.is(d.$('.ready')?.textContent, 'ok-1,ok-2')
+  t.deepEqual(calls, [1, 2, 1, 2])
+  d.unmount()
+})
+
+it('a staggered held sibling failure in a parallel read arms retry for boundary reset', async t => {
+  const { App, figbird, adapter } = createTestApp(schema, { jobs: { data: {} } })
+  t.teardown(() => figbird.dispose())
+  const calls: Array<string | number> = []
+  let failFirst!: (error: Error) => void
+  let failSecond!: (error: Error) => void
+  let recover = false
+  adapter.get = (_service, id) => {
+    calls.push(id)
+    if (recover) return Promise.resolve({ data: { id, status: `ok-${id}` } })
+    return new Promise((_resolve, reject) => {
+      if (id === 1) failFirst = reject
+      else failSecond = reject
+    })
+  }
+  const first = q.jobs.get(1)
+  const second = q.jobs.get(2)
+  function Holder() {
+    return <div className='holder'>{useQueryResult(second, { suspense: false }).status}</div>
+  }
+  function Probe() {
+    const [a, b] = useQueries([first, second])
+    return (
+      <div className='ready'>
+        {a?.status},{b?.status}
+      </div>
+    )
+  }
+  const d = dom({ onCaughtError: () => {} })
+  const view = (attempt: number) => (
+    <App>
+      <Holder />
+      <Boundary key={attempt}>
+        <Suspense fallback={<div>Loading</div>}>
+          <Probe />
+        </Suspense>
+      </Boundary>
+    </App>
+  )
+  d.render(view(1))
+  await d.flush()
+  t.deepEqual(calls, [1, 2])
+
+  await d.flush(() => failFirst(new Error('first failed')))
+  t.truthy(d.$('.failed'))
+
+  // Held second sibling fails after the boundary already caught the first failure.
+  await d.flush(async () => {
+    failSecond(new Error('second failed'))
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+  t.is(d.$('.holder')?.textContent, 'error')
+  t.deepEqual(calls, [1, 2])
+
+  recover = true
+  await d.flush(() => d.render(view(2)))
+  await d.flush()
+  t.falsy(d.$('.failed'))
+  t.is(d.$('.ready')?.textContent, 'ok-1,ok-2')
+  t.deepEqual(calls, [1, 2, 2, 1])
+  d.unmount()
+})
+
+it('an unobserved parallel failure is evicted when its render lease expires', async t => {
+  const clock = new TestClock()
+  const { figbird, adapter } = createTestApp(schema, { jobs: { data: {} } }, { clock })
+  t.teardown(() => figbird.dispose())
+  let calls = 0
+  let fail!: (error: Error) => void
+  adapter.get = (_service, id) => {
+    calls++
+    if (calls === 1) {
+      return new Promise((_resolve, reject) => {
+        fail = reject
+      })
+    }
+    return Promise.resolve({ data: { id, status: 'recovered' } })
+  }
+
+  const builder = q.jobs.get(1)
+  const firstRef = figbird.query(builder)
+  const aggregate = suspensePromiseAll([firstRef]).catch(() => {})
+  t.is(calls, 1)
+
+  // Fail and let suspensePromiseAll's timer run without any reader ever throwing it.
+  fail(new Error('offline'))
+  await aggregate
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.is(firstRef.getSnapshot().status, 'error')
+
+  // Once the render lease expires, the abandoned failure is torn down and evicted even
+  // below the abandoned-read budget, so a later read fetches fresh.
+  await clock.advance(RENDER_READ_LEASE_MS)
+  const nextRef = figbird.query(builder)
+  t.not(nextRef, firstRef)
+  await nextRef.suspensePromise()
+  t.is(nextRef.getSnapshot().status, 'success')
+  t.is(calls, 2)
 })

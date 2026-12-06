@@ -390,7 +390,7 @@ test('custom q: abandoned Suspense results are bounded while parallel groups are
   t.is(figbird.inspect().length, 25)
   await clock.advance(RENDER_READ_LEASE_MS)
   t.is(figbird.inspect().length, 20)
-  const group = {}
+  const group = { observed: false }
   const refs = Array.from({ length: 25 }, (_, id) => {
     const ref = figbird.query(figbird.q.jobs.getCheck({ id: id + 100 }))
     ref.setColdReadGroup(group)
@@ -539,8 +539,9 @@ test('custom q: arguments are copied, so later changes cannot alter the query', 
   const extra = { query: { since: new Date('2026-01-01T00:00:00Z'), tag: undefined } }
   const builder = figbird.q.jobs.getCheck(input, extra)
   const key = builder.hash()
-  // The app reuses and changes its own object after building the query.
+  // The app reuses and changes its own object — or mutates builder.args — after building.
   input.id = 2
+  ;(builder.args[0] as { id: number }).id = 999
 
   const ref = figbird.query(builder)
   const release = ref.subscribe(() => {})
@@ -627,6 +628,40 @@ test('custom q: an abandoned handed-off read expires after its render lease unde
   t.is(figbird.inspect().length, 1, 'retained while the render lease is active')
 
   // Once the render lease expires, idle retention disposes and evicts the abandoned entry.
+  await clock.advance(RENDER_READ_LEASE_MS)
+  t.deepEqual(figbird.inspect(), [])
+  t.not(figbird.query(builder), firstRef)
+})
+
+test('custom q: an abandoned failed handoff is evicted when its render lease expires', async t => {
+  const { figbird: original, adapter } = app()
+  original.dispose()
+  const clock = new TestClock()
+  const figbird = new Figbird({
+    schema,
+    adapter,
+    clock,
+    gcTime: 60_000,
+    staleTime: 0,
+    retry: false,
+  })
+  t.teardown(() => figbird.dispose())
+  const gate = deferred<{ id: number; status: string }>()
+  adapter.call = () => gate.promise
+
+  const builder = figbird.q.jobs.getCheck({ id: 1 })
+  const prepared = figbird.prepare(builder)
+  const firstRef = figbird.query(builder)
+  const read = firstRef.suspensePromise().catch(() => {})
+
+  // Release the pin before failure; the awaiting render takes over the lease, then abandons.
+  prepared.release()
+  await clock.advance(0)
+  gate.reject(new Error('offline'))
+  await read
+  t.is(firstRef.getSnapshot().status, 'error')
+
+  // When the render lease expires, the abandoned failure is evicted even below the cache budget.
   await clock.advance(RENDER_READ_LEASE_MS)
   t.deepEqual(figbird.inspect(), [])
   t.not(figbird.query(builder), firstRef)
