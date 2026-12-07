@@ -103,8 +103,9 @@ async function request(path, { method = 'GET', body, allowMissing = false } = {}
     const contentType = response.headers.get('content-type') ?? '(missing)'
     if (!response.ok || !contentType.includes('json')) {
       const requestId = response.headers.get('x-amo-request-id') ?? '(missing)'
+      const detail = contentType.includes('json') ? `: ${await response.text()}` : ''
       throw new Error(
-        `Mozilla ${method} ${path}: HTTP ${response.status}; content-type=${contentType}; ` +
+        `Mozilla ${method} ${path}: HTTP ${response.status}${detail}; content-type=${contentType}; ` +
           `request-id=${requestId}. Check the Developer Hub before rerunning after a submission failure.`,
       )
     }
