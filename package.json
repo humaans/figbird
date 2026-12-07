@@ -88,9 +88,8 @@
   },
   "sideEffects": false,
   "overrides": {
-    "minimatch": "^10.0.0",
-    "multimatch": {
-      "minimatch": "^3.1.2"
-    }
+    "glob": "^14.0.7",
+    "minimatch": "^11.0.10",
+    "tar": "^8.1.4"
   }
 }

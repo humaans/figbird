@@ -29,6 +29,7 @@
  * CORS / auth: this is a local demo — none.
  */
 
+import { randomInt } from 'node:crypto'
 import { NotFound } from '@feathersjs/errors'
 import { feathers } from '@feathersjs/feathers'
 import socketio from '@feathersjs/socketio'
@@ -37,7 +38,7 @@ import { MemoryService } from '@feathersjs/memory'
 const TICK_MS = 7000
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
-const rand = (min, max) => Math.floor(min + Math.random() * (max - min + 1))
+const rand = (min, max) => randomInt(min, max + 1)
 
 // Deterministic PRNG for the seed so every reset produces the same world.
 const mulberry32 = seed => () => {
