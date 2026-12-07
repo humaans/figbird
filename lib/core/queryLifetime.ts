@@ -1,3 +1,6 @@
+import type { Clock } from './clock.js'
+import { RenderRead, type BoundaryFailures, type RenderReadClaim } from './renderReadLease.js'
+
 interface PendingRead<T> {
   status: 'pending'
   value: T
@@ -15,14 +18,33 @@ interface SettledRead<T> {
 
 type ColdRead<T> = PendingRead<T> | SettledRead<T>
 
-/** Owns subscriptions, speculative reads, and deferred release for composite queries. */
+interface FailedReadRetry<T> {
+  value: T
+  armed: boolean
+  generation: number
+}
+
+/**
+ * Owns subscriptions, keyed Suspense cold reads, render leases, and ErrorBoundary
+ * retry arming for composite queries (`RelationalQueryRef`, `CustomQueryRef`, and
+ * `WindowQueryRef`). Single-read refs key on `'root'`; window refs key on range keys.
+ */
 export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRead> {
+  readonly #renderRead: RenderRead
+  readonly #boundaryFailures: BoundaryFailures
   #owners = new Map<TListener, TOwner>()
   #reads = new Map<string, ColdRead<TRead>>()
+  #failedReadRetries = new Map<string, FailedReadRetry<TRead>>()
+  #unthrownFailures = new Map<string, number>()
   #cleanupScheduled = false
   #pendingCleanup: { canCleanup: () => boolean; cleanup: () => void } | null = null
   #generation = 0
   #clock = 0
+
+  constructor(clock: Clock, boundaryFailures: BoundaryFailures) {
+    this.#renderRead = new RenderRead(clock)
+    this.#boundaryFailures = boundaryFailures
+  }
 
   get owners(): ReadonlyMap<TListener, TOwner> {
     return this.#owners
@@ -30,6 +52,33 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
 
   get reads(): ReadonlyMap<string, ColdRead<TRead>> {
     return this.#reads
+  }
+
+  get owned(): boolean {
+    return this.#owners.size > 0
+  }
+
+  /** At least one Suspense render is currently awaiting a pending cold read. */
+  get hasPendingReads(): boolean {
+    for (const read of this.#reads.values()) {
+      if (read.status === 'pending') return true
+    }
+    return false
+  }
+
+  /** A render read the query recently and may still commit. */
+  get leased(): boolean {
+    return this.#renderRead.active
+  }
+
+  /** Nothing holds the query, so cache pressure may evict it. */
+  canEvict(): boolean {
+    return !this.owned && !this.hasPendingReads && !this.leased
+  }
+
+  /** An explicit release may drop the query: a lease alone does not keep it. */
+  canAbandon(): boolean {
+    return !this.owned && !this.hasPendingReads
   }
 
   acquire(listener: TListener, owner: TOwner): void {
@@ -45,6 +94,38 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
     let staleTime = Infinity
     for (const owner of this.#owners.values()) staleTime = Math.min(staleTime, owner.staleTime)
     return staleTime
+  }
+
+  startRenderRead(unowned: boolean, staleTime: number, fetchedAfter?: number): void {
+    this.#renderRead.started(unowned, staleTime, fetchedAfter)
+  }
+
+  claimRenderRead(staleTime: number): RenderReadClaim | null {
+    return this.#renderRead.claim(staleTime)
+  }
+
+  /** A render used the query. Without an owner, the render's lease holds it. */
+  retainRenderRead(onExpire: () => void): void {
+    if (!this.owned) this.#renderRead.retain(onExpire)
+  }
+
+  /** The last owner left while a render was suspended; hand the read over to that render. */
+  handoffToAwaitingRender(onExpire: () => void): void {
+    if (!this.owned && this.hasPendingReads) this.#renderRead.handoffToAwaitingRender(onExpire)
+  }
+
+  settledRenderRead(failed = false): void {
+    this.#renderRead.settled(failed)
+  }
+
+  /** Drop an unowned failed read when its render lease expires; otherwise defer to caller. */
+  handleLeaseExpired(
+    shouldAbandon: () => boolean,
+    abandon: () => void,
+    fallback: () => void,
+  ): void {
+    if (!this.owned && shouldAbandon()) abandon()
+    else fallback()
   }
 
   read(key: string, value: TRead, start: () => void): Promise<void> {
@@ -80,6 +161,81 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
     }
   }
 
+  markUnthrownFailure(key: string): void {
+    this.#unthrownFailures.set(key, this.#boundaryFailures.mark())
+  }
+
+  clearUnthrownFailure(key?: string): void {
+    if (key === undefined) this.#unthrownFailures.clear()
+    else this.#unthrownFailures.delete(key)
+  }
+
+  /**
+   * A Suspense reader threw a key's failure to its error boundary. When held by an
+   * active owner, arm an in-place retry; when unowned, re-check after the commit
+   * microtask so a sibling in the same commit can subscribe before abandonment.
+   */
+  observeFailure(
+    key: string,
+    value: TRead,
+    options: {
+      stillFailed: () => boolean
+      onHeld?: () => void
+      onUnowned: () => void
+      countBoundaryThrow?: boolean
+    },
+  ): void {
+    if (options.countBoundaryThrow !== false && this.#unthrownFailures.delete(key)) {
+      this.#boundaryFailures.thrown()
+    }
+    const handleHeld = () => {
+      this.armFailedReadRetry(key, value)
+      options.onHeld?.()
+    }
+    if (this.owned) {
+      handleHeld()
+      return
+    }
+    queueMicrotask(() => {
+      if (!options.stillFailed()) return
+      if (this.owned) handleHeld()
+      else options.onUnowned()
+    })
+  }
+
+  /** Armed after this pass so the render that just threw does not consume its own retry. */
+  armFailedReadRetry(key: string, value: TRead): void {
+    const prev = this.#failedReadRetries.get(key)
+    const generation = (prev?.generation ?? 0) + 1
+    this.#failedReadRetries.set(key, { value, armed: false, generation })
+    queueMicrotask(() => {
+      const current = this.#failedReadRetries.get(key)
+      if (current && current.generation === generation) current.armed = true
+    })
+  }
+
+  consumeFailedReadRetry(key: string): boolean {
+    const mark = this.#unthrownFailures.get(key)
+    const superseded = mark !== undefined && this.#boundaryFailures.caughtSince(mark)
+    if (!this.#failedReadRetries.get(key)?.armed && !superseded) return false
+    this.#failedReadRetries.delete(key)
+    this.#unthrownFailures.delete(key)
+    this.releaseRead(key)
+    return true
+  }
+
+  clearFailedReadRetry(key?: string): void {
+    if (key === undefined) this.#failedReadRetries.clear()
+    else this.#failedReadRetries.delete(key)
+  }
+
+  pruneRecoveredFailedReadRetries(isStillFailed: (key: string, value: TRead) => boolean): void {
+    if (this.#failedReadRetries.size === 0) return
+    for (const [key, entry] of this.#failedReadRetries) {
+      if (!isStillFailed(key, entry.value)) this.#failedReadRetries.delete(key)
+    }
+  }
+
   releaseRead(key: string): void {
     this.#reads.delete(key)
   }
@@ -109,6 +265,9 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
     this.#generation += 1
     this.#cleanupScheduled = false
     this.#pendingCleanup = null
+    this.#failedReadRetries.clear()
+    this.#unthrownFailures.clear()
+    this.#renderRead.reset()
     this.#reads.clear()
   }
 

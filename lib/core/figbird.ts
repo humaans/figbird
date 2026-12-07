@@ -2,7 +2,7 @@ import { CustomQuery } from './customQuery.js'
 import { CustomQueryRef } from './customQueryRef.js'
 import { QueryRetention } from './queryRetention.js'
 import { RENDER_READ_LEASE_MS } from './renderReadLease.js'
-import { trimAbandonedReads } from './abandonedReads.js'
+import { RefRegistry } from './abandonedReads.js'
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { explainQuery } from './relationPlan.js'
 import {
@@ -230,9 +230,9 @@ export class Figbird<
   // count drives eviction — refs are removed from the cache when their last hook unmounts
   // (see RelationalQueryRef#cleanup).
   // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-  #relationalQueryCache: Map<string, RelationalQueryRef<any, S, any, any, any>> = new Map()
+  #relationalQueryCache = new RefRegistry<RelationalQueryRef<any, S, any, any, any>>()
 
-  #customQueryCache = new Map<string, CustomQueryRef<unknown>>()
+  #customQueryCache = new RefRegistry<CustomQueryRef<unknown>>()
   #customRetention: QueryRetention
   #customStateListeners = new Set<() => void>()
   #pendingPrepares = new Set<(error: Error) => void>()
@@ -246,7 +246,7 @@ export class Figbird<
   // settled render-phase reads stay warm for React's retry; an LRU bound prevents
   // abandoned reads for old query shapes from accumulating indefinitely.
   // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-  #windowQueryCache: Map<string, WindowQueryRef<any, S, any, any, any>> = new Map()
+  #windowQueryCache = new RefRegistry<WindowQueryRef<any, S, any, any, any>>()
 
   // Keyed mutation queues outlive individual React owners while work remains,
   // allowing a remounted feature to reconnect to its pending/error state.
@@ -342,7 +342,7 @@ export class Figbird<
         // A held or fetching reference retains itself again when it next goes idle.
         if (!ref.canExpire()) return undefined
         ref.dispose()
-        this.#customQueryCache.delete(key)
+        this.#customQueryCache.deleteIfCurrent(key, ref)
         this.#notifyCustomState()
         return undefined
       },
@@ -377,14 +377,11 @@ export class Figbird<
     const disposedError = new Error('figbird: instance has been disposed')
     for (const rejectPrepare of this.#pendingPrepares) rejectPrepare(disposedError)
     this.#pendingPrepares.clear()
-    for (const ref of this.#windowQueryCache.values()) ref.dispose()
-    for (const ref of this.#relationalQueryCache.values()) ref.dispose()
+    this.#windowQueryCache.disposeAll()
+    this.#relationalQueryCache.disposeAll()
     this.#customRetention.dispose()
-    for (const ref of this.#customQueryCache.values()) ref.dispose()
-    this.#customQueryCache.clear()
+    this.#customQueryCache.disposeAll()
     this.#customStateListeners.clear()
-    this.#windowQueryCache.clear()
-    this.#relationalQueryCache.clear()
     for (const queues of this.#keyedMutationQueues.values()) {
       for (const entry of queues.values()) {
         if (entry.evictionTimer) entry.evictionTimer.cancel()
@@ -516,7 +513,8 @@ export class Figbird<
       > {
     this.queryStore.assertActive()
     type T = QueryBuilderResult<B>
-    if (!this.schema) {
+    const schema = this.schema
+    if (!schema) {
       throw new Error(
         'Cannot use relational queries without a schema. ' +
           'Pass schema to Figbird constructor: new Figbird({ schema, adapter })',
@@ -524,93 +522,75 @@ export class Figbird<
     }
     const { builder, name } = resolveQueryInput(queryOrBuilder)
     if (builder instanceof CustomQuery) {
-      if (builder.schema !== this.schema)
+      if (builder.schema !== schema)
         throw new Error('The query builder uses a different schema from this Figbird instance')
       const ref = this.#customQuery(builder)
       ref.setDisplayName(name)
       return ref as CustomQueryRef<T>
     }
-    if (!queryBuilderUsesSchema(builder, this.schema)) {
+    if (!queryBuilderUsesSchema(builder, schema)) {
       throw new Error('The query builder uses a different schema from this Figbird instance')
     }
     const hash = builder.hash()
-    const cached = this.#relationalQueryCache.get(hash)
-    let ref = cached as
-      | RelationalQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>
-      | undefined
-    if (ref) {
-      this.#relationalQueryCache.delete(hash)
-      this.#relationalQueryCache.set(hash, ref)
-      trimAbandonedReads(this.#relationalQueryCache, ref)
-    } else {
-      const ast = builder.toAST()
-      ref = new RelationalQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>(
-        // Figbird structurally satisfies the engine's narrow RelationalQueryHost contract.
-        this,
-        ast,
-        this.schema,
-        // Evict only if the cache still points at THIS instance. An already-replaced
-        // instance (evicted earlier, e.g. by StrictMode's unsubscribe/resubscribe cycle)
-        // cleaning up must not delete its successor's entry — that would force every
-        // render to intern a fresh ref whose subscription tears down the previous one,
-        // evicting the current one in turn: an unsubscribe/re-intern loop.
-        () => {
-          if (this.#relationalQueryCache.get(hash) === ref) {
-            this.#relationalQueryCache.delete(hash)
-          }
-        },
-        {
-          defaultStaleTime: this.#staleTime,
-          onIdle: () => trimAbandonedReads(this.#relationalQueryCache, ref),
-          onLeaseExpired: () => trimAbandonedReads(this.#relationalQueryCache, undefined),
-        },
-      )
-      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-      this.#relationalQueryCache.set(hash, ref as RelationalQueryRef<any, S, any, any, any>)
-      trimAbandonedReads(this.#relationalQueryCache, ref)
-    }
+    const ref = this.#relationalQueryCache.getOrCreate(
+      hash,
+      ({ onEvict, onIdle, onLeaseExpired }) =>
+        new RelationalQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>(
+          // Figbird structurally satisfies the engine's narrow RelationalQueryHost contract.
+          this,
+          builder.toAST(),
+          schema,
+          onEvict,
+          {
+            defaultStaleTime: this.#staleTime,
+            onIdle,
+            onLeaseExpired,
+          },
+        ),
+    ) as RelationalQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>
     ref.setDisplayName(name)
     return ref
   }
 
   #customQuery(builder: CustomQuery<S, unknown>): CustomQueryRef<unknown> {
     const key = builder.hash()
-    let ref = this.#customQueryCache.get(key)
-    if (ref) {
-      this.#customQueryCache.delete(key)
-      this.#customQueryCache.set(key, ref)
-    } else {
+    return this.#customQueryCache.getOrCreate(key, ({ onIdle, onLeaseExpired }) => {
       const serviceName = resolveServicePath(this.schema, builder.serviceName)
-      ref = new CustomQueryRef(key, serviceName, builder.method, builder.args, this.#staleTime, {
-        clock: this.clock,
-        boundaryFailures: this.queryStore.boundaryFailures,
-        assertActive: () => this.queryStore.assertActive(),
-        fetch: () => this.queryStore.read(serviceName, builder.method, builder.dispatchArgs(), key),
-        isRetryable: error => this.adapter.isRetryableError?.(error) ?? true,
-        retry: this.#retry,
-        retryDelay: this.#retryDelay,
-        onChange: () => this.#notifyCustomState(),
-        // Retention is keyed by query, so only the interned reference may drive it.
-        onActive: () => {
-          if (this.#customQueryCache.get(key) === ref) this.#customRetention.cancel(key)
+      const ref: CustomQueryRef<unknown> = new CustomQueryRef(
+        key,
+        serviceName,
+        builder.method,
+        builder.args,
+        this.#staleTime,
+        {
+          clock: this.clock,
+          boundaryFailures: this.queryStore.boundaryFailures,
+          assertActive: () => this.queryStore.assertActive(),
+          fetch: () =>
+            this.queryStore.read(serviceName, builder.method, builder.dispatchArgs(), key),
+          isRetryable: error => this.adapter.isRetryableError?.(error) ?? true,
+          retry: this.#retry,
+          retryDelay: this.#retryDelay,
+          onChange: () => this.#notifyCustomState(),
+          // Retention is keyed by query, so only the interned reference may drive it.
+          onActive: () => {
+            if (this.#customQueryCache.isCurrent(key, ref)) this.#customRetention.cancel(key)
+          },
+          onIdle: () => {
+            if (this.#customQueryCache.isCurrent(key, ref)) this.#customRetention.retain(key)
+          },
+          onSettled: onIdle,
+          onLeaseExpired,
+          onAbandoned: () => {
+            if (!this.#customQueryCache.deleteIfCurrent(key, ref)) return
+            this.#customRetention.cancel(key)
+            ref.dispose()
+            this.#notifyCustomState()
+          },
         },
-        onIdle: () => {
-          if (this.#customQueryCache.get(key) === ref) this.#customRetention.retain(key)
-        },
-        onSettled: () => trimAbandonedReads(this.#customQueryCache, ref),
-        onLeaseExpired: () => trimAbandonedReads(this.#customQueryCache, undefined),
-        onAbandoned: () => {
-          if (this.#customQueryCache.get(key) !== ref) return
-          this.#customQueryCache.delete(key)
-          this.#customRetention.cancel(key)
-          ref?.dispose()
-          this.#notifyCustomState()
-        },
-      })
-      this.#customQueryCache.set(key, ref)
-    }
-    trimAbandonedReads(this.#customQueryCache, ref)
-    return ref
+      )
+      return ref
+    })
   }
 
   #notifyCustomState(): void {
@@ -634,14 +614,15 @@ export class Figbird<
   ): WindowQueryRef<QueryBuilderItem<B>, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>> {
     this.queryStore.assertActive()
     type T = QueryBuilderItem<B>
-    if (!this.schema) {
+    const schema = this.schema
+    if (!schema) {
       throw new Error(
         'Cannot use window queries without a schema. ' +
           'Pass schema to Figbird constructor: new Figbird({ schema, adapter })',
       )
     }
     const { builder, name } = resolveQueryInput(queryOrBuilder)
-    if (!queryBuilderUsesSchema(builder, this.schema)) {
+    if (!queryBuilderUsesSchema(builder, schema)) {
       throw new Error('The query builder uses a different schema from this Figbird instance')
     }
     const ast = builder.toAST()
@@ -653,36 +634,22 @@ export class Figbird<
     }
 
     const hash = hashObject({ ast, window: config })
-    const cached = this.#windowQueryCache.get(hash)
-    let ref = cached as
-      | WindowQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>
-      | undefined
-    if (ref) {
-      // Map insertion order is the LRU order. A Suspense retry therefore protects
-      // the ref it is actively trying to commit.
-      this.#windowQueryCache.delete(hash)
-      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-      this.#windowQueryCache.set(hash, ref as WindowQueryRef<any, S, any, any, any>)
-      trimAbandonedReads(this.#windowQueryCache, ref)
-    } else {
-      ref = new WindowQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>(
-        this,
-        ast,
-        this.schema,
-        config,
-        {
-          defaultStaleTime: this.#staleTime,
-          onEvict: () => {
-            if (this.#windowQueryCache.get(hash) === ref) this.#windowQueryCache.delete(hash)
+    const ref = this.#windowQueryCache.getOrCreate(
+      hash,
+      ({ onEvict, onIdle, onLeaseExpired }) =>
+        new WindowQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>(
+          this,
+          ast,
+          schema,
+          config,
+          {
+            defaultStaleTime: this.#staleTime,
+            onEvict,
+            onIdle,
+            onLeaseExpired,
           },
-          onIdle: () => trimAbandonedReads(this.#windowQueryCache, ref),
-          onLeaseExpired: () => trimAbandonedReads(this.#windowQueryCache, undefined),
-        },
-      )
-      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-      this.#windowQueryCache.set(hash, ref as WindowQueryRef<any, S, any, any, any>)
-      trimAbandonedReads(this.#windowQueryCache, ref)
-    }
+        ),
+    ) as WindowQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>
     ref.setDisplayName(name)
     return ref
   }

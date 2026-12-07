@@ -1,5 +1,4 @@
 import { QueryLifetime } from './queryLifetime.js'
-import { RenderRead } from './renderReadLease.js'
 import { hashObject } from './hash.js'
 import type { QueryAST } from './queryBuilder.js'
 import { RelationalQueryRef, type RelationalQueryHost } from './relationalQuery.js'
@@ -104,12 +103,6 @@ interface WindowQueryOptions {
   onLeaseExpired?: () => void
 }
 
-interface FailedReadRetry {
-  range: WindowRange
-  armed: boolean
-  generation: number
-}
-
 const EMPTY_DATA: ReadonlyMap<number, never> = new Map<number, never>()
 const MAX_SETTLED_COLD_READS = 20
 
@@ -157,15 +150,11 @@ export class WindowQueryRef<
   #onLeaseExpired: (() => void) | null
 
   #pages = new Map<number, WindowPage<T, S, TParams, TMeta, TQuery>>()
-  #lifetime = new QueryLifetime<
+  #lifetime: QueryLifetime<
     (state: WindowQueryState<T>) => void,
     WindowSubscriber<T>,
     WindowColdRead
-  >()
-  readonly #renderRead: RenderRead
-  #failedReadRetries = new Map<string, FailedReadRetry>()
-  // Cold reads whose failure has not been thrown to a boundary, by range key.
-  #unthrownFailures = new Map<string, number>()
+  >
   #syncScheduled = false
   #notifyScheduled = false
   #hasUnclaimedColdRead = false
@@ -199,7 +188,7 @@ export class WindowQueryRef<
     this.#onEvict = options?.onEvict ?? null
     this.#onIdle = options?.onIdle ?? null
     this.#onLeaseExpired = options?.onLeaseExpired ?? null
-    this.#renderRead = new RenderRead(host.clock)
+    this.#lifetime = new QueryLifetime(host.clock, host.queryStore.boundaryFailures)
 
     const getTotal = () => this.#total
     this.#pagerView = {
@@ -258,7 +247,7 @@ export class WindowQueryRef<
       range,
       staleTime,
     })
-    const claim = this.#renderRead.claim(staleTime)
+    const claim = this.#lifetime.claimRenderRead(staleTime)
     const key = rangeKey(range)
     const coldRead = this.#lifetime.reads.get(key)
     if (coldRead?.status === 'settled') {
@@ -344,8 +333,8 @@ export class WindowQueryRef<
   }
 
   refetch(): void {
-    this.#failedReadRetries.clear()
-    this.#unthrownFailures.clear()
+    this.#lifetime.clearFailedReadRetry()
+    this.#lifetime.clearUnthrownFailure()
     for (const page of this.#pages.values()) {
       if (page.failure) {
         page.failure = undefined
@@ -375,10 +364,9 @@ export class WindowQueryRef<
   retryColdStart(rangeInput: WindowRange): boolean {
     const range = normalizeRange(rangeInput)
     const key = rangeKey(range)
-    if (this.getSnapshot(range).status !== 'error' || !this.#consumeFailedReadRetry(key)) {
+    if (this.getSnapshot(range).status !== 'error' || !this.#lifetime.consumeFailedReadRetry(key)) {
       return false
     }
-    this.#lifetime.releaseRead(key)
     for (const start of this.#pager.requiredStarts(range, this.#pagerView)) {
       const page = this.#pages.get(start)
       if (!page) continue
@@ -402,7 +390,23 @@ export class WindowQueryRef<
     const range = normalizeRange(rangeInput)
     const key = rangeKey(range)
     if (this.getSnapshot(range).status === 'error') {
-      this.#failedReadObserved(key, range)
+      const meta: WindowColdRead = { range, staleTime: this.#defaultStaleTime }
+      this.#lifetime.observeFailure(key, meta, {
+        stillFailed: () => this.getSnapshot(range).status === 'error',
+        onHeld: () => {
+          this.#lifetime.releaseRead(key)
+          this.#scheduleSync()
+        },
+        onUnowned: () => {
+          this.#releaseColdRead(key)
+          // If another cold read keeps this ref alive, arm retry so a boundary retry
+          // on this range refetches in place instead of re-throwing the stale error.
+          if (this.#lifetime.reads.size > 0) {
+            this.#lifetime.armFailedReadRetry(key, meta)
+            this.#scheduleSync()
+          }
+        },
+      })
       return
     }
     this.#releaseColdRead(key)
@@ -410,15 +414,18 @@ export class WindowQueryRef<
 
   /** @internal Protect uncommitted reads before budget-driven eviction. */
   retainRenderRead(onExpire: () => void): void {
-    if (this.#lifetime.owners.size === 0) {
-      this.#renderRead.retain(() => this.#handleLeaseExpired(onExpire))
-    }
+    this.#lifetime.retainRenderRead(() =>
+      this.#lifetime.handleLeaseExpired(
+        () => this.#hasOnlyFailedColdReads(),
+        () => this.#cleanup(),
+        onExpire,
+      ),
+    )
   }
 
   /** @internal Evicts an abandoned render-phase read under Figbird cache pressure. */
   canEvictAbandonedRead(): boolean {
-    if (this.#lifetime.owners.size > 0 || this.#renderRead.active) return false
-    return !this.#hasPendingColdReads()
+    return this.#lifetime.canEvict()
   }
 
   evictAbandonedRead(): boolean {
@@ -434,13 +441,13 @@ export class WindowQueryRef<
   }
 
   #startColdRead(key: string, range: WindowRange, staleTime: number): Promise<void> {
-    this.#failedReadRetries.delete(key)
-    this.#unthrownFailures.delete(key)
+    this.#lifetime.clearFailedReadRetry(key)
+    this.#lifetime.clearUnthrownFailure(key)
     return this.#lifetime.read(key, { range, staleTime }, () => {
       if (this.#pages.size === 0) {
-        const unowned = this.#lifetime.owners.size === 0
+        const unowned = !this.#lifetime.owned
         if (unowned) this.#hasUnclaimedColdRead = true
-        this.#renderRead.started(unowned, staleTime, this.#host.queryStore.fetchRevision)
+        this.#lifetime.startRenderRead(unowned, staleTime, this.#host.queryStore.fetchRevision)
       }
       this.#syncPages()
       this.#settleColdReads()
@@ -666,13 +673,13 @@ export class WindowQueryRef<
       if (state.status === 'loading') continue
       this.#lifetime.settle(key, read.value, state.status === 'error' ? state.error : null)
       if (state.status === 'error') {
-        this.#unthrownFailures.set(key, this.#host.queryStore.boundaryFailures.mark())
+        this.#lifetime.markUnthrownFailure(key)
       }
       settled = true
     }
     if (settled) {
-      if (this.#lifetime.owners.size === 0) {
-        this.#renderRead.settled(this.#hasOnlyFailedColdReads())
+      if (!this.#lifetime.owned) {
+        this.#lifetime.settledRenderRead(this.#hasOnlyFailedColdReads())
       }
       // Settled render-phase reads stay warm independently of maxPages so
       // concurrent Suspense retries cannot evict one another. The separate cap
@@ -685,7 +692,7 @@ export class WindowQueryRef<
   #syncPageFreshness(force = false, fetchedAfter?: number): void {
     // Do not downgrade page staleTime when the last owner just left before cleanup,
     // even if a leftover settled cold read is still in #lifetime.reads.
-    if (this.#lifetime.owners.size === 0 && !this.#hasPendingColdReads()) return
+    if (!this.#lifetime.owned && !this.#lifetime.hasPendingReads) return
     const staleTime = this.#effectiveStaleTime()
     let clearedFailure = false
     let refetchedError = false
@@ -744,83 +751,18 @@ export class WindowQueryRef<
     return false
   }
 
-  #hasPendingColdReads(): boolean {
-    for (const read of this.#lifetime.reads.values()) {
-      if (read.status === 'pending') return true
-    }
-    return false
-  }
-
   #hasOnlyFailedColdReads(): boolean {
-    if (this.#lifetime.reads.size === 0 || this.#hasPendingColdReads()) return false
+    if (this.#lifetime.reads.size === 0 || this.#lifetime.hasPendingReads) return false
     for (const read of this.#lifetime.reads.values()) {
       if (this.getSnapshot(read.value.range).status !== 'error') return false
     }
     return true
   }
 
-  #failedReadObserved(key: string, range: WindowRange): void {
-    if (this.#unthrownFailures.delete(key)) this.#host.queryStore.boundaryFailures.thrown()
-    if (this.#lifetime.owners.size > 0) {
-      this.#armFailedReadRetry(key, range)
-      this.#lifetime.releaseRead(key)
-      this.#scheduleSync()
-      return
-    }
-    // A reader in the same commit subscribes after this render, so look again after it.
-    queueMicrotask(() => {
-      if (this.getSnapshot(range).status !== 'error') return
-      if (this.#lifetime.owners.size > 0) {
-        this.#armFailedReadRetry(key, range)
-        this.#lifetime.releaseRead(key)
-        this.#scheduleSync()
-      } else {
-        this.#releaseColdRead(key)
-        // If another cold read keeps this ref alive, arm retry so a boundary retry
-        // on this range refetches in place instead of re-throwing the stale error.
-        if (this.#lifetime.reads.size > 0) {
-          this.#armFailedReadRetry(key, range)
-          this.#scheduleSync()
-        }
-      }
-    })
-  }
-
-  #armFailedReadRetry(key: string, range: WindowRange): void {
-    const prev = this.#failedReadRetries.get(key)
-    const generation = (prev?.generation ?? 0) + 1
-    this.#failedReadRetries.set(key, { range, armed: false, generation })
-    queueMicrotask(() => {
-      const current = this.#failedReadRetries.get(key)
-      if (current && current.generation === generation) current.armed = true
-    })
-  }
-
-  #consumeFailedReadRetry(key: string): boolean {
-    const mark = this.#unthrownFailures.get(key)
-    const superseded =
-      mark !== undefined && this.#host.queryStore.boundaryFailures.caughtSince(mark)
-    if (!this.#failedReadRetries.get(key)?.armed && !superseded) return false
-    this.#failedReadRetries.delete(key)
-    this.#unthrownFailures.delete(key)
-    return true
-  }
-
   #pruneRecoveredFailedReadRetries(): void {
-    if (this.#failedReadRetries.size === 0) return
-    for (const [key, entry] of this.#failedReadRetries) {
-      if (this.getSnapshot(entry.range).status !== 'error') {
-        this.#failedReadRetries.delete(key)
-      }
-    }
-  }
-
-  #handleLeaseExpired(fallback: () => void): void {
-    if (this.#lifetime.owners.size === 0 && this.#hasOnlyFailedColdReads()) {
-      this.#cleanup()
-      return
-    }
-    fallback()
+    this.#lifetime.pruneRecoveredFailedReadRetries(
+      (_key, value) => this.getSnapshot(value.range).status === 'error',
+    )
   }
 
   #touchPage(start: number): void {
@@ -876,10 +818,14 @@ export class WindowQueryRef<
       () => {
         const unmounted = this.#cleanupFromOwnerUnmount
         this.#cleanupFromOwnerUnmount = false
-        if (this.#hasPendingColdReads()) {
+        if (this.#lifetime.hasPendingReads) {
           this.#hasUnclaimedColdRead = true
-          this.#renderRead.handoffToAwaitingRender(() =>
-            this.#handleLeaseExpired(() => this.#onLeaseExpired?.()),
+          this.#lifetime.handoffToAwaitingRender(() =>
+            this.#lifetime.handleLeaseExpired(
+              () => this.#hasOnlyFailedColdReads(),
+              () => this.#cleanup(),
+              () => this.#onLeaseExpired?.(),
+            ),
           )
           return false
         }
@@ -911,11 +857,8 @@ export class WindowQueryRef<
     this.#data = EMPTY_DATA
     this.#total = undefined
     this.#snapshotCache.clear()
-    this.#failedReadRetries.clear()
-    this.#unthrownFailures.clear()
     this.#hasUnclaimedColdRead = false
     this.#cleanupFromOwnerUnmount = false
-    this.#renderRead.reset()
     this.#lifetime.reset()
     this.#onEvict?.()
   }
