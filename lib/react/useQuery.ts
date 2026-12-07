@@ -142,9 +142,10 @@ export interface UseQueryOptions {
   skip?: boolean
   /**
    * Freshness tolerance in ms: if the query's data is younger than this on mount, the
-   * background SWR revalidation is skipped. `0` (default) revalidates on every mount;
-   * `Infinity` is cache-first. Not part of query identity — readers with different
-   * tolerances share the cache entry, and the most demanding one keeps it freshest.
+   * background SWR revalidation is skipped. Defaults to the instance's `staleTime` (five
+   * minutes unless configured); `0` revalidates on every mount and `Infinity` is
+   * cache-first. Not part of query identity — readers with different tolerances share the
+   * cache entry, and the most demanding one keeps it freshest.
    */
   staleTime?: number
 }

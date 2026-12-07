@@ -10,7 +10,7 @@
  * ```tsx
  * function Dashboard() {
  *   const [people, announcements] = useQueries([
- *     q.people.find(),
+ *     q.people.all(),
  *     q.announcements.orderBy('createdAt', 'desc').limit(5),
  *   ])
  *   return <Overview people={people} announcements={announcements} />

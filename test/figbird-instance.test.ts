@@ -6,6 +6,7 @@ import { Figbird } from '../lib/core/figbird'
 import { MAX_FETCH_JOURNAL_EVENTS } from '../lib/core/fetchRebase'
 import { MAX_RETAINED_UNREFERENCED_ENTITIES } from '../lib/core/queryStore'
 import { createSchema, service } from '../lib/core/schema'
+import { systemClock, type Clock } from '../lib/core/clock'
 import { sameValue } from '../lib/core/valueEquality'
 import type { FindResult } from '../lib/testing'
 import { mockFeathers } from './helpers'
@@ -919,4 +920,56 @@ test('FeathersAdapter reports initial Socket.IO v4 connect_error even when socke
     { kind: 'connection:error', phase: 'connect', error: 'initial handshake failed' },
     { kind: 'connection:reconnect-failed', error: 'reconnect attempt failed' },
   ])
+})
+
+test('timers gating an awaited result keep a Node process alive', async t => {
+  const RETRY_DELAY = 3
+  const BATCH_INTERVAL = 7
+  const unreferenced = new Set<number>()
+  const clock: Clock = {
+    now: systemClock.now,
+    setTimeout(callback, delay) {
+      const timer = systemClock.setTimeout(callback, delay)
+      return {
+        cancel: timer.cancel,
+        unref() {
+          unreferenced.add(delay)
+          timer.unref()
+        },
+      }
+    },
+  }
+  const feathers = mockFeathers({ notes: { data: { 1: { id: 1, content: 'hello' } } } })
+  const notes = feathers.service('notes')
+  const find = notes.find.bind(notes)
+  let failures = 1
+  notes.find = params => {
+    if (failures-- > 0)
+      return Promise.reject(Object.assign(new Error('unavailable'), { code: 503 }))
+    return find(params)
+  }
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+    clock,
+    retry: 1,
+    retryDelay: RETRY_DELAY,
+    eventBatchInterval: BATCH_INTERVAL,
+  })
+  t.teardown(() => figbird.dispose())
+
+  const ref = figbird.query(figbird.q.notes.all())
+  const merged = new Promise<void>(resolve => {
+    t.teardown(
+      ref.subscribe(state => {
+        if (state.data?.length === 2) resolve()
+      }),
+    )
+  })
+  await ref.suspensePromise()
+  notes.emit('created', { id: 2, content: 'realtime' })
+  await merged
+
+  t.false(unreferenced.has(RETRY_DELAY), 'the retry backoff timer stays referenced')
+  t.false(unreferenced.has(BATCH_INTERVAL), 'the realtime batch timer stays referenced')
 })

@@ -98,8 +98,15 @@ export function maintainWindow(
 
   if (!hasItem) {
     if (!matches) {
+      if (!wasMember) {
+        // An uncached patch carries no previous values, so the row may have just left
+        // the result set from before an offset window, shifting the page.
+        if (previousItem == null && type !== 'created' && type !== 'removed' && skip > 0) {
+          return { type: 'refetch' }
+        }
+        return { type: 'noop' }
+      }
       // Invisible before and after — only the result-set total can be affected.
-      if (!wasMember) return { type: 'noop' }
       // On an underfilled first page every matching row is already visible, so an
       // invisible removed row is already absent from our count (e.g. a realtime echo).
       if (skip === 0 && !full) return { type: 'noop' }

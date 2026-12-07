@@ -848,3 +848,54 @@ test('cursor pagination: rejects a response that cannot continue safely', async 
     message: /no endCursor/,
   })
 })
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+
+test('cursor paginate: loadMore after a refetch fetches the page again instead of reusing its old copy', async t => {
+  const initialRows = makeRows(6).map(row => ({ ...row, title: `Item ${row.id}` }))
+  const { figbird, calls, replaceRows } = createCursorApp(initialRows)
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  const titles = () => (ref.getSnapshot().data ?? []).map(item => item.title)
+  await settle()
+  ref.loadMore()
+  await settle()
+  t.is(titles().length, 6)
+
+  replaceRows(initialRows.map(row => (row.id === 5 ? { ...row, title: 'Renamed' } : row)))
+  ref.refetch()
+  await settle()
+  t.is(titles().length, 3)
+
+  const callsBeforeLoadMore = calls.length
+  ref.loadMore()
+  await settle()
+  t.is(calls.length, callsBeforeLoadMore + 1)
+  t.deepEqual(titles().slice(3), ['Item 4', 'Renamed', 'Item 6'])
+})
+
+test('cursor paginate: a visible patch during a page refetch survives the older response', async t => {
+  const initialRows = makeRows(6).map(row => ({ ...row, title: `Item ${row.id}` }))
+  const { figbird, replaceRows, holdNextCursor, emit, emitReconnect } = createCursorApp(initialRows)
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  await settle()
+  ref.loadMore()
+  await settle()
+
+  // The rebuild's second page reads its rows, then the response is held in flight.
+  const release = holdNextCursor('cursor:3')
+  emitReconnect()
+  await settle()
+  const renamed = { ...initialRows[4]!, title: 'Renamed' }
+  replaceRows(initialRows.map(row => (row.id === renamed.id ? renamed : row)))
+  emit('patched', renamed)
+  await settle()
+  release()
+  await settle()
+
+  t.false(ref.getSnapshot().isFetching)
+  t.is(ref.getSnapshot().data?.[4]?.title, 'Renamed')
+})

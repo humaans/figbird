@@ -69,6 +69,7 @@ import {
 } from './queryTypes.js'
 import { defaultRetryDelay } from './retryDelay.js'
 import { normalizeError } from './errors.js'
+import { BoundaryFailures } from './renderReadLease.js'
 import { isWithinStaleTime } from './staleTime.js'
 import { compareValues, type ValueComparator } from './sort.js'
 
@@ -516,9 +517,17 @@ export class QueryStore<
     return { ...stats, history: [...stats.history] }
   }
 
+  /** @internal Shared by every Suspense-readable query of this instance. */
+  readonly boundaryFailures = new BoundaryFailures()
+
   /** @internal Checkpoint for distinguishing this render's fetches from cached results. */
   get fetchRevision(): number {
     return this.#fetchRevision
+  }
+
+  /** @internal Position of a query's last committed fetch among all fetches; 0 before the first. */
+  getFetchedRevision(queryId: string): number {
+    return this.#executions.get(queryId)?.fetchedRevision ?? 0
   }
 
   getQueryGeneration(queryId: string): number | undefined {
@@ -1335,7 +1344,6 @@ export class QueryStore<
           this.#eventBatchProcessingTimer = null
           this.#processQueuedEvents()
         }, this.#eventBatchInterval)
-        this.#eventBatchProcessingTimer.unref()
       } else {
         // batching is disabled, process each event immediately
         this.#processQueuedEvents()

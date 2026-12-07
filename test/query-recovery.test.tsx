@@ -532,3 +532,52 @@ it('parallel recovery preserves the freshness policy of cached siblings', async 
     d.unmount()
   }
 })
+
+it('ErrorBoundary retry: one reset refetches every failed sibling query', async t => {
+  for (const kind of ['entity', 'custom']) {
+    const { App, figbird, adapter } = app()
+    t.teardown(() => figbird.dispose())
+    let calls = 0
+    let online = false
+    installTransport(adapter, async () => {
+      calls++
+      if (!online) throw new Error('offline')
+      return { id: 1, status: 'recovered' }
+    })
+    let reset = () => {}
+    function Row({ id }: { id: number }) {
+      const builder = kind === 'entity' ? q.jobs.get(id) : q.jobs.getCheck({ id })
+      return <div className='row'>{useQuery(builder)?.status}</div>
+    }
+    function Screen() {
+      const [attempt, setAttempt] = useState(0)
+      reset = () => setAttempt(current => current + 1)
+      return (
+        <Boundary key={attempt}>
+          <Suspense fallback={<div className='waiting'>Waiting</div>}>
+            <Row id={1} />
+            <Row id={2} />
+            <Row id={3} />
+          </Suspense>
+        </Boundary>
+      )
+    }
+    const d = dom({ onCaughtError: () => {} })
+    d.render(
+      <App>
+        <Screen />
+      </App>,
+    )
+    await d.flush()
+    t.is(d.$('[data-failed]')?.textContent, 'offline')
+    t.is(calls, 3)
+
+    online = true
+    await d.flush(() => reset())
+    await d.flush()
+    t.is(d.$('[data-failed]'), null, `${kind}: one reset recovers every sibling`)
+    t.is(d.$all('.row').length, 3)
+    t.is(calls, 6)
+    d.unmount()
+  }
+})

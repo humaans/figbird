@@ -83,6 +83,30 @@ const cases: {
     expected: { type: 'refetch' },
   },
   {
+    name: 'refetches an uncached row patched out of the filter at an offset window',
+    state: offsetPage,
+    change: {
+      type: 'patched',
+      item: { ...one, active: false },
+      previousItem: null,
+      itemId: '1',
+      hasItem: false,
+    },
+    expected: { type: 'refetch' },
+  },
+  {
+    name: 'ignores an uncached non-matching patch on a first page',
+    state: firstPage,
+    change: {
+      type: 'patched',
+      item: { ...three, active: false },
+      previousItem: null,
+      itemId: '3',
+      hasItem: false,
+    },
+    expected: { type: 'noop' },
+  },
+  {
     name: 'refetches a visible row moving before an offset window',
     state: offsetPage,
     change: { type: 'patched', item: moved, previousItem: three, itemId: '3', hasItem: true },

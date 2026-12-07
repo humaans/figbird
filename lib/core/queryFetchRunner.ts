@@ -190,7 +190,6 @@ export class QueryFetchRunner<
             resolve()
           }
           const timer = this.#host.clock.setTimeout(cancel, delay)
-          timer.unref()
           execution.cancelRetry = cancel
         })
 

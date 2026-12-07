@@ -257,7 +257,16 @@ export class PagedQueryRoot<
       this.#cursorReconnectUnsub = this.#pageRefs[0]?.registerReconnectReconciliation() ?? null
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
         if (cursorRealtime.canKeepPrefix(event)) {
+          // A page refetch already in flight may have read its rows before this event,
+          // and its response replaces the page, so fetch again once it lands.
+          const refetching =
+            !(event.mode === 'server' && event.source === 'fetch') &&
+            this.#pageRefs.some(pageRef => {
+              const state = pageRef.getSnapshot()
+              return state?.status === 'success' && state.isFetching
+            })
           for (const pageRef of this.#pageRefs) pageRef.applyVisibleEvent(event)
+          if (refetching) this.#pageRefs[0]?.reconcile()
         } else if (event.mode === 'server') {
           this.#pageRefs[0]?.reconcile()
         }
@@ -275,6 +284,11 @@ export class PagedQueryRoot<
     graph?: QueryGraphRef,
   ): void {
     const queryRef = this.#makePageRef(pageIndex, after)
+    // A retained follow-up page continues the chain only if it was fetched after the
+    // page it follows; an older copy predates whatever refetched its predecessor.
+    const previousPage = this.#pageRefs.at(-1)
+    const continuesChain =
+      !previousPage || queryRef.fetchedRevision() > previousPage.fetchedRevision()
     this.#pageRefs.push(queryRef)
     let pendingSettle = settle
     const reconcile = this.#reconcile
@@ -345,7 +359,10 @@ export class PagedQueryRoot<
         onState(state)
         this.#onChange()
       },
-      { staleTime: reconcile.phase === 'running' ? 0 : this.#staleTime, graph },
+      {
+        staleTime: reconcile.phase === 'running' || !continuesChain ? 0 : this.#staleTime,
+        graph,
+      },
     )
     this.#pageUnsubs.push(unsub)
     onState(queryRef.getSnapshot())

@@ -583,6 +583,7 @@ export class Figbird<
       const serviceName = resolveServicePath(this.schema, builder.serviceName)
       ref = new CustomQueryRef(key, serviceName, builder.method, builder.args, this.#staleTime, {
         clock: this.clock,
+        boundaryFailures: this.queryStore.boundaryFailures,
         assertActive: () => this.queryStore.assertActive(),
         fetch: () => this.queryStore.read(serviceName, builder.method, builder.dispatchArgs(), key),
         isRetryable: error => this.adapter.isRetryableError?.(error) ?? true,
