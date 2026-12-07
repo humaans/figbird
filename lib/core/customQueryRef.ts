@@ -1,4 +1,5 @@
 import { sameValue } from './valueEquality.js'
+import type { BoundaryFailures } from './renderReadLease.js'
 import type { Clock, ClockTimer } from './clock.js'
 import { normalizeError } from './errors.js'
 import type { InspectedQuery } from './figbird.js'
@@ -10,6 +11,7 @@ import type { RetryDelay } from './queryStore.js'
 
 interface CustomQueryHost<T> {
   clock: Clock
+  boundaryFailures: BoundaryFailures
   assertActive(): void
   fetch(): Promise<T>
   isRetryable(error: Error): boolean
@@ -60,7 +62,7 @@ export class CustomQueryRef<T> {
     this.#method = method
     this.#args = args
     this.#host = host
-    this.#lifetime = new RelationalQueryLifetime(host.clock, staleTime)
+    this.#lifetime = new RelationalQueryLifetime(host.clock, staleTime, host.boundaryFailures)
   }
 
   get serviceName(): string {
@@ -359,7 +361,6 @@ export class CustomQueryRef<T> {
           }
           void this.#attempt(next)
         }, delay)
-        this.#retryTimer.unref()
         this.#host.onChange()
         return
       }

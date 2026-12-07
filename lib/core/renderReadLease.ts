@@ -11,6 +11,35 @@ export const RENDER_READ_LEASE_MS = 5 * 60_000
  */
 export const COLD_START_ADOPTION_MS = 30_000
 
+/**
+ * Cold failures Suspense readers have thrown to error boundaries, across one instance.
+ *
+ * A boundary unwinds at the first failure thrown, so sibling queries that failed in the
+ * same outage are never rendered and keep their error. Once a boundary has caught a
+ * failure, any failure older than that catch is retried by its next render instead of
+ * thrown: a boundary reset then refetches every failed sibling, not one per reset.
+ */
+export class BoundaryFailures {
+  #thrown = 0
+
+  /** Where a failure nobody has thrown yet stands among the thrown ones. */
+  mark(): number {
+    return this.#thrown
+  }
+
+  /** Counted after this render pass, so readers in the same pass still throw theirs. */
+  thrown(): void {
+    queueMicrotask(() => {
+      this.#thrown++
+    })
+  }
+
+  /** A boundary caught a failure after the marked one happened. */
+  caughtSince(mark: number): boolean {
+    return this.#thrown > mark
+  }
+}
+
 /** What the first owner of a render's read should do about freshness. */
 export type RenderReadClaim =
   | { kind: 'adopt' }

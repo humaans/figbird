@@ -10,8 +10,9 @@
   fields refetch on realtime updates for that record instead of matching those params locally.
 - Fix Suspense and ErrorBoundary recovery edge cases across `useQuery`, `useQueries`, and
   `useWindowQuery`: large Suspense trees commit cleanly, ErrorBoundary retries recover even when
-  another reader or `prepare()` holds the failed query, and warm reads honor `staleTime`
-  without redundant refetches.
+  another reader or `prepare()` holds the failed query, one boundary reset refetches every
+  sibling query that failed with it, and warm reads honor `staleTime` without redundant
+  refetches.
 - Add `connectionEvents` to `FeathersAdapter` to customize or wrap transport connection detection
   (for example, waiting for an authenticated socket event before refetching on reconnect).
 - Improve Feathers client typing: `@feathersjs/feathers` v4/v5 clients (including partial-CRUD
@@ -22,6 +23,11 @@
 - Add `devtools: false` to `new Figbird(...)` to opt out of browser DevTools integration.
 - Fix cursor-paginated lists and windows refetching unnecessarily on `loadMore()` or failing to
   load new rows after starting empty.
+- Fix `.paginate()` lists: `loadMore()` no longer shows an outdated copy of a page after the
+  list was refetched or rebuilt, and a realtime update arriving during a cursor list's refetch
+  is no longer lost.
+- Offset windows and `.skip()` finds now refetch when a row they have not loaded may have left
+  their filter, instead of keeping shifted rows.
 - Improve TypeScript ergonomics: match scalar values against array fields in `.where()`, support
   multi-row `patch(null, ...)` / `remove(null, ...)` on `useFeathers()`, avoid widening `data`
   with non-`skip` options, and preserve related types on items with index signatures.
@@ -35,6 +41,10 @@
   when event batching is enabled.
 - **Type change:** Services without declared custom `methods` now resolve `ServiceMethods` to
   `Record<never, never>` instead of `Record<string, never>`, tightening property checks on `m`.
+- **Type change:** Services that do not declare `create`, `update`, or `patch` payload types now
+  get the documented defaults (`Partial<Item>`, `Item`, `Partial<Item>`) instead of `unknown`,
+  so writes with fields missing from the item type no longer compile. Declare the payload type
+  on the service to allow them.
 
 ## 0.24.2
 

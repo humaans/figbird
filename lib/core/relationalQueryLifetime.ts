@@ -1,4 +1,4 @@
-import { RenderRead } from './renderReadLease.js'
+import { RenderRead, type BoundaryFailures } from './renderReadLease.js'
 import type { Clock, ClockTimer } from './clock.js'
 import { QueryLifetime } from './queryLifetime.js'
 import { isWithinStaleTime, validateStaleTime } from './staleTime.js'
@@ -51,10 +51,14 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
   #failedReadRetryGeneration = 0
   #coldReadGroup: ColdReadGroup = { observed: false }
   readonly #renderRead: RenderRead
+  readonly #boundaryFailures: BoundaryFailures
+  // Set while the root read's failure has not been thrown to a boundary.
+  #unthrownFailure: number | null = null
 
-  constructor(clock: Clock, defaultStaleTime: number) {
+  constructor(clock: Clock, defaultStaleTime: number, boundaryFailures: BoundaryFailures) {
     super()
     this.#clock = clock
+    this.#boundaryFailures = boundaryFailures
     this.#renderRead = new RenderRead(clock)
     this.#defaultStaleTime = defaultStaleTime
   }
@@ -151,6 +155,10 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
    */
   observeColdFailure(observed: boolean, stillFailed: () => boolean, abandon: () => void): void {
     if (observed) {
+      if (this.#unthrownFailure !== null) {
+        this.#unthrownFailure = null
+        this.#boundaryFailures.thrown()
+      }
       this.#coldReadGroup.observed = true
       this.#failedReadObserved(stillFailed, abandon)
     } else if (this.#coldReadGroup.observed) {
@@ -196,7 +204,10 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
   }
 
   consumeFailedReadRetry(): boolean {
-    if (!this.#failedReadRetryArmed) return false
+    const superseded =
+      this.#unthrownFailure !== null && this.#boundaryFailures.caughtSince(this.#unthrownFailure)
+    if (!this.#failedReadRetryArmed && !superseded) return false
+    this.#unthrownFailure = null
     this.clearFailedReadRetry()
     this.releaseRead('root')
     return true
@@ -215,11 +226,13 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
   settleSuspense(error: Error | null): boolean {
     const wasPending = this.reads.get('root')?.status === 'pending'
     this.settle('root', null, error)
+    this.#unthrownFailure = error ? this.#boundaryFailures.mark() : null
     if (wasPending && !this.owned) this.#renderRead.settled()
     return wasPending
   }
 
   override reset(): void {
+    this.#unthrownFailure = null
     this.clearFailedReadRetry()
     this.#renderRead.reset()
     if (this.#preparedAdoption.kind === 'wave') {

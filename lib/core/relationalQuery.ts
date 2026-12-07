@@ -1,5 +1,6 @@
 import type { Clock } from './clock.js'
 import { RelationalQueryLifetime, type ColdReadGroup } from './relationalQueryLifetime.js'
+import type { BoundaryFailures } from './renderReadLease.js'
 import { compileRelations, type RelationPlan } from './relationPlan.js'
 import { RelationTree } from './relationTree.js'
 import {
@@ -67,6 +68,7 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
   queryStore: RelationalFilterInvalidationStore & {
     isObservabilityActive(): boolean
     readonly fetchRevision: number
+    readonly boundaryFailures: BoundaryFailures
     /** The instance's value comparator, shared with every store-side sort. */
     readonly compare: ValueComparator
   }
@@ -234,7 +236,11 @@ export class RelationalQueryRef<
     this.#onLeaseExpired = options?.onLeaseExpired ?? null
     this.#onEvict = onEvict ?? null
     this.#defaultStaleTime = options?.defaultStaleTime ?? 0
-    this.#lifetime = new RelationalQueryLifetime(host.clock, this.#defaultStaleTime)
+    this.#lifetime = new RelationalQueryLifetime(
+      host.clock,
+      this.#defaultStaleTime,
+      host.queryStore.boundaryFailures,
+    )
     this.#rootOverride = options?.root ?? null
     this.#relations = new RelationTree<TMeta>({
       rootService: ast.service,

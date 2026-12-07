@@ -257,7 +257,20 @@ export class PagedQueryRoot<
       this.#cursorReconnectUnsub = this.#pageRefs[0]?.registerReconnectReconciliation() ?? null
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
         if (cursorRealtime.canKeepPrefix(event)) {
-          for (const pageRef of this.#pageRefs) pageRef.applyVisibleEvent(event)
+          // A page refetch already in flight may have read its rows before this event,
+          // and its response replaces the page, so fetch again once it lands. Only a
+          // page the event changed is at risk; other patches leave the chain alone.
+          let overwritten = false
+          for (const pageRef of this.#pageRefs) {
+            const state = pageRef.getSnapshot()
+            const rows = pageRef.getRows()
+            pageRef.applyVisibleEvent(event)
+            overwritten ||=
+              state?.status === 'success' && state.isFetching && pageRef.getRows() !== rows
+          }
+          if (overwritten && !(event.mode === 'server' && event.source === 'fetch')) {
+            this.#pageRefs[0]?.reconcile()
+          }
         } else if (event.mode === 'server') {
           this.#pageRefs[0]?.reconcile()
         }
@@ -275,14 +288,24 @@ export class PagedQueryRoot<
     graph?: QueryGraphRef,
   ): void {
     const queryRef = this.#makePageRef(pageIndex, after)
+    // A retained follow-up page continues the chain only if it was fetched after the
+    // page it follows; an older copy predates whatever refetched its predecessor.
+    const previousPage = this.#pageRefs.at(-1)
+    const continuesChain =
+      !previousPage || queryRef.fetchedRevision() > previousPage.fetchedRevision()
     this.#pageRefs.push(queryRef)
     let pendingSettle = settle
     const reconcile = this.#reconcile
-    let refetchAfterCurrent = Boolean(
-      reconcile.phase === 'running' &&
-      reconcile.previousQueryIds.has(queryRef.details().queryId) &&
-      queryRef.getSnapshot()?.isFetching,
-    )
+    // A request already in flight for this page was not started by this chain: a
+    // rebuild reuses the old chain's query ids, and loadMore() can meet a page that
+    // was dropped mid-fetch, before its predecessor was fetched again.
+    let refetchAfterCurrent =
+      reconcile.phase === 'running'
+        ? Boolean(
+            reconcile.previousQueryIds.has(queryRef.details().queryId) &&
+            queryRef.getSnapshot()?.isFetching,
+          )
+        : previousPage !== undefined && queryRef.hasRequestInFlight()
 
     const onState = (state: ReturnType<(typeof queryRef)['getSnapshot']>): void => {
       if (
@@ -345,7 +368,10 @@ export class PagedQueryRoot<
         onState(state)
         this.#onChange()
       },
-      { staleTime: reconcile.phase === 'running' ? 0 : this.#staleTime, graph },
+      {
+        staleTime: reconcile.phase === 'running' || !continuesChain ? 0 : this.#staleTime,
+        graph,
+      },
     )
     this.#pageUnsubs.push(unsub)
     onState(queryRef.getSnapshot())

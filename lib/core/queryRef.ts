@@ -18,6 +18,8 @@ type QueryRefStore<TMeta extends Record<string, unknown>> = Pick<
   | 'ensureFresh'
   | 'getQueryState'
   | 'getQueryRows'
+  | 'getFetchedRevision'
+  | 'hasRequestInFlight'
   | 'refetch'
   | 'reconcile'
   | 'applyVisibleEvent'
@@ -120,6 +122,18 @@ export class QueryRef<
   getPage(): QueryPage {
     this.#queryStore.materialize(this)
     return this.#queryStore.getQueryPage(this.#queryId)
+  }
+
+  /** Orders this query's last committed fetch against other queries' fetches. @internal */
+  fetchedRevision(): number {
+    this.#queryStore.materialize(this)
+    return this.#queryStore.getFetchedRevision(this.#queryId)
+  }
+
+  /** A request for this query is already out. @internal */
+  hasRequestInFlight(): boolean {
+    this.#queryStore.materialize(this)
+    return this.#queryStore.hasRequestInFlight(this.#queryId)
   }
 
   /** Triggers a refetch for this query. */

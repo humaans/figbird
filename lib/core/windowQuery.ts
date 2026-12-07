@@ -164,6 +164,8 @@ export class WindowQueryRef<
   >()
   readonly #renderRead: RenderRead
   #failedReadRetries = new Map<string, FailedReadRetry>()
+  // Cold reads whose failure has not been thrown to a boundary, by range key.
+  #unthrownFailures = new Map<string, number>()
   #syncScheduled = false
   #notifyScheduled = false
   #hasUnclaimedColdRead = false
@@ -338,6 +340,7 @@ export class WindowQueryRef<
 
   refetch(): void {
     this.#failedReadRetries.clear()
+    this.#unthrownFailures.clear()
     for (const page of this.#pages.values()) {
       if (page.failure) {
         page.failure = undefined
@@ -427,6 +430,7 @@ export class WindowQueryRef<
 
   #startColdRead(key: string, range: WindowRange, staleTime: number): Promise<void> {
     this.#failedReadRetries.delete(key)
+    this.#unthrownFailures.delete(key)
     return this.#lifetime.read(key, { range, staleTime }, () => {
       if (this.#pages.size === 0) {
         const unowned = this.#lifetime.owners.size === 0
@@ -656,6 +660,9 @@ export class WindowQueryRef<
       const state = this.getSnapshot(read.value.range)
       if (state.status === 'loading') continue
       this.#lifetime.settle(key, read.value, state.status === 'error' ? state.error : null)
+      if (state.status === 'error') {
+        this.#unthrownFailures.set(key, this.#host.queryStore.boundaryFailures.mark())
+      }
       settled = true
     }
     if (settled) {
@@ -729,6 +736,7 @@ export class WindowQueryRef<
   }
 
   #failedReadObserved(key: string, range: WindowRange): void {
+    if (this.#unthrownFailures.delete(key)) this.#host.queryStore.boundaryFailures.thrown()
     if (this.#lifetime.owners.size > 0) {
       this.#armFailedReadRetry(key, range)
       this.#lifetime.releaseRead(key)
@@ -765,9 +773,12 @@ export class WindowQueryRef<
   }
 
   #consumeFailedReadRetry(key: string): boolean {
-    const entry = this.#failedReadRetries.get(key)
-    if (!entry?.armed) return false
+    const mark = this.#unthrownFailures.get(key)
+    const superseded =
+      mark !== undefined && this.#host.queryStore.boundaryFailures.caughtSince(mark)
+    if (!this.#failedReadRetries.get(key)?.armed && !superseded) return false
     this.#failedReadRetries.delete(key)
+    this.#unthrownFailures.delete(key)
     return true
   }
 
@@ -874,6 +885,7 @@ export class WindowQueryRef<
     this.#total = undefined
     this.#snapshotCache.clear()
     this.#failedReadRetries.clear()
+    this.#unthrownFailures.clear()
     this.#hasUnclaimedColdRead = false
     this.#renderRead.reset()
     this.#lifetime.reset()
