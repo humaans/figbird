@@ -78,10 +78,11 @@ export function maintainWindow(
   const matches = type !== 'removed' && match(item)
   const last = rows.length > 0 ? rows[rows.length - 1] : undefined
   // Is an invisible member provably past the window? At skip 0 everything before
-  // the window is visible, so invisible ⇒ beyond; at an offset we need the
-  // comparator to prove it sorts after the last visible row.
+  // the window is visible, so invisible ⇒ beyond only when the page is full (on an
+  // underfilled first page every matching row is already visible); at an offset we
+  // need the comparator to prove it sorts after the last visible row.
   const beyondWindow = (x: unknown) =>
-    skip === 0 ? true : cmp !== undefined && last !== undefined && cmp(x, last) > 0
+    skip === 0 ? full : cmp !== undefined && last !== undefined && cmp(x, last) > 0
   // Prior result-set membership: judged by the cached previous entity when there is
   // one; a removed event carries the full removed record, which serves the same
   // purpose when the row was never cached (it lived beyond the window).
@@ -95,6 +96,9 @@ export function maintainWindow(
     if (!matches) {
       // Invisible before and after — only the result-set total can be affected.
       if (!wasMember) return { type: 'noop' }
+      // On an underfilled first page every matching row is already visible, so an
+      // invisible removed row is already absent from our count (e.g. a realtime echo).
+      if (skip === 0 && !full) return { type: 'noop' }
       if (beyondWindow(previousItem ?? item)) {
         return {
           type: 'update',
@@ -106,11 +110,21 @@ export function maintainWindow(
       return { type: 'refetch' }
     }
 
-    // The item belongs to the result set now. A created item is certainly new; a
-    // cached non-matching previous certainly entered; an uncached patch at an
-    // offset window may have come from anywhere, including an earlier page.
+    // When a `created` event arrives for an off-page row already in the entity cache,
+    // local state cannot distinguish a duplicate realtime echo from a row cached by
+    // another query before this window knew about it — reconcile instead of drifting total.
+    if (type === 'created' && previousItem != null && wasMember && !(skip === 0 && !full)) {
+      return { type: 'refetch' }
+    }
+    // The item belongs to the result set now. A genuinely new create (not a duplicate
+    // realtime echo of an already-counted row), a cached non-matching previous row, or
+    // an uncached patch entering an underfilled first page certainly increments total.
     const metaOp =
-      type === 'created' || (previousItem != null && !wasMember) ? ('added' as const) : null
+      (type === 'created' && (previousItem == null || !wasMember)) ||
+      (previousItem != null && !wasMember) ||
+      (skip === 0 && !full && previousItem == null)
+        ? ('added' as const)
+        : null
     if (skip > 0 && previousItem == null && type !== 'created') {
       return { type: 'refetch' }
     }
@@ -138,7 +152,7 @@ export function maintainWindow(
       return { type: 'update', data: [item], metaOp }
     }
     const i = findInsertIndex(rows, item, cmp)
-    if (i === 0 && skip > 0) return { type: 'refetch' } // sorts before the page
+    if (skip > 0 && cmp(item, rows[0]!) <= 0) return { type: 'refetch' } // sorts before or ties left edge
     if (i === rows.length) {
       if (!full) {
         // Underfilled window = the final page: past-the-end still belongs here.
@@ -193,7 +207,7 @@ export function maintainWindow(
     return full || skip > 0 ? { type: 'refetch' } : { type: 'update', data: [item], metaOp: null }
   }
   const i = findInsertIndex(without, item, cmp)
-  if (i === 0 && skip > 0) return { type: 'refetch' } // may move before the page
+  if (skip > 0 && cmp(item, without[0]!) <= 0) return { type: 'refetch' } // may move before or tie left edge
   if (i === without.length && full) {
     // May move past the window while an unseen row takes its place.
     return { type: 'refetch' }

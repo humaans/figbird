@@ -379,7 +379,9 @@ function normalizeJson(
   if (typeof value !== 'object') return special(String(value))
   if (depth >= 20) return special('[Max depth]')
   if (ancestors.has(value)) return special('[Circular]')
-  if (value instanceof Date) return value.toISOString()
+  if (value instanceof Date) {
+    return Number.isNaN(value.valueOf()) ? special('[Invalid Date]') : value.toISOString()
+  }
   if (value instanceof Error) {
     return normalizeJson({ name: value.name, message: value.message }, ancestors, depth + 1, budget)
   }

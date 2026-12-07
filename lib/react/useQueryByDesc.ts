@@ -152,8 +152,8 @@ export function useQueryByDescImpl<
 
   // a bit of React foo to create stable fn references
   const hash = _q.hash()
-  // oxlint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on hash, not _q identity
-  const q = useMemo(() => _q, [hash])
+  // oxlint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on figbird + hash, not _q identity
+  const q = useMemo(() => _q, [figbird, hash])
   const refetch = useCallback(() => q.refetch(), [q])
   const subscribe = useCallback((onStoreChange: () => void) => q.subscribe(onStoreChange), [q])
 

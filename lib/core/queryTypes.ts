@@ -185,6 +185,8 @@ export interface ServiceState<TMeta = Record<string, unknown>> {
   entities: Map<EntityKey, unknown>
   queries: Map<string, Query<unknown, TMeta, unknown>>
   itemQueryIndex: Map<EntityKey, Set<string>>
+  /** IDs whose last query reference just dropped; drained into QueryStore's unreferenced LRU. */
+  droppedEntityIds?: Set<EntityKey>
   /**
    * Set when an unfiltered allPages fetch (a filterless `.all()`) succeeded: the
    * root query owns the complete row membership, realtime maintains it, and

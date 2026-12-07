@@ -197,6 +197,8 @@ interface RelationalQueryOptions {
  * Reference to a relational query with nested relations.
  * Manages multiple sub-queries and assembles data on-the-fly from entity caches.
  */
+const RELATIONAL_QUERY_REF_BRAND = Symbol.for('figbird.relationalQueryRef')
+
 /** Shared identity and failure-observation state for queries suspended together. */
 export interface ColdReadGroup {
   observed: boolean
@@ -209,6 +211,7 @@ export class RelationalQueryRef<
   TMeta extends Record<string, unknown> = Record<string, unknown>,
   TQuery = Record<string, unknown>,
 > {
+  readonly [RELATIONAL_QUERY_REF_BRAND] = true
   #host: RelationalQueryHost<TParams, TMeta, TQuery>
   #ast: QueryAST
   #schema: S
@@ -849,7 +852,10 @@ export class RelationalQueryRef<
       if (hasRelations) this.#syncRelations(rows, this.#relationPlans)
     }
     const matcherConfig = hasRelationalFilter(this.#schema, this.#ast)
-      ? { matcher: this.#createRelationalMatcher(this.#ast) }
+      ? {
+          matcher: this.#createRelationalMatcher(this.#ast),
+          matcherKey: `relfilter:${serviceName}:${hashObject(this.#ast.query)}`,
+        }
       : {}
     // `.server()`, or relational filters the client can't evaluate locally.
     const rootReasons = rootServerReasons(
@@ -872,7 +878,18 @@ export class RelationalQueryRef<
           ? {
               subscribe: (fn: (event: ProcessedCacheEvent) => void) =>
                 this.#host.queryStore.subscribeToProcessedEvents(event => {
-                  if (event.serviceName === serviceName) fn(event)
+                  if (event.serviceName !== serviceName) return
+                  // Ignore newly fetch-discovered rows (cold fetch / loadMore); otherwise
+                  // loading a page self-reconciles. Fetch updates/removals still flow through
+                  // so sort or membership changes reconcile the cursor prefix.
+                  if (
+                    event.mode === 'server' &&
+                    event.source === 'fetch' &&
+                    event.type === 'created'
+                  ) {
+                    return
+                  }
+                  fn(event)
                 }),
               subscribeToInvalidations: (fn: () => void) =>
                 this.#host.queryStore.subscribeToRealtimeInvalidations(event => {
@@ -1129,6 +1146,7 @@ export class RelationalQueryRef<
     if (filters.size === 0) {
       if (existing?.kind === 'perParent') this.#disposeRelationSub(existing)
       this.#relationSubs.set(key, { kind: 'empty' })
+      if (plan.children.length > 0) this.#syncRelations([], plan.children)
       return
     }
 

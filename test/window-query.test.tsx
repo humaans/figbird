@@ -455,7 +455,10 @@ interface CursorCall {
   limit: number
 }
 
-function createCursorWindowApp(initialRows: Item[]) {
+function createCursorWindowApp(
+  initialRows: Item[],
+  { omitTotal = false }: { omitTotal?: boolean } = {},
+) {
   let rows = initialRows
   let failure: Error | null = null
   let emptyPageAt: number | null = null
@@ -484,7 +487,7 @@ function createCursorWindowApp(initialRows: Item[]) {
         hasNextPage: end < rows.length,
         startCursor: data.length > 0 ? `cursor:${start}` : null,
         endCursor: data.length > 0 ? `cursor:${end}` : null,
-        ...(query.$total ? { total: rows.length } : {}),
+        ...(query.$total && !omitTotal ? { total: rows.length } : {}),
       }
     },
     on(event: string, listener: (item: unknown) => void) {
@@ -733,5 +736,136 @@ test('window query: a cursor page with more rows but none returned surfaces an e
   t.is(state.status, 'error')
   t.is(state.error?.message, 'Native window page reported hasMore without returning rows')
   t.is(ref.getSnapshot({ start: 0, end: 4 }).status, 'success')
+  read.unsubscribe()
+})
+
+test('window query: unmounting the last subscriber with staleTime does not fire a refetch storm', async t => {
+  const { figbird, feathers } = createTestApp(schema, {
+    items: { data: keyed(makeRows(25)) },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+
+  const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 5,
+    preloadPages: 0,
+    maxPages: 5,
+  })
+  const range = { start: 0, end: 15 }
+  const settled = new Promise<void>(resolve => {
+    const unsub = ref.subscribe(
+      state => {
+        if (state.status === 'success' && !state.isFetching && state.data.size === 15) {
+          resolve()
+          unsub()
+        }
+      },
+      { range, staleTime: 60_000 },
+    )
+  })
+  await settled
+  const findsBeforeUnmount = feathers.service('items').counts.find
+  // Allow cleanup microtasks / scheduled syncs to run after the last subscriber left.
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(
+    feathers.service('items').counts.find,
+    findsBeforeUnmount,
+    'unmounting must not resubmit loaded pages with staleTime: 0',
+  )
+})
+
+test('window query: cursor pager lifts stale terminal cap when a non-zero done page grows', async t => {
+  const rows = makeRows(5)
+  const app = createCursorWindowApp(rows, { omitTotal: true })
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 5,
+  })
+  const firstRead = readSettledWindow(ref, { start: 0, end: 5 })
+  await firstRead.promise
+  t.is(ref.getSnapshot({ start: 0, end: 5 }).total, 5)
+  t.is(ref.getSnapshot({ start: 0, end: 5 }).data.size, 5)
+
+  // List grows past page 1's old terminal index (5 -> 8) without server total.
+  const expanded = makeRows(8)
+  app.replaceRows(expanded)
+  ref.refetch()
+  const expandedRead = readSettledWindow(ref, { start: 0, end: 8 })
+  const state = await expandedRead.promise
+  t.is(state.status, 'success')
+  t.is(state.total, 8)
+  t.is(state.data.get(7)?.id, 8)
+  firstRead.unsubscribe()
+  expandedRead.unsubscribe()
+})
+
+test('window query: empty cursor window lifts terminal cap when rows appear', async t => {
+  const app = createCursorWindowApp([], { omitTotal: true })
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 5,
+  })
+  const emptyRead = readSettledWindow(ref, { start: 0, end: 5 })
+  const emptyState = await emptyRead.promise
+  t.is(emptyState.status, 'success')
+  t.is(emptyState.total, 0)
+  t.is(emptyState.data.size, 0)
+
+  // Rows arrive on a formerly empty cursor list without server totals.
+  app.replaceRows(makeRows(5))
+  ref.refetch()
+  const grownRead = readSettledWindow(ref, { start: 0, end: 5 })
+  const grownState = await grownRead.promise
+  t.is(grownState.status, 'success')
+  t.is(grownState.total, 5)
+  t.is(grownState.data.get(4)?.id, 5)
+  emptyRead.unsubscribe()
+  grownRead.unsubscribe()
+})
+
+test('window query: value-only page 0 refetch preserves inferred end when server omits total', async t => {
+  const rows = makeRows(5)
+  const app = createCursorWindowApp(rows, { omitTotal: true })
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 5,
+  })
+  const range = { start: 0, end: 10 }
+  const read = readSettledWindow(ref, range)
+  const initial = await read.promise
+  t.is(initial.status, 'success')
+  t.is(initial.total, 5)
+  t.is(initial.data.size, 5)
+
+  // A value-only patch refetches page 0 without changing the cursor chain; the
+  // inferred end from page 1 must stay intact so ranges past 5 stay settled.
+  const patched = { ...rows[0]!, title: 'Patched' }
+  app.replaceRows([patched, ...rows.slice(1)])
+  const afterPatch = new Promise<void>(resolve => {
+    const unsub = ref.subscribe(
+      state => {
+        if (
+          state.status === 'success' &&
+          !state.isFetching &&
+          state.data.get(0)?.title === 'Patched'
+        ) {
+          unsub()
+          resolve()
+        }
+      },
+      { range },
+    )
+  })
+  app.emit('patched', patched)
+  await afterPatch
+
+  const settled = ref.getSnapshot(range)
+  t.is(settled.status, 'success')
+  t.is(settled.total, 5)
+  t.is(settled.data.get(0)?.title, 'Patched')
+  await ref.suspensePromise(range)
   read.unsubscribe()
 })

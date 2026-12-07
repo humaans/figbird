@@ -21,7 +21,16 @@ type Evaluate = (expression: string) => Promise<unknown>
 interface InspectedWindowApi {
   eval(
     expression: string,
-    callback: (result: unknown, exceptionInfo?: { isException?: boolean; value?: string }) => void,
+    callback: (
+      result: unknown,
+      exceptionInfo?: {
+        isException?: boolean
+        value?: string
+        isError?: boolean
+        description?: string
+        code?: string
+      },
+    ) => void,
   ): void
 }
 
@@ -236,6 +245,8 @@ function evaluateInspectedWindow(expression: string): Promise<unknown> {
     chrome.devtools.inspectedWindow.eval(expression, (result, exceptionInfo) => {
       if (exceptionInfo?.isException) {
         reject(new Error(exceptionInfo.value ?? 'Evaluation failed'))
+      } else if (exceptionInfo?.isError) {
+        reject(new Error(exceptionInfo.description ?? exceptionInfo.code ?? 'Evaluation failed'))
       } else {
         resolve(result)
       }

@@ -1014,7 +1014,7 @@ export class Figbird<
       unsubscribe: () => {},
     }
     entry.unsubscribe = queue.subscribe(() => {
-      if (entry.owners === 0 && queue.status === 'idle') {
+      if (entry.owners === 0 && queue.status === 'idle' && queue.pending === 0) {
         this.#evictMutationQueue(definition, key, entry)
       }
     })
@@ -1033,8 +1033,33 @@ export class Figbird<
     key: string,
     queue: MutationQueue<S>,
   ): () => void {
-    const entry = this.#keyedMutationQueues.get(definition)?.get(key)
-    if (!entry || entry.queue !== queue) {
+    if (this.#disposed) return () => {}
+    let queues = this.#keyedMutationQueues.get(definition)
+    let entry = queues?.get(key)
+    if (!entry) {
+      if (queue.detached || queue.status !== 'idle') {
+        throw new Error(`figbird: mutation queue "${key}" is no longer registered`)
+      }
+      // A keyed queue created during render can expire if commit is delayed (e.g.
+      // under concurrent rendering or `<Activity>`). Re-register it when idle and
+      // unclaimed so committing effects do not throw.
+      entry = {
+        queue,
+        owners: 0,
+        evictionTimer: null as ClockTimer | null,
+        unsubscribe: () => {},
+      }
+      entry.unsubscribe = queue.subscribe(() => {
+        if (entry!.owners === 0 && queue.status === 'idle' && queue.pending === 0) {
+          this.#evictMutationQueue(definition, key, entry!)
+        }
+      })
+      if (!queues) {
+        queues = new Map()
+        this.#keyedMutationQueues.set(definition, queues)
+      }
+      queues.set(key, entry)
+    } else if (entry.queue !== queue) {
       throw new Error(`figbird: mutation queue "${key}" is no longer registered`)
     }
     entry.owners += 1
@@ -1049,7 +1074,8 @@ export class Figbird<
       queueMicrotask(() => {
         if (entry.owners > 0 || this.#keyedMutationQueues.get(definition)?.get(key) !== entry)
           return
-        if (entry.queue.status === 'idle') this.#evictMutationQueue(definition, key, entry)
+        if (entry.queue.status === 'idle' && entry.queue.pending === 0)
+          this.#evictMutationQueue(definition, key, entry)
         else this.#scheduleMutationQueueEviction(definition, key, entry)
       })
     }

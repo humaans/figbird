@@ -46,16 +46,30 @@ function itemHasKey(
 }
 
 /**
- * An unfiltered allPages find (`.all()`), whose response is the service's complete
- * row set. `$sort` doesn't affect which rows are fetched, so a sorted one still is.
+ * An unfiltered allPages find (`.all()`), whose server response is the service's
+ * complete row set. `$sort` doesn't affect which rows are fetched, so a sorted one still is.
  */
 export function isCompleteSetQuery<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
   const q = queryOfParams(query.desc.params)
   return (
     query.desc.method === 'find' &&
+    !query.desc.page &&
     'allPages' in query.config &&
     query.config.allPages === true &&
     (!q || Object.keys(q).every(key => key === '$sort'))
+  )
+}
+
+/**
+ * Whether an unfiltered `.all()` query is realtime-maintained and may become the
+ * service's materialized source of truth for local derived reads.
+ */
+export function canMaterializeService<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
+  return (
+    isCompleteSetQuery(query) &&
+    query.maintenance.classification === 'local-exact' &&
+    queryPolicy(query.maintenance).mergeEvents &&
+    !query.config.matcher
   )
 }
 
@@ -394,9 +408,13 @@ function applyMergeEventToQuery<TMeta>(
       if (result.replaceVisible) applyVisibleEventEffect(context, queryId, event, 'replace')
       return 'reconcile'
     }
-    if (result.type === 'noop') return 'ignored'
+    if (result.type === 'noop') {
+      // A stale realtime created event for an already-cached off-page row may still
+      // require server reconciliation to keep the window total accurate.
+      return event.membershipOnly && type === 'created' ? 'reconcile' : 'ignored'
+    }
     // The server's total may already include this row outside the loaded page.
-    if (event.membershipOnly && result.metaOp !== null) return 'reconcile'
+    if (event.membershipOnly && (result.metaOp !== null || type === 'created')) return 'reconcile'
 
     commitQuery(service, {
       ...query,

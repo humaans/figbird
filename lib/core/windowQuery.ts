@@ -199,7 +199,7 @@ export class WindowQueryRef<
           if (page) page.failure = error
         },
         total: () => this.#total,
-        setTotal: (total: number) => {
+        setTotal: (total: number | undefined) => {
           this.#total = total
         },
       },
@@ -305,6 +305,8 @@ export class WindowQueryRef<
 
   refetch(): void {
     for (const page of this.#pages.values()) page.ref.refetch()
+    this.#version += 1
+    this.#snapshotCache.clear()
   }
 
   suspensePromise(rangeInput: WindowRange): Promise<void> {
@@ -467,6 +469,8 @@ export class WindowQueryRef<
   }
 
   #syncPageFreshness(): void {
+    // Do not downgrade page staleTime to 0 when the last owner just left before cleanup.
+    if (this.#lifetime.owners.size === 0) return
     const staleTime = this.#lifetime.staleTime()
     for (const page of this.#pages.values()) {
       if (page.staleTime === staleTime) continue

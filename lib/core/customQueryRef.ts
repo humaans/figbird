@@ -323,7 +323,8 @@ export class CustomQueryRef<T> {
       if (
         this.#host.retry !== false &&
         attempt < this.#host.retry &&
-        this.#host.isRetryable(error)
+        this.#host.isRetryable(error) &&
+        (this.#lifetime.owned || this.#lifetime.awaited)
       ) {
         const next = attempt + 1
         const configured = this.#host.retryDelay
@@ -336,6 +337,31 @@ export class CustomQueryRef<T> {
               )
         this.#retryTimer = this.#host.clock.setTimeout(() => {
           this.#retryTimer = null
+          if (this.#disposed) return
+          if (!this.#lifetime.owned && !this.#lifetime.awaited) {
+            if (this.#refetchRequested) {
+              this.#refetchRequested = false
+              void this.#attempt(0)
+              return
+            }
+            this.#state =
+              this.#state.status === 'success'
+                ? { ...this.#state, error, isFetching: false }
+                : { status: 'error', data: null, error, isFetching: false }
+            this.#pending = false
+            this.#refetchRequested = false
+            this.#settle()
+            this.#notify()
+            if (this.#state.status === 'error') {
+              if (this.#lifetime.leased) this.#host.onSettled()
+              else this.#host.onAbandoned()
+            } else if (this.#adopted) {
+              this.#host.onIdle()
+            } else {
+              this.#host.onSettled()
+            }
+            return
+          }
           void this.#attempt(next)
         }, delay)
         this.#retryTimer.unref()

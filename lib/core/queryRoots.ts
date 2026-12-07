@@ -258,7 +258,7 @@ export class PagedQueryRoot<
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
         if (cursorRealtime.canKeepPrefix(event)) {
           for (const pageRef of this.#pageRefs) pageRef.applyVisibleEvent(event)
-        } else {
+        } else if (event.mode === 'server') {
           this.#pageRefs[0]?.reconcile()
         }
       })
@@ -578,7 +578,9 @@ export class PagedQueryRoot<
       previousQueryIds: current.previousQueryIds,
     }
     // Surface the failure where callers already offer a retry; loadMore()
-    // restarts the rebuild.
+    // restarts the rebuild. Drop the failed follow-up page so preserved
+    // #reconcile.rows stay visible instead of short-circuiting to root error.
+    this.#dropFollowupPages()
     this.#loadMoreError = error
     this.#onChange()
   }

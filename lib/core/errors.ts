@@ -63,7 +63,16 @@ export function errorFromDetails(
 function applyErrorDetails(error: Error, details: ErrorDetails): void {
   const target = error as Error & Record<string, unknown>
   for (const [key, value] of Object.entries(details)) {
-    if (key === 'name' || key === 'message' || key === 'stack') continue
+    if (
+      key === 'name' ||
+      key === 'message' ||
+      key === 'stack' ||
+      key === '__proto__' ||
+      key === 'constructor' ||
+      key === 'prototype'
+    ) {
+      continue
+    }
     try {
       target[key] = value
     } catch {

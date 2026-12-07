@@ -74,7 +74,8 @@ export function TimelineTab({
 }) {
   const hasInFlight =
     snapshot.queries.some(query => query.spans.some(span => span.endAt === undefined)) ||
-    snapshot.writes.some(write => write.status === 'in-flight')
+    snapshot.writes.some(write => write.status === 'in-flight') ||
+    (snapshot.timeline.reads?.some(read => read.endAt === undefined) ?? false)
   const { now: nowPoint } = useClock(hasInFlight)
   const [wallClockOffset] = useState(() => Date.now() - now())
   const activities = useMemo(

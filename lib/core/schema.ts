@@ -55,15 +55,17 @@ export interface Service<
 }
 
 // Helper types to derive payload types from service definition
-type DeriveCreate<TServiceDef extends ServiceTypeDefinition> =
-  TServiceDef['create'] extends undefined ? Partial<TServiceDef['item']> : TServiceDef['create']
+type DeriveCreate<TServiceDef extends ServiceTypeDefinition> = 'create' extends keyof TServiceDef
+  ? Exclude<TServiceDef['create'], undefined>
+  : Partial<TServiceDef['item']>
 
-type DeriveUpdate<TServiceDef extends ServiceTypeDefinition> =
-  TServiceDef['update'] extends undefined ? TServiceDef['item'] : TServiceDef['update']
+type DeriveUpdate<TServiceDef extends ServiceTypeDefinition> = 'update' extends keyof TServiceDef
+  ? Exclude<TServiceDef['update'], undefined>
+  : TServiceDef['item']
 
-type DerivePatch<TServiceDef extends ServiceTypeDefinition> = TServiceDef['patch'] extends undefined
-  ? Partial<TServiceDef['item']>
-  : TServiceDef['patch']
+type DerivePatch<TServiceDef extends ServiceTypeDefinition> = 'patch' extends keyof TServiceDef
+  ? Exclude<TServiceDef['patch'], undefined>
+  : Partial<TServiceDef['item']>
 
 type DeriveMethods<TServiceDef extends ServiceTypeDefinition> =
   TServiceDef['methods'] extends undefined
@@ -221,17 +223,23 @@ export type RelationshipOf<
  * TNested flows through from refine callbacks in `.related(name, c => c.related(...))`
  * so deeply-nested relations are reflected in the outer shape.
  */
+type MergeNestedRelation<TItem, TNested extends object> = [keyof TNested] extends [never]
+  ? TItem
+  : TItem extends unknown
+    ? Omit<TItem, keyof TNested> & TNested
+    : never
+
 export type ResolveRelatedItem<
   S extends Schema,
   N extends string,
   R extends string,
-  TNested extends Record<string, unknown> = Record<string, never>,
+  TNested extends object = {},
 > =
   RelationshipOf<S, N, R> extends RelationshipDef<infer TDest, infer TCard>
     ? TDest extends ServiceNames<S>
       ? TCard extends 'one'
-        ? (ServiceItem<S, TDest> & TNested) | null
-        : Array<ServiceItem<S, TDest> & TNested>
+        ? MergeNestedRelation<ServiceItem<S, TDest>, TNested> | null
+        : Array<MergeNestedRelation<ServiceItem<S, TDest>, TNested>>
       : never
     : never
 

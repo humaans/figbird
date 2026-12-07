@@ -7,9 +7,11 @@ import { renderToString } from 'react-dom/server'
 import {
   createSchema,
   createHooks,
+  cursorPagination,
   defineQuery,
   FeathersAdapter,
   Figbird,
+  matcher,
   service,
   useFind,
   useQuery,
@@ -5995,4 +5997,209 @@ test('relational filters: junction via.query dotted filters are server-authorita
   )
   t.is(feathers.service('roles').counts.find, roleFinds, 'parent root stays warm')
   unsub()
+})
+
+test('matcher: matches Date instances on items and preserves RegExp operands', t => {
+  const now = new Date('2025-05-01T12:00:00.000Z')
+  const matchDate = matcher<{ createdAt: Date | string }>({ createdAt: now as never })
+  t.true(matchDate({ createdAt: new Date('2025-05-01T12:00:00.000Z') }))
+  t.true(matchDate({ createdAt: '2025-05-01T12:00:00.000Z' }))
+  t.false(matchDate({ createdAt: new Date('2025-05-02T12:00:00.000Z') }))
+
+  const matchRegex = matcher<{ title: string }>({ title: /^ship/i as never })
+  t.true(matchRegex({ title: 'Ship it' }))
+  t.false(matchRegex({ title: 'Draft' }))
+
+  const matchRegexOp = matcher<{ title: string }>(
+    { title: { $regex: /^ship/i } as never },
+    { operators: ['$regex'] },
+  )
+  t.true(matchRegexOp({ title: 'Ship it' }))
+  t.false(matchRegexOp({ title: 'Draft' }))
+
+  // Nested cyclic objects must not stack-overflow, and shared DAG subtrees must
+  // normalize Dates in every branch.
+  const child: Record<string, unknown> = { label: 'nested' }
+  child.self = child
+  const matchNestedCycle = matcher<{ tag: string }>({ tag: 'ok' })
+  t.true(matchNestedCycle({ tag: 'ok', wrapper: child } as never))
+
+  const shared = [new Date('2025-05-01T12:00:00.000Z')]
+  const matchBothBranches = matcher<{ a: Date[]; b: Date[] }>({
+    a: now as never,
+    b: now as never,
+  })
+  t.true(matchBothBranches({ a: shared, b: shared }))
+})
+
+test('QueryBuilder: mergeWhere wraps conflicting plain objects in $and and allows a service named "call"', t => {
+  const callSchema = createSchema({
+    services: {
+      call: service<{ item: { id: number; meta: { a?: number; b?: number } } }>(),
+    },
+  })
+  const { figbird } = createTestApp(callSchema, { call: { data: {} } })
+  t.teardown(() => figbird.dispose())
+
+  const built = figbird.q.call
+    .where({ meta: { a: 1 } })
+    .where({ meta: { b: 2 } })
+    .toAST()
+  t.is(built.service, 'call')
+  t.deepEqual(built.query, {
+    $and: [{ meta: { a: 1 } }, { meta: { b: 2 } }],
+  })
+})
+
+test('FeathersAdapter & MockService: preserve $limit: 0, id: 0, and tolerate null items in getId/isItemStale', async t => {
+  const { figbird, feathers, adapter } = createTestApp(
+    createSchema({
+      services: {
+        items: service<{ item: { id: number; title: string } }>(),
+      },
+    }),
+    {
+      items: { data: { 1: { id: 1, title: 'One' } } },
+    },
+  )
+  t.teardown(() => figbird.dispose())
+
+  const countOnly = await adapter.find('items', { query: { $limit: 0 } })
+  t.deepEqual(countOnly.data, [])
+  t.is(countOnly.meta.limit, 0)
+  t.is(countOnly.meta.total, 1)
+
+  const zero = await feathers.service('items').create({ id: 0, title: 'Zero' })
+  t.is(zero.id, 0)
+  t.is(adapter.getId(null), undefined)
+  t.is(adapter.getId(undefined), undefined)
+  t.false(adapter.isItemStale(null, { id: 1, updatedAt: 1 }))
+  t.false(adapter.isItemStale({ id: 1, updatedAt: 1 }, undefined))
+})
+
+test('ordering-cursor paginate does not self-reconcile on cold fetch or loadMore', async t => {
+  const pagedSchema = createSchema({
+    services: {
+      items: service<{ item: { id: number; rank: number; name: string } }>(),
+    },
+  })
+  const rows = [
+    { id: 1, rank: 1, name: 'a' },
+    { id: 2, rank: 2, name: 'b' },
+    { id: 3, rank: 3, name: 'c' },
+    { id: 4, rank: 4, name: 'd' },
+  ]
+  const feathers = mockFeathers({ items: { data: {} } })
+  let findCalls = 0
+  feathers.service('items').find = (async (params?: {
+    query?: { $limit?: number; after?: string }
+  }) => {
+    findCalls++
+    const limit = params?.query?.$limit ?? 2
+    const after = params?.query?.after ? Number(params.query.after) : 0
+    const slice = rows.filter(r => r.rank > after).slice(0, limit)
+    const last = slice.at(-1)
+    const hasMore = last ? rows.some(r => r.rank > last.rank) : false
+    return {
+      data: slice,
+      limit,
+      skip: 0,
+      total: rows.length,
+      pageInfo: hasMore
+        ? { hasMore: true as const, endCursor: String(last!.rank) }
+        : { hasMore: false as const },
+    }
+  }) as never
+
+  const adapter = new FeathersAdapter(feathers, {
+    pagination: {
+      items: cursorPagination({
+        cursorStability: 'ordering',
+        query: page => ({ $limit: page.limit, ...(page.after ? { after: page.after } : {}) }),
+        pageInfo: raw =>
+          (raw as { pageInfo: { hasMore: true; endCursor: string } | { hasMore: false } }).pageInfo,
+      }),
+    },
+  })
+  const figbird = new Figbird({ schema: pagedSchema, adapter })
+  t.teardown(() => figbird.dispose())
+
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 2 }))
+  const unsub = ref.subscribe(() => {})
+  t.teardown(unsub)
+  await flushTasks()
+  t.is(findCalls, 1, 'initial cold fetch must not self-reconcile page 0')
+
+  ref.loadMore()
+  await flushTasks()
+  t.is(findCalls, 2, 'loadMore discovering uncached rows must not self-reconcile page 0')
+  t.deepEqual(
+    ref.getSnapshot().data?.map(r => r.id),
+    [1, 2, 3, 4],
+  )
+})
+
+test('types: ResolveRelatedItem rejects typos, SkipAware widens optional skip, and useQuery accepts nullable builder', t => {
+  interface IndexedItem {
+    id: number
+    email: string
+    capabilities: string[]
+    [key: string]: unknown
+  }
+  const typedSchema = createSchema({
+    services: {
+      users: service<{ item: { id: number; name: string }; create: never }>(),
+      issues: service<{ item: { id: number; title: string; creatorId: number } }>(),
+      indexed: service<{ item: IndexedItem }>(),
+    },
+    relationships: {
+      issues: ({ one }) => ({
+        creator: one({ sourceField: 'creatorId', destService: 'users', destField: 'id' }),
+      }),
+    },
+  })
+  const hooks = createHooks(typedSchema)
+  const check = (
+    cond: boolean,
+    opts: { skip?: boolean },
+    unionOpts: { skip: true } | { staleTime: number },
+  ) => {
+    const issue = hooks.useQuery(hooks.q.issues.get(1).related('creator'))
+    if (issue?.creator) {
+      const name: string = issue.creator.name
+      // @ts-expect-error -- unrefined related item must not have Record<string, never> index signature
+      const typo = issue.creator.doesNotExist
+      void name
+      void typo
+    }
+    const maybeSkipped = hooks.useQuery(hooks.q.issues.get(1), opts)
+    // @ts-expect-error -- optional skip widens result to T | undefined
+    const mustNotBeNonNull: { id: number } | null = maybeSkipped
+    void mustNotBeNonNull
+
+    const unionSkipped = hooks.useQuery(hooks.q.issues.get(1), unionOpts)
+    // @ts-expect-error -- union options containing skip: true widen result to T | undefined
+    const unionMustAllowUndefined: { id: number } | null = unionSkipped
+    void unionMustAllowUndefined
+
+    const conditionalBuilder = hooks.useQuery(cond ? hooks.q.issues.get(1) : null)
+    const allowed: { id: number; title: string } | null | undefined = conditionalBuilder
+    void allowed
+
+    // Index-signature items preserve named properties when no relations are declared,
+    // and array fields accept scalar element filters in .where().
+    const indexedRows = hooks.useQuery(hooks.q.indexed.where({ capabilities: 'token' }).all())
+    const email: string | undefined = indexedRows[0]?.email
+    void email
+
+    // Explicit `create: never` is preserved rather than widened to Partial<item>.
+    const feathers = hooks.useFeathers()
+    // @ts-expect-error -- create: never forbids creating users
+    void feathers.service('users').create({ name: 'nope' })
+    // Multi-row patch/remove with null id is supported on TypedFeathersService.
+    void feathers.service('issues').patch(null, { title: 'bulk' }, { query: {} })
+    void feathers.service('issues').remove(null, { query: {} })
+  }
+  void check
+  t.pass()
 })

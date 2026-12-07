@@ -4,6 +4,8 @@ export interface PayloadHandle {
   evict: () => void
 }
 
+const noop = () => {}
+
 /** FIFO retention for expensive diagnostic values while their metadata lives longer. */
 export class PayloadRetention {
   #activeCount = 0
@@ -32,11 +34,23 @@ export class PayloadRetention {
   release(handle: PayloadHandle | undefined): void {
     if (!handle?.active) return
     handle.active = false
+    handle.evict = noop
     this.#activeCount--
     this.#cost -= handle.cost
+    while (this.#start < this.#items.length && !this.#items[this.#start]?.active) {
+      this.#start++
+    }
+    this.#compact()
   }
 
   clear(): void {
+    for (let i = this.#start; i < this.#items.length; i++) {
+      const handle = this.#items[i]
+      if (handle) {
+        handle.active = false
+        handle.evict = noop
+      }
+    }
     this.#activeCount = 0
     this.#cost = 0
     this.#items = []
@@ -47,11 +61,17 @@ export class PayloadRetention {
     while (this.#activeCount > this.limit || this.#cost > this.nodeLimit) {
       const handle = this.#items[this.#start++]
       if (!handle?.active) continue
+      const evict = handle.evict
       handle.active = false
+      handle.evict = noop
       this.#activeCount--
       this.#cost -= handle.cost
-      handle.evict()
+      evict()
     }
+    this.#compact()
+  }
+
+  #compact(): void {
     if (this.#start > 512 && this.#start * 2 > this.#items.length) {
       this.#items = this.#items.slice(this.#start)
       this.#start = 0

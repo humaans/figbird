@@ -186,6 +186,11 @@ export class MutationQueue<S extends Schema> {
     return this.#snapshot.error
   }
 
+  /** @internal Whether this queue has been detached and can no longer accept work. */
+  get detached(): boolean {
+    return this.#detached
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener)
     return () => {
@@ -264,12 +269,10 @@ export class MutationQueue<S extends Schema> {
       item.registration = this.#host.registerMutation(desc, item)
     } catch (error) {
       this.#items.pop()
-      this.#changed()
       this.#armCurrent()
       throw error
     }
     this.#observe(item)
-    this.#changed()
     this.#armCurrent()
     return item.registration.promise
   }
@@ -283,12 +286,10 @@ export class MutationQueue<S extends Schema> {
       item.registration = this.#host.registerCall(serviceName, method, args, item)
     } catch (error) {
       this.#items.pop()
-      this.#changed()
       this.#armCurrent()
       throw error
     }
     this.#observe(item)
-    this.#changed()
     this.#armCurrent()
     return item.registration.promise
   }
@@ -346,7 +347,6 @@ export class MutationQueue<S extends Schema> {
       return
     }
 
-    this.#changed()
     this.#armCurrent()
   }
 
@@ -424,7 +424,10 @@ export class MutationQueue<S extends Schema> {
 
   #armCurrent(): void {
     const current = this.#items[0]
-    if (!current || current.settled || current.ready || this.#failedDecision) return
+    if (!current || current.settled || current.ready || this.#failedDecision) {
+      this.#changed()
+      return
+    }
     if (current.timer) current.timer.cancel()
 
     const now = this.#clock.now()
@@ -435,7 +438,7 @@ export class MutationQueue<S extends Schema> {
     if (current.sequence <= this.#flushThrough) deadline = now
     const delay = Math.max(0, deadline - now)
 
-    this.#setSnapshot({ status: 'scheduled', error: null })
+    this.#setSnapshot({ status: 'scheduled', pending: this.#pendingCount(), error: null })
     if (delay === 0) {
       this.#makeReady(current)
       return
@@ -452,8 +455,12 @@ export class MutationQueue<S extends Schema> {
     for (const listener of item.listeners) listener()
   }
 
+  #pendingCount(): number {
+    return this.#items.filter(item => !item.settled).length
+  }
+
   #changed(): void {
-    this.#setSnapshot({ pending: this.#items.filter(item => !item.settled).length })
+    this.#setSnapshot({ pending: this.#pendingCount() })
   }
 
   #setSnapshot(change: Partial<MutationQueueSnapshot>): void {

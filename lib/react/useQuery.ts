@@ -4,7 +4,6 @@ import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import type { AnyQuery, QueryBuilderKind, QueryBuilderResult } from '../core/queryBuilder.js'
 import {
   type QueryInput,
-  type QueryRequest,
   type RelationalPaginationState,
   type RelationalQueryState,
 } from '../core/figbird.js'
@@ -163,11 +162,13 @@ export interface UseQueryResultOptions extends UseQueryOptions {
  * `data` widens to `T | undefined` when the options could skip the query; without a
  * (possibly-true) `skip`, `data` stays `T`.
  */
-export type SkipAware<T, O extends UseQueryOptions> = [O] extends [{ skip: false }]
-  ? T
-  : O extends { skip: boolean }
-    ? T | undefined
+export type SkipAware<T, O extends UseQueryOptions> = O extends unknown
+  ? 'skip' extends keyof O
+    ? true extends O['skip']
+      ? T | undefined
+      : T
     : T
+  : never
 
 /**
  * The data-only `useQuery` call surface. Declared once and shared by the root export
@@ -181,9 +182,9 @@ export interface UseQueryHook<S extends Schema = any> {
     query: QueryInput<B, Args>,
     options?: O,
   ): SkipAware<QueryBuilderResult<B>, O>
-  // A nullable bound request is the conditional-query form: `useQuery(id ? detail({ id }) : null)`.
+  // Nullable input is the conditional-query form: `useQuery(id ? q.issues.get(id) : null)`.
   <Args, B extends AnyQuery<S>, O extends UseQueryOptions = Record<string, never>>(
-    request: QueryRequest<Args, B> | null,
+    query: QueryInput<B, Args> | null,
     options?: O,
   ): QueryBuilderResult<B> | undefined
 }
@@ -200,11 +201,11 @@ export interface UseQueryResultHook<S extends Schema = any> {
     options?: O,
   ): SuspenseQueryResult<SkipAware<QueryBuilderResult<B>, O>, QueryBuilderKind<B>>
   <Args, B extends AnyQuery<S>>(
-    request: QueryRequest<Args, B> | null,
+    query: QueryInput<B, Args> | null,
     options: UseQueryResultOptions & { suspense: false },
   ): RelationalQueryResult<QueryBuilderResult<B>, QueryBuilderKind<B>>
   <Args, B extends AnyQuery<S>, O extends UseQueryResultOptions = Record<string, never>>(
-    request: QueryRequest<Args, B> | null,
+    query: QueryInput<B, Args> | null,
     options?: O,
   ): SuspenseQueryResult<QueryBuilderResult<B> | undefined, QueryBuilderKind<B>>
 }
