@@ -1144,10 +1144,13 @@ test('snapshot .all() does not materialize the service for live queries', async 
 })
 
 test('synchronous refetch inside an error listener does not strand reconciliation pending', async t => {
-  const { figbird, notes } = createApp({
-    1: { id: 1, content: 'alpha', rank: 1, updatedAt: 1 },
-    2: { id: 2, content: 'beta', rank: 2, updatedAt: 1 },
-  })
+  const { figbird, notes } = createApp(
+    {
+      1: { id: 1, content: 'alpha', rank: 1, updatedAt: 1 },
+      2: { id: 2, content: 'beta', rank: 2, updatedAt: 1 },
+    },
+    { retry: false },
+  )
   t.teardown(() => figbird.dispose())
 
   const realFind = notes.find.bind(notes)
@@ -1183,6 +1186,7 @@ test('synchronous refetch inside an error listener does not strand reconciliatio
       calls === 3 && root.getSnapshot()?.status === 'success' && !root.getSnapshot()?.isFetching,
     'synchronous retry recovery',
   )
+  t.true(retried, 'error listener must have triggered the synchronous refetch')
 
   const stored = figbird.getState().get('notes')!.queries.get(root.hash())
   t.false(stored?.pending, 'pending must be cleared after synchronous retry succeeds')
