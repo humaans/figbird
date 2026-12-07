@@ -726,19 +726,31 @@ test.serial(
   },
 )
 
-test('sameValue handles asymmetric cyclic objects without overflowing the stack', t => {
-  const cycle1: Record<string, unknown> = {}
+test('sameValue handles shared references and asymmetric cyclic objects', t => {
+  // Shared reference in a DAG must equal a distinct JSON copy.
+  const shared = { a: 1, nested: [2, 3] }
+  const dag = { first: shared, second: shared }
+  const jsonCopy = JSON.parse(JSON.stringify(dag)) as unknown
+  t.true(sameValue(dag, jsonCopy))
+  t.true(sameValue(jsonCopy, dag))
+
+  const cycle1: Record<string, unknown> = { v: 1 }
   cycle1.self = cycle1
 
-  const cycle1Copy: Record<string, unknown> = {}
+  const cycle1Copy: Record<string, unknown> = { v: 1 }
   cycle1Copy.self = cycle1Copy
 
-  const cycle2Inner: Record<string, unknown> = {}
-  const cycle2: Record<string, unknown> = { self: cycle2Inner }
-  cycle2Inner.self = cycle2
+  const bisimilarInner: Record<string, unknown> = { v: 1 }
+  const bisimilarCycle2: Record<string, unknown> = { v: 1, self: bisimilarInner }
+  bisimilarInner.self = bisimilarCycle2
+
+  const unequalInner: Record<string, unknown> = { v: 2 }
+  const unequalCycle2: Record<string, unknown> = { v: 1, self: unequalInner }
+  unequalInner.self = unequalCycle2
 
   t.true(sameValue(cycle1, cycle1Copy))
-  t.false(sameValue(cycle1, cycle2))
+  t.true(sameValue(cycle1, bisimilarCycle2))
+  t.false(sameValue(cycle1, unequalCycle2))
 })
 
 test('cancelled in-flight prepare cleans up immediately without trapping cold failure', async t => {
