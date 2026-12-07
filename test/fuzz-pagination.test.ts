@@ -1,0 +1,439 @@
+import test from 'ava'
+import {
+  createSchema,
+  cursorPagination,
+  FeathersAdapter,
+  Figbird,
+  service,
+  type FeathersClient,
+  type FeathersParams,
+  type FeathersService,
+} from '../lib/index.js'
+import { flushTasks, TestClock } from './clock.js'
+import { createRng } from './fuzz-prng.js'
+
+interface Item {
+  id: number
+  rank: number
+  title: string
+  active: boolean
+  updatedAt: number
+}
+
+const schema = createSchema({
+  services: { items: service<{ item: Item }>() },
+})
+
+interface PendingRequest {
+  label: string
+  resolve(): void
+  reject(error: Error): void
+}
+
+type Mode = 'offset' | 'cursor-opaque' | 'cursor-ordering'
+
+function createFuzzPaginationEnv(
+  mode: Mode,
+  initialRows: Item[],
+  {
+    filtered = false,
+    omitTotal = false,
+    pageCap,
+    gcTime = 60_000,
+  }: { filtered?: boolean; omitTotal?: boolean; pageCap?: number; gcTime?: number } = {},
+) {
+  const clock = new TestClock()
+  const rows = new Map<number, Item>(initialRows.map(item => [item.id, { ...item }]))
+  const listeners = new Map<string, Set<(item: unknown) => void>>()
+  const reconnectListeners = new Set<() => void>()
+  const pending: PendingRequest[] = []
+  let rev = 10
+
+  const sortedTruth = (): Item[] =>
+    [...rows.values()]
+      .filter(item => (!filtered ? true : item.active))
+      .sort((a, b) => a.rank - b.rank || a.id - b.id)
+
+  const emit = (event: string, item: Item) => {
+    for (const listener of listeners.get(event) ?? []) listener({ ...item })
+  }
+
+  const findService = {
+    find(params: FeathersParams = {}) {
+      const query = (params.query ?? {}) as Record<string, unknown>
+      const snapshot = sortedTruth()
+      const requestedLimit = typeof query.$limit === 'number' ? query.$limit : 10
+      const limit = pageCap === undefined ? requestedLimit : Math.min(requestedLimit, pageCap)
+
+      let response: unknown
+      let label: string
+      if (mode === 'offset') {
+        const skip = typeof query.$skip === 'number' ? query.$skip : 0
+        const data = snapshot.slice(skip, skip + limit).map(item => ({ ...item }))
+        response = { data, limit, skip, total: snapshot.length }
+        label = `offset(skip=${skip},limit=${limit})`
+      } else {
+        const after = (query.$after as string | null) ?? null
+        let start = 0
+        if (after !== null) {
+          if (mode === 'cursor-ordering') {
+            // Keyset cursor encoded as `key:<rank>:<id>` — strictly ordering-stable.
+            const [, rankStr, idStr] = after.split(':')
+            const afterRank = Number(rankStr)
+            const afterId = Number(idStr)
+            start = snapshot.findIndex(
+              row => row.rank > afterRank || (row.rank === afterRank && row.id > afterId),
+            )
+            if (start === -1) start = snapshot.length
+          } else {
+            // Opaque position cursor encoded as `pos:<index>`.
+            start = Number(after.slice('pos:'.length))
+          }
+        }
+        const data = snapshot.slice(start, start + limit).map(item => ({ ...item }))
+        const end = start + data.length
+        const hasNextPage = end < snapshot.length
+        const last = data[data.length - 1]
+        const first = data[0]
+        const endCursor =
+          last === undefined
+            ? null
+            : mode === 'cursor-ordering'
+              ? `key:${last.rank}:${last.id}`
+              : `pos:${end}`
+        const startCursor =
+          first === undefined
+            ? null
+            : mode === 'cursor-ordering'
+              ? `key:${first.rank}:${first.id}`
+              : `pos:${start}`
+        response = {
+          data,
+          limit,
+          hasPreviousPage: start > 0,
+          hasNextPage,
+          startCursor,
+          endCursor,
+          ...(query.$total && !omitTotal ? { total: snapshot.length } : {}),
+        }
+        label = `${mode}(after=${after ?? 'null'},limit=${limit})`
+      }
+
+      return new Promise((resolve, reject) => {
+        pending.push({
+          label,
+          resolve: () => resolve(response),
+          reject,
+        })
+      })
+    },
+    on(event: string, listener: (item: unknown) => void) {
+      const set = listeners.get(event) ?? new Set()
+      set.add(listener)
+      listeners.set(event, set)
+    },
+    off(event: string, listener: (item: unknown) => void) {
+      listeners.get(event)?.delete(listener)
+    },
+  }
+
+  const feathers: FeathersClient = {
+    service: () => findService as unknown as FeathersService,
+    io: {
+      on(event: string, listener: () => void) {
+        if (event === 'reconnect') reconnectListeners.add(listener)
+      },
+      off(_event: string, listener: () => void) {
+        reconnectListeners.delete(listener)
+      },
+    },
+  }
+
+  const adapter = new FeathersAdapter(feathers, {
+    ...(mode === 'offset'
+      ? {}
+      : {
+          pagination: {
+            items: cursorPagination(
+              mode === 'cursor-ordering' ? { cursorStability: 'ordering' } : {},
+            ),
+          },
+        }),
+  })
+
+  const figbird = new Figbird({
+    schema,
+    adapter,
+    clock,
+    retry: false,
+    eventBatchInterval: 0,
+    reconcileCooldown: 0,
+    reconnectJitter: 0,
+    gcTime,
+  })
+
+  const mutateServer = (
+    rng: ReturnType<typeof createRng>,
+    nextIdRef: { current: number },
+  ): string => {
+    const ids = [...rows.keys()]
+    const op = ids.length === 0 ? 0 : rng.int(5)
+    if (op === 0) {
+      const id = nextIdRef.current++
+      const item: Item = {
+        id,
+        rank: rng.int(25),
+        title: `created-${id}`,
+        active: filtered ? rng.bool(0.7) : true,
+        updatedAt: ++rev,
+      }
+      rows.set(id, item)
+      emit('created', item)
+      return `create(id=${id},rank=${item.rank},active=${item.active})`
+    }
+    const id = rng.pick(ids)
+    const existing = rows.get(id)!
+    if (op === 1) {
+      // Value-only patch (same rank, same active)
+      const next: Item = { ...existing, title: `v${++rev}`, updatedAt: rev }
+      rows.set(id, next)
+      emit('patched', next)
+      return `patchValue(id=${id})`
+    }
+    if (op === 2) {
+      // Rank change (may reorder across pages)
+      const next: Item = { ...existing, rank: rng.int(25), updatedAt: ++rev }
+      rows.set(id, next)
+      emit('patched', next)
+      return `patchRank(id=${id},rank=${next.rank})`
+    }
+    if (op === 3 && filtered) {
+      // Toggle filter membership
+      const next: Item = { ...existing, active: !existing.active, updatedAt: ++rev }
+      rows.set(id, next)
+      emit('patched', next)
+      return `toggleActive(id=${id},active=${next.active})`
+    }
+    // Remove
+    rows.delete(id)
+    emit('removed', existing)
+    return `remove(id=${id})`
+  }
+
+  const drainAll = async () => {
+    for (let guard = 0; guard < 200; guard++) {
+      await flushTasks()
+      if (pending.length === 0) {
+        await clock.advance(10)
+        if (pending.length === 0) break
+      }
+      while (pending.length > 0) {
+        pending.shift()!.resolve()
+        await flushTasks()
+      }
+    }
+  }
+
+  const reconnect = () => {
+    for (const listener of reconnectListeners) listener()
+  }
+
+  return { figbird, clock, pending, sortedTruth, mutateServer, drainAll, reconnect }
+}
+
+test('fuzz: .paginate() converges to exact server prefix across offset, opaque cursor, and ordering cursor', async t => {
+  const modes: Mode[] = ['offset', 'cursor-opaque', 'cursor-ordering']
+  for (let seed = 1; seed <= 36; seed++) {
+    const rng = createRng(seed)
+    const mode = modes[(seed - 1) % modes.length]!
+    const filtered = rng.bool(0.5)
+    const includeTotal = rng.bool(0.6)
+    const pageSize = rng.pick([2, 3])
+    const initialCount = rng.int(9)
+    const initialRows: Item[] = Array.from({ length: initialCount }, (_, i) => ({
+      id: i + 1,
+      rank: i * 2 + 1,
+      title: `init-${i + 1}`,
+      active: filtered ? rng.bool(0.75) : true,
+      updatedAt: 1,
+    }))
+    const nextIdRef = { current: initialCount + 1 }
+    const env = createFuzzPaginationEnv(mode, initialRows, { filtered })
+    const trace: string[] = [`seed=${seed} mode=${mode} filtered=${filtered} pageSize=${pageSize}`]
+
+    try {
+      const base = filtered ? env.figbird.q.items.where({ active: true }) : env.figbird.q.items
+      const builder = base.orderBy('rank', 'asc').orderBy('id', 'asc').paginate({
+        pageSize,
+        includeTotal,
+      })
+      const ref = env.figbird.query(builder)
+      const unsub = ref.subscribe(() => {})
+
+      const steps = 24
+      for (let step = 0; step < steps; step++) {
+        const action = rng.int(10)
+        if (action <= 2 && env.pending.length > 0) {
+          // Resolve a random in-flight request (tests out-of-order settlement!)
+          const idx = rng.int(env.pending.length)
+          const req = env.pending.splice(idx, 1)[0]!
+          trace.push(`resolve(${req.label})`)
+          req.resolve()
+        } else if (action <= 5) {
+          trace.push(env.mutateServer(rng, nextIdRef))
+        } else if (action === 6) {
+          trace.push('loadMore()')
+          ref.loadMore()
+        } else if (action === 7) {
+          trace.push('refetch()')
+          ref.refetch()
+        } else if (action === 8) {
+          trace.push('reconnect()')
+          env.reconnect()
+        } else if (env.pending.length > 0) {
+          const req = env.pending.shift()!
+          trace.push(`resolve(${req.label})`)
+          req.resolve()
+        }
+        await flushTasks()
+      }
+
+      await env.drainAll()
+
+      const snap = ref.getSnapshot()
+      const ctx = trace.join(' -> ')
+      t.is(snap.status, 'success', `status should settle to success: ${ctx}`)
+      t.false(snap.isFetching, `isFetching should settle false: ${ctx}`)
+      t.is(snap.error, null, `error should be null: ${ctx}`)
+      if (snap.status !== 'success') continue
+
+      const truth = env.sortedTruth()
+      const ids = snap.data.map(item => item.id)
+      // Zero duplicate IDs
+      t.is(new Set(ids).size, ids.length, `no duplicate rows: ${ctx}`)
+      // Loaded data must equal exact prefix of sorted server truth
+      const expectedPrefix = truth.slice(0, ids.length)
+      t.deepEqual(
+        snap.data.map(r => ({ id: r.id, rank: r.rank, title: r.title, active: r.active })),
+        expectedPrefix.map(r => ({ id: r.id, rank: r.rank, title: r.title, active: r.active })),
+        `prefix must match server truth: ${ctx}`,
+      )
+      // hasMore and total must match server truth (offset pagination only learns
+      // end-of-list on a partial page, so an exact pageSize multiple keeps hasMore true).
+      if (mode !== 'offset') {
+        t.is(snap.pagination?.hasMore, ids.length < truth.length, `hasMore mismatch: ${ctx}`)
+      } else if (ids.length < truth.length) {
+        t.true(snap.pagination?.hasMore, `offset hasMore should be true with unloaded rows: ${ctx}`)
+      } else if (truth.length % pageSize !== 0) {
+        t.false(
+          snap.pagination?.hasMore,
+          `offset hasMore should be false on partial final page: ${ctx}`,
+        )
+      }
+      if (includeTotal) {
+        t.is(snap.pagination?.total, truth.length, `total mismatch: ${ctx}`)
+      }
+      unsub()
+    } finally {
+      env.figbird.dispose()
+    }
+  }
+})
+
+test('fuzz: window() converges to exact visible server slice across offset and cursor scrolls', async t => {
+  const modes: Mode[] = ['offset', 'cursor-opaque', 'cursor-ordering']
+  for (let seed = 101; seed <= 130; seed++) {
+    const rng = createRng(seed)
+    const mode = modes[(seed - 101) % modes.length]!
+    const filtered = rng.bool(0.4)
+    const omitTotal = mode !== 'offset' && rng.bool(0.4)
+    const pageSize = rng.pick([3, 4])
+    const pageCap = rng.bool(0.5) ? 2 : undefined
+    const initialCount = rng.int(14) + 2
+    const initialRows: Item[] = Array.from({ length: initialCount }, (_, i) => ({
+      id: i + 1,
+      rank: i * 2 + 1,
+      title: `w-${i + 1}`,
+      active: filtered ? rng.bool(0.8) : true,
+      updatedAt: 1,
+    }))
+    const nextIdRef = { current: initialCount + 1 }
+    const env = createFuzzPaginationEnv(mode, initialRows, {
+      filtered,
+      omitTotal,
+      ...(pageCap === undefined ? {} : { pageCap }),
+      gcTime: rng.bool(0.5) ? 0 : 60_000,
+    })
+    const trace: string[] = [
+      `seed=${seed} mode=${mode} filtered=${filtered} omitTotal=${omitTotal} pageSize=${pageSize} pageCap=${pageCap ?? 'none'}`,
+    ]
+
+    try {
+      const base = filtered ? env.figbird.q.items.where({ active: true }) : env.figbird.q.items
+      const ref = env.figbird.window(base.orderBy('rank', 'asc').orderBy('id', 'asc'), {
+        pageSize,
+        preloadPages: rng.pick([0, 1]),
+        maxPages: rng.pick([3, 4]),
+      })
+
+      let range = { start: 0, end: pageSize }
+      let unsub = ref.subscribe(() => {}, { range })
+
+      const steps = 24
+      for (let step = 0; step < steps; step++) {
+        const action = rng.int(10)
+        if (action <= 2 && env.pending.length > 0) {
+          const idx = rng.int(env.pending.length)
+          const req = env.pending.splice(idx, 1)[0]!
+          trace.push(`resolve(${req.label})`)
+          req.resolve()
+        } else if (action <= 5) {
+          trace.push(env.mutateServer(rng, nextIdRef))
+        } else if (action <= 7) {
+          // Synchronous range scroll
+          const maxStart = Math.max(0, env.sortedTruth().length - 1)
+          const start = rng.int(maxStart + 3)
+          range = { start, end: start + pageSize }
+          trace.push(`scroll(${range.start}..${range.end})`)
+          unsub()
+          unsub = ref.subscribe(() => {}, { range })
+        } else if (action === 8) {
+          trace.push('refetch()')
+          ref.refetch()
+        } else if (action === 9) {
+          trace.push('reconnect()')
+          env.reconnect()
+        }
+        await flushTasks()
+      }
+
+      await env.drainAll()
+
+      const snap = ref.getSnapshot(range)
+      const ctx = trace.join(' -> ')
+      t.is(snap.status, 'success', `window status should settle to success: ${ctx}`)
+      t.false(snap.isFetching, `window isFetching should settle false: ${ctx}`)
+      t.is(snap.error, null, `window error should be null: ${ctx}`)
+
+      const truth = env.sortedTruth()
+      const visibleEnd = Math.min(range.end, truth.length)
+      for (let idx = range.start; idx < visibleEnd; idx++) {
+        const actual = snap.data.get(idx)
+        const expected = truth[idx]!
+        t.deepEqual(
+          actual
+            ? { id: actual.id, rank: actual.rank, title: actual.title, active: actual.active }
+            : undefined,
+          { id: expected.id, rank: expected.rank, title: expected.title, active: expected.active },
+          `row[${idx}] mismatch: ${ctx}`,
+        )
+      }
+      if (!omitTotal || range.end >= truth.length) {
+        t.is(snap.total, truth.length, `window total mismatch: ${ctx}`)
+      }
+      unsub()
+    } finally {
+      env.figbird.dispose()
+    }
+  }
+})
