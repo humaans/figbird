@@ -13,6 +13,13 @@ import type { MutationActivity } from './mutationTracker.js'
 import { MutationExecutor } from './mutationExecutor.js'
 import { type RegisteredMutation, type ScheduledMutationControl } from './mutationQueue.js'
 import { FetchEventJournal, planFetchRebase } from './fetchRebase.js'
+import {
+  hasMaterializedFindSource,
+  reapplyMaterializedFind,
+  selectMaterializedFind,
+  tryLocalGet,
+  type LocalReadContext,
+} from './localQueryRead.js'
 import { ABSENT, type ProjectionChange } from './mutationLanes.js'
 import type { ForeignKey } from './schema.js'
 import {
@@ -24,7 +31,6 @@ import {
   replayFetchedQueryFromEvents,
   reapplyQueryFromEntities,
   updateQueriesFromEvents,
-  windowLimit,
   type QueryMembershipScope,
 } from './windowMaintenance.js'
 import {
@@ -33,7 +39,6 @@ import {
   type EntityKey,
   type Event,
   type FindQueryConfig,
-  type GetQueryConfig,
   type ItemId,
   type MatchResult,
   type MutationDescriptor,
@@ -52,7 +57,6 @@ import {
 import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
 import { normalizeError } from './errors.js'
 import { isWithinStaleTime } from './staleTime.js'
-import { sameValue } from './valueEquality.js'
 import { findInsertIndex } from './windowDecision.js'
 import { compareValues, type ValueComparator } from './sort.js'
 
@@ -1310,142 +1314,31 @@ export class QueryStore<
     return { ...result, data }
   }
 
-  /**
-   * Pending optimistic creates are readable before the server acknowledges them.
-   * Otherwise, answer a get locally when the service is fully materialized (an `.all()` query
-   * succeeded): the entity cache is the complete row set, so a present entity is
-   * the answer with no roundtrip — realtime events, the reconnect sweep, and
-   * complete-set fetch diffs keep it fresh, the same soundness argument local finds
-   * rely on. Conditions (`.get(id).where(...)`) evaluate locally too when they're
-   * locally decidable — same matcher, same custom-operator registry as finds.
-   *
-   * Falls through to the server whenever the local answer would be an *error*: a
-   * missing entity or a present entity failing the predicate. Completeness makes a
-   * local not-found sound in principle, but those cases are rare, a roundtrip there
-   * is cheap, and the server's error carries the adapter's real error shape (which
-   * apps match on) rather than a synthesized one. Non-local conditions (`$regex`),
-   * `network-only`, and `.server()` reads always go out.
-   */
+  readonly #localReadContext: LocalReadContext<TMeta> = {
+    service: serviceName => this.#state.get(serviceName),
+    isReconciliationOwed: queryId => this.#reconciliation.isOwed(queryId),
+    hasOptimisticCreate: (serviceName, id) =>
+      this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
+    findMeta: window => this.#adapter.findMeta(window),
+  }
+
   #tryLocalGet(
     query: Query<unknown, TMeta, unknown>,
   ): QueryResponse<unknown, TMeta | undefined> | null {
-    const desc = query.desc
-    if (desc.method !== 'get') return null
-    // Gets with non-local conditions stored as 'server-authoritative' at
-    // materialize time — never answered locally.
-    if (query.maintenance.classification !== 'get') return null
-    const service = this.#state.get(desc.serviceName)
-    if (!service) return null
-    const idKey = entityKey(desc.resourceId)
-    const materializedRoot = service.materialized
-      ? service.queries.get(service.materialized.queryId)
-      : undefined
-    const hasFreshMaterializedMember =
-      materializedRoot?.state.status === 'success' &&
-      materializedRoot.state.error === null &&
-      !this.#reconciliation.isOwed(materializedRoot.queryId) &&
-      (service.itemQueryIndex.get(idKey)?.has(materializedRoot.queryId) ?? false)
-    if (
-      !hasFreshMaterializedMember &&
-      (!queryPolicy(query.maintenance).mergeEvents ||
-        !this.#mutationExecutor.hasOptimisticCreate(desc.serviceName, desc.resourceId))
-    )
-      return null
-
-    const config = query.config as GetQueryConfig<unknown, unknown>
-    if (config.server) return null
-    if (config.fetchPolicy === 'network-only') return null
-
-    const entity = service.entities.get(idKey)
-    if (entity === undefined) return null
-
-    const q = queryOfParams(desc.params)
-    if (q && Object.keys(q).length > 0) {
-      // classification === 'get' guarantees the conditions are locally evaluable.
-      if (query.maintenance.matchesLocal(entity) !== true) return null
-    }
-
-    return { data: entity } as QueryResponse<unknown, TMeta | undefined>
+    return tryLocalGet(query, this.#localReadContext)
   }
 
-  #materializedFindSource(query: Query<unknown, TMeta, unknown>): {
-    service: ServiceState<TMeta>
-    root: Query<unknown, TMeta, unknown>
-    compare: NonNullable<Query<unknown, TMeta, unknown>['maintenance']['compare']>
-  } | null {
-    if (query.desc.method !== 'find' || query.desc.page) return null
-    const service = this.#state.get(query.desc.serviceName)
-    if (!service?.materialized) return null
-    if (service.materialized.queryId === query.queryId) return null
-
-    const config = query.config as FindQueryConfig<unknown, unknown>
-    if (config.fetchPolicy === 'network-only') return null
-    if (query.maintenance.classification === 'server-authoritative') return null
-    const compare = query.maintenance.compare
-    if (!compare) return null
-
-    const root = service.queries.get(service.materialized.queryId)
-    return root?.state.status === 'success' &&
-      root.state.error === null &&
-      !this.#reconciliation.isOwed(root.queryId)
-      ? { service, root, compare }
-      : null
-  }
-
-  /** Select a deterministically ordered find from a complete local service. */
   #selectMaterializedFind(
     query: Query<unknown, TMeta, unknown>,
   ): { data: unknown[]; meta: TMeta } | null {
-    const source = this.#materializedFindSource(query)
-    if (!source) return null
-    const { service, root, compare } = source
-    const config = query.config as FindQueryConfig<unknown, unknown>
-
-    const { matchesLocal, skip: windowSkip } = query.maintenance
-    const limit = windowLimit(query)
-    const skip = config.allPages ? 0 : windowSkip
-    const rows: unknown[] = []
-    // The root owns exhaustive membership. The entity cache may also contain rows
-    // discovered by sibling queries, which must not widen derived local finds.
-    for (const id of root.rows.ids) {
-      const entity = service.entities.get(id)
-      if (entity === undefined) continue
-      const match = matchesLocal(entity)
-      // A row local state can't decide makes the local answer unprovable.
-      if (match === 'unknown') return null
-      if (match) rows.push(entity)
-    }
-    rows.sort(compare)
-    const total = rows.length
-    const data = rows.slice(skip, limit !== undefined ? skip + limit : undefined)
-    // The adapter owns the meta envelope — the store only knows the window numbers.
-    return {
-      data,
-      meta: this.#adapter.findMeta({ total, limit: limit ?? total, skip }),
-    }
+    return selectMaterializedFind(query, this.#localReadContext)
   }
 
   #reapplyMaterializedFind(
     service: ServiceState<TMeta>,
     query: Query<unknown, TMeta>,
   ): 'unavailable' | 'unchanged' | 'changed' {
-    if (!queryPolicy(query.maintenance).mergeEvents || query.state.status !== 'success')
-      return 'unavailable'
-    const local = this.#selectMaterializedFind(query)
-    if (!local) return 'unavailable'
-    const previous = query.state.data
-    if (
-      Array.isArray(previous) &&
-      previous.length === local.data.length &&
-      previous.every((row, index) => row === local.data[index]) &&
-      sameValue(query.state.meta, local.meta)
-    )
-      return 'unchanged'
-    commitQuery(service, {
-      ...query,
-      state: { ...query.state, data: local.data, meta: local.meta },
-    })
-    return 'changed'
+    return reapplyMaterializedFind(service, query, this.#localReadContext)
   }
 
   #fetching({ queryId }: { queryId: string }): void {
@@ -1980,7 +1873,7 @@ export class QueryStore<
           queryId !== excludeQueryId &&
           queryPolicy(query.maintenance).mergeEvents &&
           query.state.status === 'success' &&
-          this.#materializedFindSource(query)
+          hasMaterializedFindSource(query, this.#localReadContext)
         ) {
           selectedQueries.add(queryId)
         }

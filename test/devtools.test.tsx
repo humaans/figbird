@@ -1,10 +1,7 @@
 import test from 'ava'
 import { createSchema, service, query, type FigbirdEvent } from '../lib/index.js'
 import { FigbirdEventEmitter } from '../lib/core/events.js'
-import {
-  FigbirdDevtoolsPanel,
-  type DevtoolsInspectionController,
-} from '../lib/devtools/Devtools.js'
+import { FigbirdDevtoolsPanel, type DevtoolsInspectionController } from '../devtools/Devtools.js'
 import {
   createCollector,
   createRemoteCollector,
@@ -12,19 +9,19 @@ import {
   type DevtoolsSnapshot,
   type FigbirdLikeForDevtools,
   type QueryRecord,
-} from '../lib/devtools/collector.js'
+} from '../devtools/collector.js'
 import { ExtensionInspectionSession } from '../extensions/src/inspection.js'
 import { inspectQueryArea } from '../extensions/src/inspectionPage.js'
 import { ExtensionSession } from '../extensions/src/remote.js'
-import { buildDevtoolsModel } from '../lib/devtools/model.js'
+import { buildDevtoolsModel } from '../devtools/model.js'
 import {
   buildActivities,
   buildTraceIndex,
   eventDetails,
   eventPayload,
   rawEventRow,
-} from '../lib/devtools/eventModel.js'
-import { buildTimelineActivities } from '../lib/devtools/timelineModel.js'
+} from '../devtools/eventModel.js'
+import { buildTimelineActivities } from '../devtools/timelineModel.js'
 import { dom, it } from './dom.js'
 import { createTestApp } from './helpers.js'
 

@@ -2,8 +2,8 @@ import { sameValue } from './valueEquality.js'
 import type { Clock, ClockTimer } from './clock.js'
 import { normalizeError } from './errors.js'
 import type { InspectedQuery } from './figbird.js'
-import { RelationalQueryLifetime } from './relationalQueryLifetime.js'
-import type { ColdReadGroup, RelationalQueryState } from './relationalQuery.js'
+import { RelationalQueryLifetime, type ColdReadGroup } from './relationalQueryLifetime.js'
+import type { RelationalQueryState } from './relationalQuery.js'
 import { isWithinStaleTime } from './staleTime.js'
 import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
 import type { RetryDelay } from './queryStore.js'
@@ -46,7 +46,6 @@ export class CustomQueryRef<T> {
   #lastDurationMs: number | undefined
   #totalDurationMs = 0
   #name: string | undefined
-  coldReadGroup: ColdReadGroup = { observed: false }
 
   constructor(
     key: string,
@@ -77,8 +76,11 @@ export class CustomQueryRef<T> {
   setDisplayName(name: string | undefined): void {
     this.#name ??= name
   }
+  get coldReadGroup(): ColdReadGroup {
+    return this.#lifetime.coldReadGroup
+  }
   setColdReadGroup(group: ColdReadGroup): void {
-    this.coldReadGroup = group
+    this.#lifetime.setColdReadGroup(group)
   }
   getSnapshot(): RelationalQueryState<T> {
     return this.#state
@@ -112,13 +114,13 @@ export class CustomQueryRef<T> {
           if (this.#pending) {
             // A render is suspended on this read; hand it over so settling keeps the lease.
             if (this.#lifetime.awaited) {
-              this.#lifetime.handoffToAwaitingRender(() => {
-                if (!this.#lifetime.owned && !this.#pending && this.#state.status === 'error') {
-                  this.#host.onAbandoned()
-                } else {
-                  this.#host.onLeaseExpired()
-                }
-              })
+              this.#lifetime.handoffToAwaitingRender(() =>
+                this.#lifetime.handleLeaseExpired(
+                  () => !this.#pending && this.#state.status === 'error',
+                  () => this.#host.onAbandoned(),
+                  () => this.#host.onLeaseExpired(),
+                ),
+              )
             }
             return false
           }
@@ -174,19 +176,11 @@ export class CustomQueryRef<T> {
 
   releaseColdStart(observed = true): void {
     if (this.#state.status === 'error') {
-      const stillFailed = () => this.#state.status === 'error'
-      const abandon = () => this.#host.onAbandoned()
-      // Only a reader that threw the failure to its boundary may arm a retry. If no
-      // reader in a parallel group has rendered the failure yet, leave an unowned error
-      // in place too so a slow render still throws it instead of restarting on its own.
-      if (observed) {
-        this.coldReadGroup.observed = true
-        this.#lifetime.failedReadObserved(stillFailed, abandon)
-      } else if (this.coldReadGroup.observed) {
-        // Another member of this parallel group already threw to the boundary, so arm a
-        // retry (if held) or abandon (if unowned) so the boundary reset retries this too.
-        this.#lifetime.failedReadObserved(stillFailed, abandon)
-      }
+      this.#lifetime.observeColdFailure(
+        observed,
+        () => this.#state.status === 'error',
+        () => this.#host.onAbandoned(),
+      )
       return
     }
     if (this.#lifetime.canAbandon() && !this.#pending)
@@ -197,13 +191,13 @@ export class CustomQueryRef<T> {
   }
 
   retainRenderRead(onExpire: () => void): void {
-    this.#lifetime.retainRenderRead(() => {
-      if (!this.#lifetime.owned && !this.#pending && this.#state.status === 'error') {
-        this.#host.onAbandoned()
-      } else {
-        onExpire()
-      }
-    })
+    this.#lifetime.retainRenderRead(() =>
+      this.#lifetime.handleLeaseExpired(
+        () => !this.#pending && this.#state.status === 'error',
+        () => this.#host.onAbandoned(),
+        onExpire,
+      ),
+    )
   }
 
   canEvictAbandonedRead(): boolean {

@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/devtools.yml
+      - devtools/**
       - extensions/**
       - lib/**
       - Makefile
@@ -15,6 +16,7 @@ on:
       - master
     paths:
       - .github/workflows/devtools.yml
+      - devtools/**
       - extensions/**
       - lib/**
       - Makefile

@@ -3,6 +3,7 @@ import { createMutationsProxy, type MutationsProxy } from './mutations.js'
 import type { Schema } from './schema.js'
 import type { MutationDescriptor } from './queryTypes.js'
 import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
+import { sameValue } from './valueEquality.js'
 
 export type MutationQueueStatus = 'idle' | 'scheduled' | 'saving' | 'retrying' | 'failed'
 
@@ -521,7 +522,7 @@ export class MutationQueue<S extends Schema> {
     if (!current || current.method !== 'patch' || next.method !== 'patch') return false
     if (item.ready || item.settled) return false
     if (current.serviceName !== next.serviceName || current.id !== next.id) return false
-    if (!structurallyEqual(current.params, next.params)) return false
+    if (!sameValue(current.params, next.params)) return false
     if (typeof current.optimistic !== 'boolean' || typeof next.optimistic !== 'boolean')
       return false
     if (current.optimistic !== next.optimistic) return false
@@ -566,41 +567,4 @@ export class MutationQueue<S extends Schema> {
       pending.registration?.cancel(new MutationQueueDiscardedError())
     }
   }
-}
-
-function structurallyEqual(
-  left: unknown,
-  right: unknown,
-  seen: Map<object, object> = new Map(),
-): boolean {
-  if (Object.is(left, right)) return true
-  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false
-  if (left instanceof Date || right instanceof Date) {
-    return left instanceof Date && right instanceof Date && left.getTime() === right.getTime()
-  }
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
-    const previous = seen.get(left)
-    if (previous) return previous === right
-    seen.set(left, right)
-    return left.every((value, index) => structurallyEqual(value, right[index], seen))
-  }
-  if (Object.getPrototypeOf(left) !== Object.getPrototypeOf(right)) return false
-  const prototype = Object.getPrototypeOf(left)
-  if (prototype !== Object.prototype && prototype !== null) return false
-  const previous = seen.get(left)
-  if (previous) return previous === right
-  seen.set(left, right)
-  const leftRecord = left as Record<string, unknown>
-  const rightRecord = right as Record<string, unknown>
-  const leftKeys = Object.keys(leftRecord)
-  const rightKeys = Object.keys(rightRecord)
-  return (
-    leftKeys.length === rightKeys.length &&
-    leftKeys.every(
-      key =>
-        Object.prototype.hasOwnProperty.call(rightRecord, key) &&
-        structurallyEqual(leftRecord[key], rightRecord[key], seen),
-    )
-  )
 }

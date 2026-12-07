@@ -39,6 +39,6 @@
     // JSX support (for React)
     "jsx": "react-jsx"
   },
-  "include": ["lib/**/*", "test/**/*", "extensions/src/**/*"],
+  "include": ["lib/**/*", "devtools/**/*", "test/**/*", "extensions/src/**/*"],
   "exclude": ["node_modules", "dist", "coverage", "docs"]
 }

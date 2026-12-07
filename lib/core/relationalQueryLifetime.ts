@@ -22,6 +22,11 @@ interface PrefetchLease {
   timer: ClockTimer
 }
 
+/** Shared identity for a `useQueries()` parallel suspension so failures release together. */
+export interface ColdReadGroup {
+  observed: boolean
+}
+
 /**
  * Who holds one query identity, and what a new holder should do about freshness.
  *
@@ -44,6 +49,7 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
   #prefetch: PrefetchLease | null = null
   #failedReadRetryArmed = false
   #failedReadRetryGeneration = 0
+  #coldReadGroup: ColdReadGroup = { observed: false }
   readonly #renderRead: RenderRead
 
   constructor(clock: Clock, defaultStaleTime: number) {
@@ -130,13 +136,45 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
     return !this.owned && !this.awaited
   }
 
+  get coldReadGroup(): ColdReadGroup {
+    return this.#coldReadGroup
+  }
+
+  setColdReadGroup(group: ColdReadGroup): void {
+    this.#coldReadGroup = group
+  }
+
+  /**
+   * Release a failed cold read: only a reader that threw the failure to its boundary
+   * may arm a retry. If no reader in a parallel group has rendered the failure yet,
+   * leave an unowned error in place so a slow render still throws it.
+   */
+  observeColdFailure(observed: boolean, stillFailed: () => boolean, abandon: () => void): void {
+    if (observed) {
+      this.#coldReadGroup.observed = true
+      this.#failedReadObserved(stillFailed, abandon)
+    } else if (this.#coldReadGroup.observed) {
+      this.#failedReadObserved(stillFailed, abandon)
+    }
+  }
+
+  /** Drop an unowned failed read when its render lease expires; otherwise defer to caller. */
+  handleLeaseExpired(
+    shouldAbandon: () => boolean,
+    abandon: () => void,
+    fallback: () => void,
+  ): void {
+    if (!this.owned && shouldAbandon()) abandon()
+    else fallback()
+  }
+
   /**
    * A Suspense reader threw this query's failure to its error boundary. With no
    * owner the failed query is dropped, so a boundary retry starts a fresh one.
    * Any active owner (subscriber, `prepare()`, prefetch) keeps it alive, so the
    * retry is armed to refetch in place instead.
    */
-  failedReadObserved(stillFailed: () => boolean, abandon: () => void): void {
+  #failedReadObserved(stillFailed: () => boolean, abandon: () => void): void {
     if (this.owned) {
       this.#armFailedReadRetry()
       return

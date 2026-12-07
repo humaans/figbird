@@ -1,7 +1,11 @@
 import type { Clock } from './clock.js'
-import { RelationalQueryLifetime } from './relationalQueryLifetime.js'
-import { ChunkedRelationQuery, type ChunkedRelationSnapshot } from './relationChunks.js'
-import { compileRelations, type RelationPlan, type RelationQueryPlan } from './relationPlan.js'
+import { RelationalQueryLifetime, type ColdReadGroup } from './relationalQueryLifetime.js'
+import { compileRelations, type RelationPlan } from './relationPlan.js'
+import { RelationTree } from './relationTree.js'
+import {
+  subscribeRelationalFilterInvalidations,
+  type RelationalFilterInvalidationStore,
+} from './relationalFilterInvalidation.js'
 import { hashObject } from './hash.js'
 import type { MatcherContext, PageSource } from '../adapters/adapter.js'
 import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMaintenance.js'
@@ -11,54 +15,37 @@ import type { QueryRef } from './queryRef.js'
 import type { QueryLifecycleConfig } from './queryIdentity.js'
 import type {
   MatchResult,
-  ProcessedProjectionEvent,
   ProcessedCacheEvent,
   QueryConfig,
   QueryDescriptor,
   QueryGraphRef,
-  RealtimeInvalidation,
   ServiceState,
 } from './queryTypes.js'
 import {
   PagedQueryRoot,
   SingleQueryRoot,
-  subscribeAndSeed,
   type PaginatedRootSource,
   type InspectedPagination,
   type RelationalPaginationState,
   type RootMetadata,
   type RootSource,
 } from './queryRoots.js'
+import { createRelationAssembler, type AssembledRelationData } from './relationalAssembly.js'
 import {
-  createRelationAssembler,
-  embeddedIds,
-  perParentSource,
-  sourceSet,
-  uniqueSourceValues,
-  type AssembledRelationData,
-} from './relationalAssembly.js'
-import {
-  collectRelationalFilterDependencies,
-  type RelationalFilterDependency,
   createRelationalFilterMatcher,
-  getFieldValue,
   hasRelationalFilter,
   relationalFilterServerReasons,
-  shouldRefetchRelationalFilterQuery,
 } from './relationalFilters.js'
 import type { AnySchema, Schema } from './schema.js'
 import { resolveServicePath } from './schema.js'
 import type { ValueComparator } from './sort.js'
 
 export type { RelationalPaginationState } from './queryRoots.js'
+export type { ColdReadGroup } from './relationalQueryLifetime.js'
 
-// This module is organised top-down: the consumer-facing RelationalQueryRef first,
-// followed by its relation-subscription machinery. Root query execution lives in
-// queryRoots.ts and the pure assembly pass lives in relationalAssembly.ts.
-
-// Above this many parents, a windowed relation's per-parent queries are almost
-// certainly the wrong shape (N requests for one screen) — warn and point at embed.
-const WINDOWED_RELATION_FANOUT_WARN_THRESHOLD = 10
+// Root query execution lives in queryRoots.ts, relation subscriptions live in
+// relationTree.ts, filter invalidation lives in relationalFilterInvalidation.ts,
+// and the pure assembly pass lives in relationalAssembly.ts.
 
 /**
  * The narrow contract the relational engine needs from a Figbird instance. Keeping
@@ -77,14 +64,9 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
     pageSource?(serviceName: string): PageSource<TParams, TMeta> | undefined
   }
   clock: Clock
-  queryStore: {
+  queryStore: RelationalFilterInvalidationStore & {
     isObservabilityActive(): boolean
     readonly fetchRevision: number
-    subscribeToProcessedEvents(fn: (event: ProcessedCacheEvent) => void): () => void
-    subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void
-    subscribeToProjectionSettlements(fn: (event: ProcessedProjectionEvent) => void): () => void
-    ensureRealtimeSubscription(serviceName: string): () => void
-    reapplyQuery(queryId: string, mutationLaneKeys: ReadonlySet<string>): void
     /** The instance's value comparator, shared with every store-side sort. */
     readonly compare: ValueComparator
   }
@@ -128,39 +110,6 @@ export type RelationalQueryState<T> =
       pagination?: RelationalPaginationState
     }
 
-/** A junction owns both hops; each map key represents one declared relation. */
-type RelationSub<TMeta extends Record<string, unknown>> =
-  | { kind: 'empty' }
-  | { kind: 'fanIn'; query: ChunkedRelationQuery<TMeta> }
-  | {
-      kind: 'junction'
-      junction: ChunkedRelationQuery<TMeta>
-      /** Opened once every junction chunk has produced rows. */
-      destination: ChunkedRelationQuery<TMeta> | null
-    }
-  | {
-      kind: 'perParent'
-      sourceKey: string
-      children: Map<
-        string,
-        {
-          queryRef: QueryRef<unknown[], unknown, TMeta>
-          unsub: () => void
-        }
-      >
-    }
-
-/** Result of gathering every relation's current data ahead of assembly. */
-type GatherResult = {
-  kind: 'ready' | 'loading' | 'error'
-  error: Error | null
-  isFetching: boolean
-  /** Data refs keyed for change detection (includes junction/per-parent sub-keys). */
-  dataRefs: Map<string, unknown[] | null>
-  /** Ready node data shaped for the pure assembly pass. */
-  assembly: Map<string, AssembledRelationData>
-}
-
 export interface InspectedRelationalQuery {
   key: string
   name?: string
@@ -199,11 +148,6 @@ interface RelationalQueryOptions {
  */
 const RELATIONAL_QUERY_REF_BRAND = Symbol.for('figbird.relationalQueryRef')
 
-/** Shared identity and failure-observation state for queries suspended together. */
-export interface ColdReadGroup {
-  observed: boolean
-}
-
 export class RelationalQueryRef<
   T,
   S extends Schema = AnySchema,
@@ -226,10 +170,7 @@ export class RelationalQueryRef<
   #root: RootSource | null = null
   #pagedRoot: PaginatedRootSource | null = null
 
-  // Per-relation state, keyed by dotted relation path (e.g. "comments" or
-  // "comments.reactions"). A relation is "synced" once its entry exists here — even a
-  // kind:'empty' entry counts, so loading detection doesn't hang on empty relations.
-  #relationSubs: Map<string, RelationSub<TMeta>> = new Map()
+  readonly #relations: RelationTree<TMeta>
   #lifetime: RelationalQueryLifetime<(state: RelationalQueryState<T>) => void>
   #processedEventUnsub: (() => void) | null = null
   // Strictest active subscriber freshness tolerance — applied to newly-created
@@ -261,19 +202,13 @@ export class RelationalQueryRef<
   #lastGatherWasPartial = false
   #assembleRelations: ReturnType<typeof createRelationAssembler> | null = null
 
-  // Relation keys that already produced a fan-out warning — warn once per relation,
-  // not on every sync pass.
-  #fanOutWarnedKeys: Set<string> = new Set()
-
-  #coldReadGroup: ColdReadGroup = { observed: false }
-
   /** @internal Queries suspended together share one abandoned-read retention unit. */
   get coldReadGroup(): ColdReadGroup {
-    return this.#coldReadGroup
+    return this.#lifetime.coldReadGroup
   }
 
   setColdReadGroup(group: ColdReadGroup): void {
-    this.#coldReadGroup = group
+    this.#lifetime.setColdReadGroup(group)
   }
 
   #onIdle: (() => void) | null
@@ -282,8 +217,6 @@ export class RelationalQueryRef<
   #name: string | undefined
   #rootOverride: RelationalRootOverride | null
   #relationPlans: RelationPlan[]
-  #pendingRelationSyncs = new Map<RelationPlan[], unknown[]>()
-  #syncingRelations = false
 
   constructor(
     host: RelationalQueryHost<TParams, TMeta, TQuery>,
@@ -303,6 +236,13 @@ export class RelationalQueryRef<
     this.#defaultStaleTime = options?.defaultStaleTime ?? 0
     this.#lifetime = new RelationalQueryLifetime(host.clock, this.#defaultStaleTime)
     this.#rootOverride = options?.root ?? null
+    this.#relations = new RelationTree<TMeta>({
+      rootService: ast.service,
+      query: (desc, config) => this.#query(desc, config),
+      staleTime: () => this.#staleTime,
+      graph: (path, role) => this.#graph(path, role),
+      onChange: () => this.#notifyListeners(),
+    })
   }
 
   /** Returns internal details of this query reference (for debugging/testing). */
@@ -327,7 +267,7 @@ export class RelationalQueryRef<
     for (const queryId of this.#root?.queryIds() ?? []) {
       nodes.push({ path: '(root)', queryId })
     }
-    for (const { queryRef, path, role } of this.#queryLeaves()) {
+    for (const { queryRef, path, role } of this.#relations.leaves()) {
       nodes.push({ path, ...(role ? { role } : {}), queryId: queryRef.details().queryId })
     }
     const snapshot = this.getSnapshot()
@@ -453,37 +393,10 @@ export class RelationalQueryRef<
   #ensureFresh(staleTime: number, fetchedAfter?: number): void {
     if (!this.#graphRunId) this.#beginGraphRun()
     this.#root?.ensureFresh(staleTime, this.#graph('(root)'), fetchedAfter)
-    for (const { queryRef, path, role } of this.#queryLeaves()) {
+    for (const { queryRef, path, role } of this.#relations.leaves()) {
       queryRef.ensureFresh({ staleTime, graph: this.#graph(path, role), fetchedAfter })
     }
     this.#scheduleGraphRunCompletion(this.getSnapshot())
-  }
-
-  *#queryLeaves(): Generator<{
-    queryRef: QueryRef<unknown[], unknown, TMeta>
-    path: string
-    role?: 'junction'
-  }> {
-    for (const [path, sub] of this.#relationSubs) {
-      switch (sub.kind) {
-        case 'empty':
-          break
-        case 'fanIn':
-          for (const queryRef of sub.query.queryRefs()) yield { queryRef, path }
-          break
-        case 'junction':
-          for (const queryRef of sub.junction.queryRefs()) {
-            yield { queryRef, path, role: 'junction' }
-          }
-          for (const queryRef of sub.destination?.queryRefs() ?? []) yield { queryRef, path }
-          break
-        case 'perParent':
-          for (const child of sub.children.values()) {
-            yield { queryRef: child.queryRef, path }
-          }
-          break
-      }
-    }
   }
 
   #scheduleCleanup(): void {
@@ -517,7 +430,7 @@ export class RelationalQueryRef<
     if (root.phase === 'error') return this.#errorSnapshot(root.error!)
     if (root.phase === 'loading') return this.#fetchingSnapshot()
 
-    const gathered = this.#gatherRelationData()
+    const gathered = this.#relations.gather(this.#relationPlans, this.#lastRelationAssembly)
     if (gathered.kind === 'loading' && this.#lastSnapshot?.status !== 'success') {
       return this.#fetchingSnapshot()
     }
@@ -586,7 +499,7 @@ export class RelationalQueryRef<
 
   /**
    * While the root is fetching but we already have a successful snapshot, keep it on
-   * screen. Relation loading is handled node-by-node in #gatherRelationData instead.
+   * screen. Relation loading is handled node-by-node in RelationTree.gather instead.
    */
   #fetchingSnapshot(): RelationalQueryState<T> {
     if (this.#lastSnapshot?.status === 'success') {
@@ -676,143 +589,6 @@ export class RelationalQueryRef<
   }
 
   /**
-   * Walk the compiled plan collecting every relation's current data. Loading and errors
-   * are aggregate state, not short-circuits: ready siblings and parent edges remain
-   * available for assembly while one leaf settles. The caller overlays this partial
-   * assembly onto the previous one, giving relational queries node-level SWR rather
-   * than rolling the entire graph back.
-   */
-  #gatherRelationData(
-    plans: RelationPlan[] = this.#relationPlans,
-    acc: {
-      kind: GatherResult['kind']
-      error: Error | null
-      isFetching: boolean
-      dataRefs: Map<string, unknown[] | null>
-      assembly: Map<string, AssembledRelationData>
-    } = {
-      kind: 'ready',
-      error: null,
-      isFetching: false,
-      dataRefs: new Map(),
-      assembly: new Map(),
-    },
-  ): GatherResult {
-    const loading = () => {
-      if (acc.kind === 'ready') acc.kind = 'loading'
-      acc.isFetching = true
-    }
-    const failed = (error: Error) => {
-      acc.kind = 'error'
-      acc.error ??= error
-    }
-    // Chunked hops expose the rows of their resolved chunks even while a new chunk
-    // loads, so existing parents keep fresh relations when the id set grows.
-    const track = (s: ChunkedRelationSnapshot) => {
-      if (s.status === 'loading') loading()
-      else if (s.status === 'error') failed(s.error!)
-      acc.error ??= s.error
-      acc.isFetching ||= s.isFetching
-    }
-    for (const plan of plans) {
-      const { key } = plan
-      const sub = this.#relationSubs.get(key)
-
-      if (plan.kind === 'missing') {
-        // Missing relationship definition was warned about in sync, which parks an
-        // 'empty' sub so rendering doesn't block on it.
-        if (sub) {
-          acc.dataRefs.set(key, null)
-          acc.assembly.set(key, { kind: 'none' })
-        }
-        continue
-      }
-
-      // Relations are synced lazily from parent success; a declared relation whose
-      // sub doesn't exist yet simply hasn't been reached — the snapshot is loading.
-      if (!sub) {
-        acc.dataRefs.set(key, null)
-        loading()
-        continue
-      }
-
-      switch (sub.kind) {
-        case 'empty': {
-          // No parent rows ⇒ no nested subs exist either; nothing to recurse into.
-          acc.dataRefs.set(key, null)
-          acc.assembly.set(key, { kind: 'none' })
-          break
-        }
-        case 'fanIn': {
-          const s = sub.query.snapshot()
-          track(s)
-          acc.dataRefs.set(key, s.rows)
-          acc.assembly.set(key, { kind: 'fanIn', items: s.rows })
-          this.#gatherRelationData(plan.children, acc)
-          break
-        }
-        case 'junction': {
-          const js = sub.junction.snapshot()
-          track(js)
-          acc.dataRefs.set(`${key}#junction`, js.rows)
-          if (!sub.destination) {
-            acc.dataRefs.set(key, null)
-            acc.assembly.set(key, this.#pendingJunctionAssembly(key, js.rows))
-            loading()
-            continue
-          }
-          const ds = sub.destination.snapshot()
-          track(ds)
-          acc.dataRefs.set(key, ds.rows)
-          acc.assembly.set(key, { kind: 'junction', items: ds.rows, junctionItems: js.rows })
-          this.#gatherRelationData(plan.children, acc)
-          break
-        }
-        case 'perParent': {
-          acc.dataRefs.set(key, null)
-          const previous = this.#lastRelationAssembly?.get(key)
-          const byParent = new Map<string, unknown[]>()
-          for (const [childKey, child] of sub.children) {
-            const s = child.queryRef.getSnapshot()
-            if (!s || s.status === 'loading') {
-              acc.dataRefs.set(`${key}#parent:${childKey}`, null)
-              const stale = previous?.kind === 'perParent' ? previous.byParent.get(childKey) : null
-              if (stale) byParent.set(childKey, stale)
-              loading()
-              continue
-            }
-            if (s.status === 'error') {
-              acc.dataRefs.set(`${key}#parent:${childKey}`, null)
-              const stale = previous?.kind === 'perParent' ? previous.byParent.get(childKey) : null
-              if (stale) byParent.set(childKey, stale)
-              failed(s.error)
-              continue
-            }
-            acc.error ??= s.error
-            acc.isFetching ||= s.isFetching
-            acc.dataRefs.set(`${key}#parent:${childKey}`, s.data as unknown[])
-            byParent.set(childKey, s.data as unknown[])
-          }
-          acc.assembly.set(key, { kind: 'perParent', byParent })
-          this.#gatherRelationData(plan.children, acc)
-          break
-        }
-      }
-    }
-
-    return acc
-  }
-
-  #pendingJunctionAssembly(key: string, junctionItems: unknown[]): AssembledRelationData {
-    const previous = this.#lastRelationAssembly?.get(key)
-    return {
-      kind: 'junction',
-      items: previous?.kind === 'junction' ? previous.items : [],
-      junctionItems,
-    }
-  }
-
-  /**
    * Refetch the whole graph. The root and every currently materialized relation leaf
    * are independent store queries, so refreshing only the root can leave relation-only
    * server changes invisible (especially for snapshot queries).
@@ -822,7 +598,7 @@ export class RelationalQueryRef<
     this.#beginGraphRun()
     this.#root?.refetch(this.#graph('(root)'))
     const seen = new Set<QueryRef<unknown[], unknown, TMeta>>()
-    for (const { queryRef, path, role } of this.#queryLeaves()) {
+    for (const { queryRef, path, role } of this.#relations.leaves()) {
       if (seen.has(queryRef)) continue
       seen.add(queryRef)
       queryRef.refetch({ graph: this.#graph(path, role) })
@@ -849,7 +625,7 @@ export class RelationalQueryRef<
       // Sync (create/recreate/dispose) relation queries based on current root data.
       // Called on every root success — not just first — so realtime-inserted root
       // entities cause their relations to be fetched.
-      if (hasRelations) this.#syncRelations(rows, this.#relationPlans)
+      if (hasRelations) this.#relations.sync(rows, this.#relationPlans)
     }
     const matcherConfig = hasRelationalFilter(this.#schema, this.#ast)
       ? {
@@ -997,385 +773,18 @@ export class RelationalQueryRef<
     this.#scheduleGraphRunCompletion(this.getSnapshot())
   }
 
-  /**
-   * Drain ready relation levels until no new work remains. Warm subscriptions can
-   * produce rows synchronously; they enqueue the next level instead of recursing.
-   * A level queued again while waiting uses its latest parent rows.
-   */
-  #syncRelations(parentData: unknown[], plans: RelationPlan[]): void {
-    if (plans.length === 0) return
-    this.#pendingRelationSyncs.set(plans, parentData)
-    if (this.#syncingRelations) return
-    this.#syncingRelations = true
-    try {
-      while (this.#pendingRelationSyncs.size > 0) {
-        const next = this.#pendingRelationSyncs.entries().next()
-        if (next.done) break
-        const [readyPlans, rows] = next.value
-        this.#pendingRelationSyncs.delete(readyPlans)
-        this.#syncRelationLevel(rows, readyPlans)
-      }
-    } finally {
-      this.#syncingRelations = false
-      this.#pendingRelationSyncs.clear()
-    }
-  }
-
-  /**
-   * Reconcile subscriptions with the current parent rows at one relation level.
-   * New source values grow the subscription in new `$in` chunks; existing chunks
-   * stay live. Empty source values settle immediately rather than stay loading.
-   * Ready child rows enqueue their nested relation levels through #syncRelations.
-   *
-   * Three relation kinds are supported:
-   * - single-hop 'one' / 'many' queries use `$in` on `destField`, keyed by `sourceField`;
-   * - 'embedded' flattens each parent's list of destination ids into the same query,
-   *   without a junction;
-   * - two-hop 'many' with `via` fetches the junction first, then the destination
-   *   using ids collected from the junction.
-   * Windowed relations use a separate query per parent instead of a shared fan-in.
-   */
-  #syncRelationLevel(parentData: unknown[], plans: RelationPlan[]): void {
-    for (const plan of plans) {
-      switch (plan.kind) {
-        case 'missing':
-          console.warn(`Relationship "${plan.name}" not found for service "${plan.service}"`)
-          if (!this.#relationSubs.has(plan.key)) {
-            this.#relationSubs.set(plan.key, { kind: 'empty' })
-          }
-          break
-        case 'junction':
-          this.#syncJunctionRelation(parentData, plan)
-          break
-        case 'perParent':
-          this.#syncPerParentRelation(parentData, plan)
-          break
-        case 'fanIn': {
-          let sub = this.#relationSubs.get(plan.key)
-          if (sub?.kind !== 'fanIn') {
-            sub = { kind: 'fanIn', query: this.#chunkedRelation(plan, plan.destination) }
-            this.#relationSubs.set(plan.key, sub)
-          }
-          this.#syncFanInRelation(parentData, plan, sub.query)
-          break
-        }
-      }
-    }
-  }
-
-  /** A chunked `$in` hop whose chunks each run as an ordinary relation query. */
-  #chunkedRelation(
-    plan: Exclude<RelationPlan, { kind: 'missing' }>,
-    target: RelationQueryPlan,
-    onReady?: () => void,
-    role?: 'junction',
-  ): ChunkedRelationQuery<TMeta> {
-    const query: ChunkedRelationQuery<TMeta> = new ChunkedRelationQuery(
-      values => this.#query(target.descriptor({ $in: values }), target.config),
-      (queryRef, onSuccess) =>
-        subscribeAndSeed(
-          queryRef,
-          onSuccess,
-          () => this.#notifyListeners(),
-          this.#staleTime,
-          this.#graph(plan.key, role),
-        ),
-      row => getFieldValue(row, target.field),
-      () => (onReady ? onReady() : this.#syncNestedFanIn(query, plan)),
-    )
-    return query
-  }
-
-  /**
-   * Nested relations follow the rows of every referenced id, once each chunk has
-   * produced rows.
-   */
-  #syncNestedFanIn(
-    query: ChunkedRelationQuery<TMeta>,
-    plan: Exclude<RelationPlan, { kind: 'missing' }>,
-  ): void {
-    if (plan.children.length === 0) return
-    const rows = query.readyRows()
-    if (rows) this.#syncRelations(rows, plan.children)
-  }
-
-  /** Sync a fan-in's chunks, whether owned by the root map or a junction. */
-  #syncFanInRelation(
-    parentData: unknown[],
-    plan: Exclude<RelationPlan, { kind: 'missing' }>,
-    query: ChunkedRelationQuery<TMeta>,
-  ): void {
-    const relDef = plan.definition
-    // Collect the set of ids we need to IN(...) for this relation. For 'embedded' the
-    // parent's sourceField is itself a list — flat-map across parents.
-    if (relDef.cardinality === 'embedded') {
-      const all: (string | number)[] = []
-      for (const item of parentData) {
-        const list = embeddedIds(item, plan)
-        if (list) for (const v of list) all.push(v)
-      }
-      query.sync(sourceSet(all))
-    } else {
-      query.sync(uniqueSourceValues(parentData, relDef.sourceField))
-    }
-    // Also covers an unchanged id set whose chunks already resolved: their nested
-    // relations still need syncing.
-    this.#syncNestedFanIn(query, plan)
-  }
-
-  #syncPerParentRelation(
-    parentData: unknown[],
-    plan: Exclude<RelationPlan, { kind: 'missing' }>,
-  ): void {
-    const { definition: relDef, key } = plan
-    const filters = new Map<string, string | number | { $in: (string | number)[] }>()
-    for (const item of parentData) {
-      const source = perParentSource(item, relDef)
-      if (source) filters.set(source.key, source.filter)
-    }
-    const newSourceKey = JSON.stringify([...filters.keys()].sort())
-
-    const existing = this.#relationSubs.get(key)
-    if (existing?.kind === 'perParent' && existing.sourceKey === newSourceKey) {
-      this.#syncNestedWindowedRelationIfReady(existing, plan)
-      return
-    }
-
-    if (existing && existing.kind !== 'perParent') this.#disposeRelationSub(existing)
-
-    if (filters.size === 0) {
-      if (existing?.kind === 'perParent') this.#disposeRelationSub(existing)
-      this.#relationSubs.set(key, { kind: 'empty' })
-      if (plan.children.length > 0) this.#syncRelations([], plan.children)
-      return
-    }
-
-    if (
-      filters.size > WINDOWED_RELATION_FANOUT_WARN_THRESHOLD &&
-      !this.#fanOutWarnedKeys.has(key)
-    ) {
-      this.#fanOutWarnedKeys.add(key)
-      console.warn(
-        `figbird: windowed relation "${key}" on service "${this.#ast.service}" is fanning out ` +
-          `${filters.size} per-parent queries (one per parent, because per-parent ` +
-          '$limit/$skip windows cannot be expressed as a single find). For list screens, ' +
-          'consider a server-materialized id-list field declared with the `embed` relation ' +
-          'kind instead — it collapses this to one batched IN(...) fetch.',
-      )
-    }
-
-    const entry: Extract<RelationSub<TMeta>, { kind: 'perParent' }> = existing?.kind === 'perParent'
-      ? existing
-      : { kind: 'perParent', sourceKey: newSourceKey, children: new Map() }
-    entry.sourceKey = newSourceKey
-    const previousChildren = entry.children
-    entry.children = new Map()
-    this.#relationSubs.set(key, entry)
-
-    for (const [childKey, filter] of filters) {
-      const retained = previousChildren.get(childKey)
-      if (retained) {
-        entry.children.set(childKey, retained)
-        continue
-      }
-      const queryRef = this.#query(plan.destination.descriptor(filter), plan.destination.config)
-      const unsub = queryRef.subscribe(
-        state => {
-          if (state.status === 'success') {
-            this.#syncNestedWindowedRelationIfReady(entry, plan)
-          }
-          this.#notifyListeners()
-        },
-        { staleTime: this.#staleTime, graph: this.#graph(key) },
-      )
-
-      entry.children.set(childKey, { queryRef, unsub })
-    }
-
-    for (const [childKey, child] of previousChildren) {
-      if (!entry.children.has(childKey)) child.unsub()
-    }
-    this.#syncNestedWindowedRelationIfReady(entry, plan)
-  }
-
-  #syncNestedWindowedRelationIfReady(
-    sub: RelationSub<TMeta> & { kind: 'perParent' },
-    plan: Exclude<RelationPlan, { kind: 'missing' }>,
-  ): void {
-    if (plan.children.length === 0) return
-    const childData = this.#perParentDataIfReady(sub)
-    if (childData) {
-      this.#syncRelations(childData, plan.children)
-    }
-  }
-
-  /**
-   * Sync a two-hop `many` relation (junction-table many-to-many).
-   *
-   * Phase 1: collect parent ids from `via.sourceField`, fetch the junction with
-   *   `WHERE via.destField IN (parentIds)` (plus any `via.query`).
-   * Phase 2: when the junction resolves, collect dest ids from `relDef.sourceField`
-   *   on the junction items and fetch the destination with
-   *   `WHERE relDef.destField IN (destIds)` (plus `relDef.query` and `relAST.query`).
-   */
-  #syncJunctionRelation(
-    parentData: unknown[],
-    plan: Extract<RelationPlan, { kind: 'junction' }>,
-  ): void {
-    let sub = this.#relationSubs.get(plan.key)
-    if (sub?.kind !== 'junction') {
-      // The junction never windows from the consumer's API surface; it must be
-      // exhaustive for the parents we asked about so assembly doesn't drop edges.
-      const entry: Extract<RelationSub<TMeta>, { kind: 'junction' }> = {
-        kind: 'junction',
-        junction: this.#chunkedRelation(
-          plan,
-          plan.junction,
-          () => this.#syncDestFromJunction(entry, plan),
-          'junction',
-        ),
-        destination: null,
-      }
-      sub = entry
-      this.#relationSubs.set(plan.key, sub)
-    }
-    sub.junction.sync(uniqueSourceValues(parentData, plan.definition.via!.sourceField))
-    this.#syncDestFromJunction(sub, plan)
-  }
-
-  #syncDestFromJunction(
-    sub: Extract<RelationSub<TMeta>, { kind: 'junction' }>,
-    plan: Extract<RelationPlan, { kind: 'junction' }>,
-  ): void {
-    const junctionItems = sub.junction.readyRows()
-    if (!junctionItems) return
-    sub.destination ??= this.#chunkedRelation(plan, plan.destination)
-    this.#syncFanInRelation(junctionItems, plan, sub.destination)
-  }
-
-  #perParentDataIfReady(sub: RelationSub<TMeta> & { kind: 'perParent' }): unknown[] | null {
-    const rows: unknown[] = []
-    for (const child of sub.children.values()) {
-      const state = child.queryRef.getSnapshot()
-      if (state?.status !== 'success') return null
-      rows.push(...(state.data as unknown[]))
-    }
-    return rows
-  }
-
-  #disposeRelationSub(sub: RelationSub<TMeta>): void {
-    switch (sub.kind) {
-      case 'empty':
-        return
-      case 'fanIn':
-        sub.query.dispose()
-        return
-      case 'junction':
-        sub.junction.dispose()
-        sub.destination?.dispose()
-        return
-      case 'perParent':
-        for (const child of sub.children.values()) {
-          child.unsub()
-        }
-        return
-    }
-  }
-
   #subscribeToRelationalFilterInvalidations(): void {
-    if (this.#ast.snapshot) return
     if (this.#processedEventUnsub) return
-    const targets: Array<{
-      servicePath: string
-      dependencies: RelationalFilterDependency[]
-      reconcile: () => void
-      root: boolean
-    }> = []
-    const add = (service: string, query: unknown, reconcile: () => void, root = false) => {
-      const dependencies = collectRelationalFilterDependencies(this.#schema, service, query)
-      if (dependencies.length) {
-        targets.push({
-          servicePath: resolveServicePath(this.#schema, service),
-          dependencies,
-          reconcile,
-          root,
-        })
-      }
-    }
-    add(this.#ast.service, this.#ast.query, () => this.#root?.reconcile(), true)
-    const visit = (plans: RelationPlan[]) => {
-      for (const plan of plans) {
-        if (plan.kind === 'missing') continue
-        add(plan.destination.service, plan.destination.query, () => {
-          for (const { queryRef, path, role } of this.#queryLeaves()) {
-            if (path === plan.key && !role) queryRef.reconcile()
-          }
-        })
-        if (plan.kind === 'junction') {
-          add(plan.junction.service, plan.junction.query, () => {
-            for (const { queryRef, path, role } of this.#queryLeaves()) {
-              if (path === plan.key && role === 'junction') queryRef.reconcile()
-            }
-          })
-        }
-        visit(plan.children)
-      }
-    }
-    visit(this.#relationPlans)
-    if (!targets.length) return
-
-    const store = this.#host.queryStore
-    const services = new Set(
-      targets.flatMap(target => target.dependencies.map(dep => dep.serviceName)),
-    )
-    const releases = Array.from(services, service => store.ensureRealtimeSubscription(service))
-
-    // Batch invalidations before looking up the live leaves: a parent update in
-    // the same batch may have replaced the per-parent refs or the fan-in chunks.
-    const pending = new Set<() => void>()
-    const queue = (reconcile: () => void) => {
-      if (!pending.size)
-        queueMicrotask(() => {
-          const batch = [...pending]
-          pending.clear()
-          if (this.#lifetime.owners.size) for (const run of batch) run()
-        })
-      pending.add(reconcile)
-    }
-
-    const unsubscribeEvents = store.subscribeToProcessedEvents(event => {
-      for (const target of targets) {
-        if (!shouldRefetchRelationalFilterQuery(target.servicePath, target.dependencies, event))
-          continue
-        if (event.mode === 'server') {
-          queue(target.reconcile)
-        } else if (target.root) {
-          // Only the root has a matcher that can evaluate a projected relation locally.
-          const laneKeys =
-            event.mode === 'optimistic' ? new Set([event.mutationLaneKey]) : new Set<string>()
-          for (const queryId of this.#root?.queryIds() ?? []) store.reapplyQuery(queryId, laneKeys)
-        }
-      }
+    this.#processedEventUnsub = subscribeRelationalFilterInvalidations({
+      schema: this.#schema,
+      ast: this.#ast,
+      relationPlans: this.#relationPlans,
+      store: this.#host.queryStore,
+      isOwned: () => this.#lifetime.owned,
+      reconcileRoot: () => this.#root?.reconcile(),
+      rootQueryIds: () => this.#root?.queryIds() ?? [],
+      leaves: () => this.#relations.leaves(),
     })
-    const unsubscribeInvalidations = store.subscribeToRealtimeInvalidations(event => {
-      for (const target of targets) {
-        if (target.dependencies.some(dep => dep.serviceName === event.serviceName))
-          queue(target.reconcile)
-      }
-    })
-    const unsubscribeSettlements = store.subscribeToProjectionSettlements(event => {
-      for (const target of targets) {
-        if (shouldRefetchRelationalFilterQuery(target.servicePath, target.dependencies, event))
-          queue(target.reconcile)
-      }
-    })
-    this.#processedEventUnsub = () => {
-      pending.clear()
-      unsubscribeEvents()
-      unsubscribeInvalidations()
-      unsubscribeSettlements()
-      for (const release of releases) release()
-    }
   }
 
   #createRelationalMatcher(ast: QueryAST): (query: unknown) => (item: unknown) => MatchResult {
@@ -1447,19 +856,11 @@ export class RelationalQueryRef<
 
   releaseColdStart(observed = true): void {
     if (this.getSnapshot().status === 'error') {
-      const stillFailed = () => this.getSnapshot().status === 'error'
-      const abandon = () => this.#cleanup()
-      // Only a reader that threw the failure to its boundary may arm a retry. If no
-      // reader in a parallel group has rendered the failure yet, leave an unowned error
-      // in place too so a slow render still throws it instead of restarting on its own.
-      if (observed) {
-        this.#coldReadGroup.observed = true
-        this.#lifetime.failedReadObserved(stillFailed, abandon)
-      } else if (this.#coldReadGroup.observed) {
-        // Another member of this parallel group already threw to the boundary, so arm a
-        // retry (if held) or abandon (if unowned) so the boundary reset retries this too.
-        this.#lifetime.failedReadObserved(stillFailed, abandon)
-      }
+      this.#lifetime.observeColdFailure(
+        observed,
+        () => this.getSnapshot().status === 'error',
+        () => this.#cleanup(),
+      )
       return
     }
     if (this.#lifetime.canAbandon()) this.#scheduleCleanup()
@@ -1491,11 +892,11 @@ export class RelationalQueryRef<
   }
 
   #handleLeaseExpired(fallback: () => void): void {
-    if (!this.#lifetime.owned && this.getSnapshot().status === 'error') {
-      this.#cleanup()
-    } else {
-      fallback()
-    }
+    this.#lifetime.handleLeaseExpired(
+      () => this.getSnapshot().status === 'error',
+      () => this.#cleanup(),
+      fallback,
+    )
   }
 
   canEvictAbandonedRead(): boolean {
@@ -1520,11 +921,7 @@ export class RelationalQueryRef<
     this.#pagedRoot = null
     this.#processedEventUnsub?.()
     this.#processedEventUnsub = null
-    for (const sub of this.#relationSubs.values()) {
-      this.#disposeRelationSub(sub)
-    }
-    this.#relationSubs.clear()
-    this.#pendingRelationSyncs.clear()
+    this.#relations.dispose()
     this.#lastSnapshot = null
     this.#lastWrappedSnapshot = null
     this.#lastWrappedInner = null

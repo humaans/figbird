@@ -5,7 +5,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react'
-import { QUERY_FETCH_HISTORY_LIMIT } from '../core/queryStore.js'
+import { QUERY_FETCH_HISTORY_LIMIT } from '../lib/core/queryStore.js'
 import type { QueryRecord, QuerySpan } from './collector.js'
 import { compactJson, formatMs } from './format.js'
 import { useClock } from './useClock.js'

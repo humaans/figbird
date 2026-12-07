@@ -1,6 +1,6 @@
-import type { QueryAST } from '../core/queryBuilder.js'
-import { QUERY_FETCH_HISTORY_LIMIT } from '../core/queryStore.js'
-import type { InspectedRelationalQuery } from '../core/relationalQuery.js'
+import type { QueryAST } from '../lib/core/queryBuilder.js'
+import { QUERY_FETCH_HISTORY_LIMIT } from '../lib/core/queryStore.js'
+import type { InspectedRelationalQuery } from '../lib/core/relationalQuery.js'
 import type { DevtoolsSnapshot, QueryRecord } from './collector.js'
 import { compactJson } from './format.js'
 
