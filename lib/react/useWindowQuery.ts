@@ -68,13 +68,15 @@ export interface SuspenseWindowQueryResult<T, TData = WindowData<T>> {
 }
 
 interface WindowQueryRefLike<T> {
+  prepareRead?(range: WindowRange, staleTime?: number): void
   subscribe(
     listener: (state: WindowQueryState<T>) => void,
     options: { range: WindowRange; staleTime?: number },
   ): () => void
   getSnapshot(range: WindowRange): WindowQueryState<T>
   refetch(): void
-  suspensePromise(range: WindowRange): Promise<void>
+  suspensePromise(range: WindowRange, staleTime?: number): Promise<void>
+  retryColdStart?(range: WindowRange): boolean
   releaseColdStart(range: WindowRange): void
 }
 
@@ -137,6 +139,8 @@ export function useWindowQueryImpl(
     () => ({ start: range.start, end: range.end }),
     [range.start, range.end],
   )
+  const readerSettled = reader.query === qRef && reader.settled
+  if (suspense && !readerSettled) qRef?.prepareRead?.(stableRange, staleTime)
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
@@ -160,7 +164,7 @@ export function useWindowQueryImpl(
     [state, refetch],
   )
   // Remember only whether this reader has settled, without rewriting the shared snapshot.
-  const settled = state.status === 'success' || (reader.query === qRef && reader.settled)
+  const settled = state.status === 'success' || readerSettled
   if (reader.query !== qRef || reader.settled !== settled) {
     setReader({ query: qRef, settled })
   }
@@ -177,10 +181,13 @@ export function useWindowQueryImpl(
   }
   if (!settled) {
     if (state.status === 'error') {
+      if (qRef.retryColdStart?.(stableRange)) {
+        throw qRef.suspensePromise(stableRange, staleTime)
+      }
       qRef.releaseColdStart(stableRange)
       throw state.error
     }
-    throw qRef.suspensePromise(stableRange)
+    throw qRef.suspensePromise(stableRange, staleTime)
   }
 
   return {
