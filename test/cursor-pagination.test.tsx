@@ -899,3 +899,57 @@ test('cursor paginate: a visible patch during a page refetch survives the older 
   t.false(ref.getSnapshot().isFetching)
   t.is(ref.getSnapshot().data?.[4]?.title, 'Renamed')
 })
+
+test('cursor paginate: a patch outside the refetching page leaves the chain alone', async t => {
+  const initialRows = makeRows(6).map(row => ({ ...row, title: `Item ${row.id}` }))
+  const { figbird, calls, replaceRows, holdNextCursor, emit, emitReconnect } =
+    createCursorApp(initialRows)
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  await settle()
+  ref.loadMore()
+  await settle()
+
+  // Page zero has been refetched; the second page's response is held in flight.
+  const release = holdNextCursor('cursor:3')
+  emitReconnect()
+  await settle()
+  const callsDuringRefetch = calls.length
+  const renamed = { ...initialRows[0]!, title: 'Renamed' }
+  replaceRows(initialRows.map(row => (row.id === renamed.id ? renamed : row)))
+  emit('patched', renamed)
+  await settle()
+  release()
+  await settle()
+
+  t.is(calls.length, callsDuringRefetch)
+  t.deepEqual(
+    ref.getSnapshot().data?.map(item => item.title),
+    ['Renamed', 'Item 2', 'Item 3', 'Item 4', 'Item 5', 'Item 6'],
+  )
+})
+
+test('cursor paginate: loadMore refetches a page whose request predates the refetched chain', async t => {
+  const initialRows = makeRows(6).map(row => ({ ...row, title: `Item ${row.id}` }))
+  const { figbird, replaceRows, holdNextCursor } = createCursorApp(initialRows)
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  await settle()
+
+  // The second page reads its rows, then its response is held in flight.
+  const release = holdNextCursor('cursor:3')
+  ref.loadMore()
+  await settle()
+  replaceRows(initialRows.map(row => (row.id === 5 ? { ...row, title: 'Renamed' } : row)))
+  ref.refetch()
+  await settle()
+  ref.loadMore()
+  await settle()
+  release()
+  await settle()
+
+  t.false(ref.getSnapshot().isFetching)
+  t.is(ref.getSnapshot().data?.[4]?.title, 'Renamed')
+})

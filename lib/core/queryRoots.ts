@@ -258,15 +258,19 @@ export class PagedQueryRoot<
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
         if (cursorRealtime.canKeepPrefix(event)) {
           // A page refetch already in flight may have read its rows before this event,
-          // and its response replaces the page, so fetch again once it lands.
-          const refetching =
-            !(event.mode === 'server' && event.source === 'fetch') &&
-            this.#pageRefs.some(pageRef => {
-              const state = pageRef.getSnapshot()
-              return state?.status === 'success' && state.isFetching
-            })
-          for (const pageRef of this.#pageRefs) pageRef.applyVisibleEvent(event)
-          if (refetching) this.#pageRefs[0]?.reconcile()
+          // and its response replaces the page, so fetch again once it lands. Only a
+          // page the event changed is at risk; other patches leave the chain alone.
+          let overwritten = false
+          for (const pageRef of this.#pageRefs) {
+            const state = pageRef.getSnapshot()
+            const rows = pageRef.getRows()
+            pageRef.applyVisibleEvent(event)
+            overwritten ||=
+              state?.status === 'success' && state.isFetching && pageRef.getRows() !== rows
+          }
+          if (overwritten && !(event.mode === 'server' && event.source === 'fetch')) {
+            this.#pageRefs[0]?.reconcile()
+          }
         } else if (event.mode === 'server') {
           this.#pageRefs[0]?.reconcile()
         }
@@ -292,11 +296,16 @@ export class PagedQueryRoot<
     this.#pageRefs.push(queryRef)
     let pendingSettle = settle
     const reconcile = this.#reconcile
-    let refetchAfterCurrent = Boolean(
-      reconcile.phase === 'running' &&
-      reconcile.previousQueryIds.has(queryRef.details().queryId) &&
-      queryRef.getSnapshot()?.isFetching,
-    )
+    // A request already in flight for this page was not started by this chain: a
+    // rebuild reuses the old chain's query ids, and loadMore() can meet a page that
+    // was dropped mid-fetch, before its predecessor was fetched again.
+    let refetchAfterCurrent =
+      reconcile.phase === 'running'
+        ? Boolean(
+            reconcile.previousQueryIds.has(queryRef.details().queryId) &&
+            queryRef.getSnapshot()?.isFetching,
+          )
+        : previousPage !== undefined && queryRef.hasRequestInFlight()
 
     const onState = (state: ReturnType<(typeof queryRef)['getSnapshot']>): void => {
       if (
