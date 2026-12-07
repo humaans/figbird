@@ -5,9 +5,9 @@ import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
 import { commitQuery, deleteQuery } from './queryResults.js'
 import { QueryRetention } from './queryRetention.js'
-import { locallySupportedOperators, type Adapter, type QueryResponse } from '../adapters/adapter.js'
+import { locallySupportedOperators, type Adapter } from '../adapters/adapter.js'
 import { isEphemeralQuery } from './queryIdentity.js'
-import { type FigbirdEventEmitter, type FetchReason, type TraceCause } from './events.js'
+import { type FigbirdEventEmitter, type TraceCause } from './events.js'
 import { QueryTelemetry } from './queryTelemetry.js'
 import type { MutationActivity } from './mutationTracker.js'
 import { MutationExecutor } from './mutationExecutor.js'
@@ -20,13 +20,28 @@ import {
   tryLocalGet,
   type LocalReadContext,
 } from './localQueryRead.js'
+import {
+  QueryConnectionCoordinator,
+  type ContinuitySource,
+  type ReconnectJitter,
+  type VisibilitySource,
+} from './queryConnection.js'
+import {
+  DEFAULT_RETRIES,
+  QUERY_FETCH_HISTORY_LIMIT,
+  QueryFetchRunner,
+  type FetchContext,
+  type FetchExecution,
+  type QueryFetchHistoryEntry,
+  type QueryFetchStats,
+  type RetryDelay,
+} from './queryFetchRunner.js'
 import { ABSENT, type ProjectionChange } from './mutationLanes.js'
 import type { ForeignKey } from './schema.js'
 import {
   applyEventsToService,
   applyVisibleEventToQuery,
   createServiceState,
-  isCompleteSetQuery,
   groupEventsByService,
   replayFetchedQueryFromEvents,
   reapplyQueryFromEntities,
@@ -38,7 +53,6 @@ import {
   queryOfParams,
   type EntityKey,
   type Event,
-  type FindQueryConfig,
   type ItemId,
   type MatchResult,
   type MutationDescriptor,
@@ -48,65 +62,25 @@ import {
   type QueryConfig,
   type QueryDescriptor,
   type QueryExecutionOptions,
-  type QueryGraphRef,
   type QueryState,
   type QueuedEvent,
   type RealtimeInvalidation,
   type ServiceState,
 } from './queryTypes.js'
-import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
+import { defaultRetryDelay } from './retryDelay.js'
 import { normalizeError } from './errors.js'
 import { isWithinStaleTime } from './staleTime.js'
-import { findInsertIndex } from './windowDecision.js'
 import { compareValues, type ValueComparator } from './sort.js'
 
-/**
- * Where the store learns whether the tab is visible. Injectable for tests and
- * non-browser environments; the default reads `document.visibilityState`.
- */
-export interface VisibilitySource {
-  isHidden(): boolean
-  /** Notify on visibility changes. Returns an unsubscribe function. */
-  onChange(listener: () => void): () => void
+export { QUERY_FETCH_HISTORY_LIMIT }
+export type {
+  ContinuitySource,
+  QueryFetchHistoryEntry,
+  QueryFetchStats,
+  ReconnectJitter,
+  RetryDelay,
+  VisibilitySource,
 }
-
-/**
- * Where the store learns whether realtime events were missed. Without one, every
- * transport reconnect counts as missed. Implement it when the application can tell
- * better than the transport, for example from a server-issued event sequence.
- */
-export interface ContinuitySource {
-  /**
-   * Called after each transport reconnect, which is reported at once; only the
-   * reconnect sweep waits for the answer. Return `false` only when no realtime
-   * events were missed while disconnected. Anything else reconciles: `true`, an
-   * error, or no answer within 30 seconds. A newer disconnect or reconnect
-   * supersedes an answer still pending, and Figbird drops it, so each answer must
-   * cover every event since the last answer Figbird acted on, not just since the
-   * previous reconnect.
-   */
-  missedEventsOnReconnect(reconnect: {
-    connectionId?: string
-    attempt?: number
-  }): boolean | Promise<boolean>
-  /** Notify when events are found missing while still connected. Returns an unsubscribe function. */
-  onMissedEvents(listener: () => void): () => void
-}
-
-const continuityAnswerTimeoutMs = 30_000
-
-/** Random reconnect delay in ms. A number means `[0, number]`; `0` disables jitter. */
-export type ReconnectJitter = number | readonly [number, number]
-
-/** Delay before a retry. `attempt` is one-based: 1 is the first retry. */
-export type RetryDelay = number | ((attempt: number, error: Error) => number)
-
-type FetchAttemptOutcome =
-  | { kind: 'completed' }
-  | { kind: 'stale' }
-  | { kind: 'failed'; error: Error }
-
-const DEFAULT_RETRIES = 3
 
 function isIdOnlyRealtimePayload(item: unknown, itemId: ItemId | undefined): boolean {
   return (
@@ -131,45 +105,16 @@ interface PublishedEventEffects {
   reconcileCauses: Map<string, TraceCause[]>
 }
 
-interface QueryExecution<TMeta> {
+interface QueryExecution<TMeta> extends FetchExecution {
   readonly serviceName: string
-  readonly generation: number
   readonly listeners: Set<(state: QueryState<unknown, TMeta>) => void>
   fetchedRevision: number
-  cancelRetry?: () => void
-  stats?: QueryFetchStats
-  followup?: FetchContext
-  /** Token of the dispatch currently running (fetch or retry backoff), if any. */
-  inFlight?: symbol
-}
-
-interface FetchContext {
-  reason: Exclude<FetchReason, 'retry'>
-  causes?: TraceCause[]
-  graph?: QueryGraphRef[]
 }
 
 type LaneAuthoritativeAcceptance =
   | { handled: false }
   | { handled: true; projection: ProjectionChange | null }
 
-export interface QueryFetchStats {
-  fetchCount: number
-  errorCount: number
-  lastDurationMs?: number
-  totalDurationMs: number
-  history: QueryFetchHistoryEntry[]
-}
-
-export interface QueryFetchHistoryEntry {
-  fetchId: number
-  startedAt: number
-  durationMs: number
-  ok: boolean
-  reason: FetchReason
-}
-
-export const QUERY_FETCH_HISTORY_LIMIT = 50
 export const DEFAULT_STALE_TIME = 5 * 60_000
 export const DEFAULT_GC_TIME = 30 * 60_000
 
@@ -189,17 +134,6 @@ export interface DevtoolsCacheEditResult {
   traceId?: number
 }
 
-function documentVisibility(): VisibilitySource {
-  return {
-    isHidden: () => typeof document !== 'undefined' && document.visibilityState === 'hidden',
-    onChange: listener => {
-      if (typeof document === 'undefined') return () => {}
-      document.addEventListener('visibilitychange', listener)
-      return () => document.removeEventListener('visibilitychange', listener)
-    },
-  }
-}
-
 /**
  * Internal query store managing entities, queries, and subscriptions.
  */
@@ -213,15 +147,10 @@ export class QueryStore<
   #mutationExecutor: MutationExecutor
 
   #realtime = new Map<string, () => void>()
-  #connectionUnsub: (() => void) | undefined
-  #visibilityUnsub: () => void
-  #continuity: ContinuitySource | undefined
-  #continuityUnsub: (() => void) | undefined
-  // Each disconnect and reconnect starts a new cycle, superseding a pending answer.
-  #connectionCycle = 0
-  #continuityAnswerTimer: ClockTimer | null = null
   readonly #clock: Clock
   #retention: QueryRetention
+  #connection: QueryConnectionCoordinator<TMeta>
+  #fetchRunner: QueryFetchRunner<TParams, TMeta, TQuery>
   #disposed = false
   #dependencyOwners = new Map<string, number>()
   /** Per service, realtime-touched keys nothing referenced, oldest touch first. */
@@ -241,16 +170,9 @@ export class QueryStore<
   // Scheduling owns pending work; query snapshots retain its diagnostic pending flag.
   #reconciliation: ReconcileScheduler
   #staleTime: number
-  #visibility: VisibilitySource
-  #hiddenAt: number | null
 
   #defaultSort: Record<string, number> | undefined
   #compare: ValueComparator
-  #retry: number | false
-  #retryDelay: RetryDelay
-  #reconnectJitter: readonly [number, number]
-  #reconnectSweepTimer: ClockTimer | null = null
-  #reconnectQueryIds: Set<string> = new Set()
   #warnedMissingIdServices: Set<string> = new Set()
 
   #eventQueue: QueuedStoreEvent[] = []
@@ -380,71 +302,51 @@ export class QueryStore<
       clock,
     )
     this.#staleTime = staleTime
-    this.#retry = this.#normalizeRetry(retry)
-    this.#retryDelay = retryDelay
-    this.#reconnectJitter = this.#normalizeReconnectJitter(reconnectJitter)
-    this.#visibility = visibility ?? documentVisibility()
-    this.#hiddenAt = this.#visibility.isHidden() ? this.#clock.now() : null
-    this.#visibilityUnsub = this.#visibility.onChange(() => this.#visibilityChanged())
-    this.#continuity = continuity
-    this.#continuityUnsub = continuity?.onMissedEvents(() =>
-      this.#scheduleReconnectSweep(this.#telemetry.nextTraceId(), { trigger: 'missed-events' }),
+    this.#fetchRunner = new QueryFetchRunner(
+      {
+        adapter: this.#adapter,
+        clock: this.#clock,
+        telemetry: this.#telemetry,
+        fetchEventJournal: this.#fetchEventJournal,
+        getExecution: queryId => this.#executions.get(queryId),
+        getQuery: queryId => this.#getQuery(queryId),
+        getService: serviceName => this.#state.get(serviceName),
+        hasRetryOwner: queryId => this.#hasRetryOwner(queryId),
+        causeContext: kind => this.#causeContext(kind),
+        readLocal: query =>
+          tryLocalGet(query, this.#localReadContext) ??
+          selectMaterializedFind(query, this.#localReadContext),
+        markFetching: queryId => this.#fetching({ queryId }),
+        commitResponse: input => this.#fetched(input),
+        discardResponse: queryId => this.#discardFetchedResponse(queryId),
+        markFailed: (queryId, error) => this.#fetchFailed({ queryId, error }),
+        afterFetchAttempt: serviceName => {
+          const service = this.#state.get(serviceName)
+          if (service && service.queries.size === 0) {
+            this.#pruneService(serviceName)
+          }
+          this.#trimUnreferencedEntities(serviceName)
+        },
+      },
+      { retry, retryDelay },
     )
-    if (this.#adapter.subscribeToConnectionEvents) {
-      this.#connectionUnsub = this.#adapter.subscribeToConnectionEvents(event => {
-        const traceId = this.#telemetry.nextTraceId()
-        switch (event.type) {
-          case 'connected':
-            this.#telemetry.emit({
-              kind: 'connection:connected',
-              ...(traceId === undefined ? {} : { traceId }),
-              ...(event.transport ? { transport: event.transport } : {}),
-              ...(event.connectionId ? { connectionId: event.connectionId } : {}),
-            })
-            break
-          case 'disconnected':
-            this.#telemetry.emit({
-              kind: 'connection:disconnected',
-              ...(traceId === undefined ? {} : { traceId }),
-              ...(event.reason ? { reason: event.reason } : {}),
-              reconnecting: event.reconnecting,
-            })
-            this.#reconnectSweepTimer?.cancel()
-            this.#reconnectSweepTimer = null
-            this.#nextConnectionCycle()
-            break
-          case 'reconnected':
-            this.#telemetry.emit({
-              kind: 'connection:reconnected',
-              ...(traceId === undefined ? {} : { traceId }),
-              ...(event.attempt === undefined ? {} : { attempt: event.attempt }),
-              ...(event.transport ? { transport: event.transport } : {}),
-              ...(event.connectionId ? { connectionId: event.connectionId } : {}),
-            })
-            this.#reconcileAfterReconnect(event, traceId)
-            break
-          case 'error':
-            this.#telemetry.emit({
-              kind: 'connection:error',
-              ...(traceId === undefined ? {} : { traceId }),
-              phase: event.phase,
-              error: event.error,
-            })
-            break
-          case 'reconnect-failed':
-            this.#telemetry.emit({
-              kind: 'connection:reconnect-failed',
-              ...(traceId === undefined ? {} : { traceId }),
-              ...(event.error ? { error: event.error } : {}),
-            })
-            break
-        }
-      })
-    } else {
-      this.#connectionUnsub = this.#adapter.subscribeToReconnect?.(() =>
-        this.#reconcileAfterReconnect({}, this.#telemetry.nextTraceId()),
-      )
-    }
+    this.#connection = new QueryConnectionCoordinator(
+      {
+        clock: this.#clock,
+        staleTime: this.#staleTime,
+        telemetry: this.#telemetry,
+        reconciliation: this.#reconciliation,
+        adapter: this.#adapter,
+        isDisposed: () => this.#disposed,
+        getState: () => this.#state,
+        listenerCount: queryId => this.#listenerCount(queryId),
+      },
+      {
+        reconnectJitter,
+        ...(visibility ? { visibility } : {}),
+        ...(continuity ? { continuity } : {}),
+      },
+    )
   }
 
   assertActive(): void {
@@ -455,21 +357,16 @@ export class QueryStore<
     if (this.#disposed) return
     this.#disposed = true
     this.#retention.dispose()
-    this.#visibilityUnsub()
-    this.#continuityUnsub?.()
-    this.#continuityAnswerTimer?.cancel()
     try {
-      this.#connectionUnsub?.()
+      this.#connection.dispose()
     } finally {
       for (const unsubscribe of this.#realtime.values()) unsubscribe()
       this.#realtime.clear()
       this.#reconciliation.dispose()
-      if (this.#reconnectSweepTimer) this.#reconnectSweepTimer.cancel()
       if (this.#eventBatchProcessingTimer) this.#eventBatchProcessingTimer.cancel()
       for (const execution of this.#executions.values()) execution.cancelRetry?.()
       this.#state.clear()
       this.#executions.clear()
-      this.#reconnectQueryIds.clear()
       this.#dependencyOwners.clear()
       this.#unreferencedEntities.clear()
       this.#eventQueue = []
@@ -852,19 +749,8 @@ export class QueryStore<
     this.#dispatch(queryId, fetchContext)
   }
 
-  /**
-   * Start a fetch, or — while one is in flight — record the request as its single
-   * follow-up, so a query never has two concurrent fetches whose older response
-   * could win. In flight means dispatched and not yet committed: a new query reads
-   * `isFetching` before its first dispatch, and a settled dispatch has committed.
-   */
   #dispatch(queryId: string, context: FetchContext): void {
-    const execution = this.#executions.get(queryId)
-    if (execution?.inFlight && this.#getQuery(queryId)?.state.isFetching) {
-      execution.followup = context
-    } else {
-      this.#queue(queryId, context)
-    }
+    this.#fetchRunner.dispatch(queryId, context)
   }
 
   /** Route an event-driven refetch through cooldown and visibility handling. @internal */
@@ -892,8 +778,7 @@ export class QueryStore<
 
   /** Keep a composite query's sentinel in the reconnect sweep while events are controller-owned. */
   registerReconnectQuery(queryId: string): () => void {
-    this.#reconnectQueryIds.add(queryId)
-    return () => this.#reconnectQueryIds.delete(queryId)
+    return this.#connection.registerReconnectQuery(queryId)
   }
 
   /** Perform a service mutation and update the store from the result. */
@@ -1000,216 +885,6 @@ export class QueryStore<
   }
 
   // Query lifecycle
-  async #queue(queryId: string, context?: FetchContext): Promise<void> {
-    const fetchContext = context ?? {
-      reason: 'subscription' as const,
-      ...this.#causeContext('subscription'),
-    }
-    const graph = this.#telemetry.beginGraph(queryId, fetchContext.graph)
-    this.#fetching({ queryId })
-    const execution = this.#executions.get(queryId)
-    if (!execution) {
-      this.#telemetry.finishGraph(queryId, graph)
-      return
-    }
-    const dispatch = Symbol('dispatch')
-    execution.inFlight = dispatch
-
-    try {
-      let retryAttempt = 0
-      while (true) {
-        const outcome = await this.#runFetchAttempt(
-          queryId,
-          execution,
-          {
-            reason: retryAttempt === 0 ? fetchContext.reason : 'retry',
-            attempt: retryAttempt,
-            ...(fetchContext.causes ? { causes: fetchContext.causes } : {}),
-          },
-          graph,
-        )
-        if (outcome.kind !== 'failed') return
-
-        const query = this.#getQuery(queryId)
-        if (
-          !query ||
-          this.#executions.get(queryId) !== execution ||
-          !this.#hasRetryOwner(queryId) ||
-          !this.#shouldRetry(query, retryAttempt, outcome.error)
-        ) {
-          if (query && this.#executions.get(queryId) === execution) {
-            this.#fetchFailed({ queryId, error: outcome.error })
-          }
-          return
-        }
-
-        retryAttempt++
-        const configuredDelay = query.config.retryDelay ?? this.#retryDelay
-        const delay = this.#resolveRetryDelay(configuredDelay, retryAttempt, outcome.error)
-        await new Promise<void>(resolve => {
-          const cancel = () => {
-            timer.cancel()
-            delete execution.cancelRetry
-            resolve()
-          }
-          const timer = this.#clock.setTimeout(cancel, delay)
-          timer.unref()
-          execution.cancelRetry = cancel
-        })
-
-        if (this.#executions.get(queryId) !== execution) return
-        if (!this.#hasRetryOwner(queryId)) {
-          this.#fetchFailed({ queryId, error: outcome.error })
-          return
-        }
-      }
-    } finally {
-      // A follow-up started from this dispatch's settlement owns the token now.
-      if (execution.inFlight === dispatch) delete execution.inFlight
-      this.#telemetry.finishGraph(queryId, graph)
-    }
-  }
-
-  async #runFetchAttempt(
-    queryId: string,
-    execution: QueryExecution<TMeta>,
-    context: { reason: FetchReason; attempt: number; causes?: TraceCause[] },
-    graphRefs: ReadonlyMap<string, QueryGraphRef>,
-  ): Promise<FetchAttemptOutcome> {
-    const query = this.#getQuery(queryId)
-    if (!query || this.#executions.get(queryId) !== execution) {
-      return { kind: 'stale' }
-    }
-
-    const startedAt = this.#clock.now()
-    const fetchId = this.#telemetry.nextFetchId()
-    const trace = {
-      generation: execution.generation,
-      serviceName: query.desc.serviceName,
-      method: query.desc.method,
-      ...(query.desc.method === 'get' ? { resourceId: query.desc.resourceId } : {}),
-      params: query.desc.params,
-    }
-    const journalCursor = this.#fetchEventJournal.begin(trace.serviceName)
-    const graph = [...graphRefs.values()]
-    this.#telemetry.emit({
-      kind: 'fetch:start',
-      timestamp: startedAt,
-      serviceName: trace.serviceName,
-      method: trace.method,
-      queryId,
-      generation: execution.generation,
-      fetchId,
-      reason: context.reason,
-      attempt: context.attempt,
-      ...(context.causes ? { causes: context.causes } : {}),
-      ...(graph.length > 0 ? { graph } : {}),
-      ...('resourceId' in trace ? { resourceId: trace.resourceId } : {}),
-      params: trace.params,
-    })
-
-    try {
-      const local = this.#tryLocalGet(query) ?? this.#selectMaterializedFind(query)
-      const answered = await (local ?? this.#fetch(queryId))
-      const endedAt = this.#clock.now()
-      const durationMs = endedAt - startedAt
-      const current = this.#getQuery(queryId)
-      // A local answer is read again at commit: a materialized root that committed
-      // during the await (this query still loading, so not maintained by it) would
-      // otherwise be overwritten by the older answer.
-      const result =
-        local && current
-          ? (this.#tryLocalGet(current) ?? this.#selectMaterializedFind(current) ?? answered)
-          : answered
-      if (current && this.#executions.get(queryId) === execution) {
-        const journal = this.#fetchEventJournal.read(journalCursor)
-        if (journal.overflowed) {
-          this.#discardFetchedResponse(queryId)
-        } else {
-          const cacheCause = context.causes?.[0]
-          this.#fetched({
-            queryId,
-            result,
-            source: local ? 'cache' : 'server',
-            journalEvents: journal.events,
-            ...(cacheCause === undefined ? {} : { cause: cacheCause }),
-          })
-        }
-        this.#recordFetchStats(queryId, {
-          fetchId,
-          startedAt,
-          durationMs,
-          ok: true,
-          reason: context.reason,
-        })
-      }
-
-      const data = result.data
-      const itemCount = Array.isArray(data) ? data.length : data ? 1 : 0
-      this.#telemetry.emit({
-        kind: 'fetch:end',
-        timestamp: endedAt,
-        serviceName: trace.serviceName,
-        method: trace.method,
-        queryId,
-        generation: execution.generation,
-        fetchId,
-        durationMs,
-        itemCount,
-        ...(graphRefs.size > 0 ? { graph: [...graphRefs.values()] } : {}),
-      })
-      return { kind: 'completed' }
-    } catch (err) {
-      const error = normalizeError(err)
-      const endedAt = this.#clock.now()
-      const durationMs = endedAt - startedAt
-      const current = this.#getQuery(queryId)
-      const isCurrent = Boolean(current && this.#executions.get(queryId) === execution)
-      if (isCurrent) {
-        this.#recordFetchStats(queryId, {
-          fetchId,
-          startedAt,
-          durationMs,
-          ok: false,
-          reason: context.reason,
-        })
-      }
-
-      this.#telemetry.emit({
-        kind: 'fetch:error',
-        timestamp: endedAt,
-        serviceName: trace.serviceName,
-        method: trace.method,
-        queryId,
-        generation: execution.generation,
-        fetchId,
-        durationMs,
-        error,
-        ...(graphRefs.size > 0 ? { graph: [...graphRefs.values()] } : {}),
-      })
-      return isCurrent ? { kind: 'failed', error } : { kind: 'stale' }
-    } finally {
-      this.#fetchEventJournal.end(journalCursor)
-      const service = this.#state.get(trace.serviceName)
-      if (service && service.queries.size === 0) {
-        this.#pruneService(trace.serviceName)
-      }
-      this.#trimUnreferencedEntities(trace.serviceName)
-    }
-  }
-
-  #shouldRetry(query: Query<unknown, TMeta, unknown>, retryAttempt: number, error: Error): boolean {
-    const retry = this.#normalizeRetry(query.config.retry ?? this.#retry)
-    return (
-      retry !== false && retryAttempt < retry && (this.#adapter.isRetryableError?.(error) ?? true)
-    )
-  }
-
-  #normalizeRetry(retry: number | false): number | false {
-    if (retry === false || !Number.isFinite(retry) || retry <= 0) return false
-    return Math.floor(retry)
-  }
-
   #hasRetryOwner(queryId: string): boolean {
     if (this.#listenerCount(queryId) > 0) return true
     const serviceName = this.#executions.get(queryId)?.serviceName
@@ -1219,102 +894,7 @@ export class QueryStore<
   }
 
   #takeFollowupFetchContext(queryId: string): FetchContext {
-    const context = this.#executions.get(queryId)?.followup ?? {
-      reason: 'follow-up' as const,
-      ...this.#causeContext('fetch-rebase'),
-    }
-    const execution = this.#executions.get(queryId)
-    if (execution) delete execution.followup
-    return context
-  }
-
-  #resolveRetryDelay(delay: RetryDelay, attempt: number, error: Error): number {
-    return resolveRetryDelay(
-      () => (typeof delay === 'function' ? delay(attempt, error) : delay),
-      defaultRetryDelay(attempt),
-    )
-  }
-
-  #fetch(queryId: string): Promise<StoreResponse<TMeta>> {
-    const query = this.#getQuery(queryId)
-    if (!query) {
-      return Promise.reject(new Error('Query not found'))
-    }
-
-    const { desc, config } = query
-
-    if (desc.method === 'get') {
-      return this.#adapter.get(desc.serviceName, desc.resourceId, desc.params as TParams)
-    } else {
-      if (desc.page) {
-        const pageSource = this.#adapter.pageSource?.(desc.serviceName)
-        if (!pageSource) {
-          return Promise.reject(
-            new Error(`Adapter does not support native pagination for "${desc.serviceName}"`),
-          )
-        }
-        return pageSource.find(desc.params as TParams, desc.page).then(result => {
-          if (!result.pageInfo) throw new Error('Native page response is missing pageInfo')
-          return result
-        })
-      }
-      const findConfig = config as FindQueryConfig<unknown, unknown>
-      if (!findConfig.allPages) return this.#adapter.find(desc.serviceName, desc.params as TParams)
-      const all = this.#adapter.findAll(desc.serviceName, desc.params as TParams)
-      return isCompleteSetQuery(query)
-        ? all.then(result => this.#addUnlistedRows(queryId, result))
-        : all
-    }
-  }
-
-  /**
-   * A complete-set response is read page by page, and a remove landing between offset
-   * pages makes the walk step over a row, which the complete-set diff would then
-   * delete service-wide. So before the response commits, the root's rows it lacks are
-   * looked up by id: the ones still there join it — in sort order when the root has
-   * one, appended otherwise — and only the rest read as removed. Events meanwhile land
-   * in this fetch's journal like any other, and an adapter without `findByIds` keeps
-   * reading every unlisted row as removed.
-   */
-  async #addUnlistedRows(
-    queryId: string,
-    result: QueryResponse<unknown[], TMeta>,
-  ): Promise<QueryResponse<unknown[], TMeta>> {
-    const query = this.#getQuery(queryId)
-    const service = query && this.#state.get(query.desc.serviceName)
-    if (!this.#adapter.findByIds || !query || !service) return result
-
-    const listed = new Set<EntityKey>()
-    for (const item of result.data) {
-      const id = this.#adapter.getId(item)
-      if (id !== undefined) listed.add(entityKey(id))
-    }
-    const unlisted = new Map<EntityKey, ItemId>()
-    for (const key of query.rows.ids) {
-      const entity = listed.has(key) ? undefined : service.entities.get(key)
-      const id = entity === undefined ? undefined : this.#adapter.getId(entity)
-      if (id !== undefined) unlisted.set(key, id)
-    }
-    if (unlisted.size === 0) return result
-
-    let found: unknown[]
-    try {
-      found = await this.#adapter.findByIds(query.desc.serviceName, [...unlisted.values()])
-    } catch {
-      // The lookup only narrows removals: if the service rejects it (e.g. a strict
-      // query schema without the id field), the unlisted rows read as removed, as
-      // they did before it existed, rather than failing the refetch.
-      return result
-    }
-    const data = [...result.data]
-    const { compare } = query.maintenance
-    for (const item of found) {
-      const id = this.#adapter.getId(item)
-      // A server that ignores the id filter answers with rows nobody asked about.
-      if (id === undefined || !unlisted.delete(entityKey(id))) continue
-      data.splice(compare ? findInsertIndex(data, item, compare) : data.length, 0, item)
-    }
-    return { ...result, data }
+    return this.#fetchRunner.takeFollowupContext(queryId)
   }
 
   readonly #localReadContext: LocalReadContext<TMeta> = {
@@ -1323,18 +903,6 @@ export class QueryStore<
     hasOptimisticCreate: (serviceName, id) =>
       this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
     findMeta: window => this.#adapter.findMeta(window),
-  }
-
-  #tryLocalGet(
-    query: Query<unknown, TMeta, unknown>,
-  ): QueryResponse<unknown, TMeta | undefined> | null {
-    return tryLocalGet(query, this.#localReadContext)
-  }
-
-  #selectMaterializedFind(
-    query: Query<unknown, TMeta, unknown>,
-  ): { data: unknown[]; meta: TMeta } | null {
-    return selectMaterializedFind(query, this.#localReadContext)
   }
 
   #reapplyMaterializedFind(
@@ -1350,7 +918,7 @@ export class QueryStore<
     if (execution) delete execution.followup
     // This is the only listener-notifying transition reachable synchronously from
     // a React render (useQuery → suspensePromise → root/relation setup → subscribe
-    // → #queue → here); everything past `await #fetch` is already async. Deferring
+    // → QueryFetchRunner → here); everything past `await` is already async. Deferring
     // the notification (not the state write — the fetch still starts synchronously
     // and warm reads are unaffected) keeps other subscribed components from being
     // updated mid-render.
@@ -1516,7 +1084,7 @@ export class QueryStore<
     const isMaterializedRoot = service?.materialized?.queryId === queryId
     const shouldRunFollowup = this.#listenerCount(queryId) > 0 || isMaterializedRoot
     // Re-read followup after #notify / #publishServiceEventEffects so a re-entrant
-    // refetch started by a listener is not duplicated with a second concurrent #queue.
+    // refetch started by a listener is not duplicated with a second concurrent fetch.
     const liveHasFollowup = this.#executions.get(queryId)?.followup !== undefined
 
     if (liveHasFollowup && shouldRunFollowup) {
@@ -1611,25 +1179,6 @@ export class QueryStore<
     // An immediate reconciliation has already restored isFetching=true; hidden
     // or inactive queries expose the settled state and remain pending instead.
     this.#notify(touched)
-  }
-
-  #recordFetchStats(queryId: string, entry: QueryFetchHistoryEntry): void {
-    const execution = this.#executions.get(queryId)
-    if (!execution) return
-    const { ok, durationMs } = entry
-    const current = execution.stats ?? {
-      fetchCount: 0,
-      errorCount: 0,
-      totalDurationMs: 0,
-      history: [],
-    }
-    execution.stats = {
-      fetchCount: current.fetchCount + 1,
-      errorCount: current.errorCount + (ok ? 0 : 1),
-      totalDurationMs: current.totalDurationMs + durationMs,
-      lastDurationMs: durationMs,
-      history: [...current.history.slice(-(QUERY_FETCH_HISTORY_LIMIT - 1)), entry],
-    }
   }
 
   // Realtime event handling
@@ -2252,7 +1801,7 @@ export class QueryStore<
       changed = result === 'changed'
     })
     if (selected) return { kind: 'local', changed }
-    return { kind: this.#visibility.isHidden() ? 'hidden' : 'network' }
+    return { kind: this.#connection.isHidden() ? 'hidden' : 'network' }
   }
 
   #emitReconcileDecision(
@@ -2284,30 +1833,6 @@ export class QueryStore<
     }
   }
 
-  #visibilityChanged(): void {
-    if (this.#visibility.isHidden()) {
-      this.#hiddenAt ??= this.#clock.now()
-      return
-    }
-
-    const hiddenAt = this.#hiddenAt
-    this.#hiddenAt = null
-    const now = this.#clock.now()
-    const sleptPastStaleTime = hiddenAt !== null && now - hiddenAt >= this.#staleTime
-    if (sleptPastStaleTime) {
-      this.#markReconciliationPending(
-        query => !isWithinStaleTime(query.fetchedAt, this.#staleTime, now),
-      )
-    }
-    const reconciled = this.#reconciliation.drainHidden()
-    if (!sleptPastStaleTime) return
-
-    const queries = this.#activePendingReconciliationQueries().filter(
-      query => !reconciled.has(query.queryId),
-    )
-    this.#refetchActiveQueries(queries, this.#telemetry.cause('visibility'))
-  }
-
   /**
    * Manually refetch cached queries — the escape hatch for changes figbird cannot
    * observe: custom methods on services without realtime events, out-of-band writes,
@@ -2335,166 +1860,6 @@ export class QueryStore<
         }
       }
     }
-  }
-
-  /**
-   * A reconnect owes a sweep when events may have been missed. The continuity
-   * source answers that; without one every reconnect counts as missed. Either way
-   * the reconciliations already owed still run.
-   */
-  #reconcileAfterReconnect(
-    event: { connectionId?: string; attempt?: number },
-    traceId: number | undefined,
-  ): void {
-    const cycle = this.#nextConnectionCycle()
-    const continuity = this.#continuity
-    if (!continuity) {
-      this.#scheduleReconnectSweep(traceId)
-      return
-    }
-
-    const answer = (missed: boolean): void => {
-      if (this.#disposed || cycle !== this.#connectionCycle) return
-      this.#nextConnectionCycle()
-      this.#scheduleReconnectSweep(traceId, { missedEvents: missed })
-    }
-    const timer = this.#clock.setTimeout(() => answer(true), continuityAnswerTimeoutMs)
-    timer.unref()
-    this.#continuityAnswerTimer = timer
-    const reconnect = {
-      ...(event.connectionId === undefined ? {} : { connectionId: event.connectionId }),
-      ...(event.attempt === undefined ? {} : { attempt: event.attempt }),
-    }
-    void Promise.resolve()
-      .then(() => continuity.missedEventsOnReconnect(reconnect))
-      .then(
-        missed => missed !== false,
-        () => true,
-      )
-      .then(answer)
-  }
-
-  /** Supersede a pending continuity answer. */
-  #nextConnectionCycle(): number {
-    this.#continuityAnswerTimer?.cancel()
-    this.#continuityAnswerTimer = null
-    return ++this.#connectionCycle
-  }
-
-  #markReconciliationPending(
-    shouldMark: (query: Query<unknown, TMeta, unknown>) => boolean = () => true,
-  ): void {
-    for (const service of this.getState().values()) {
-      if (service.materialized) {
-        const root = service.queries.get(service.materialized.queryId)
-        if (root && shouldMark(root)) this.#reconciliation.markPending(root.queryId)
-      }
-      for (const query of service.queries.values()) {
-        if (query.queryId === service.materialized?.queryId) continue
-        if (this.#reconcilesAfterMissedEvents(query) && shouldMark(query)) {
-          this.#reconciliation.markPending(query.queryId)
-        }
-      }
-    }
-  }
-
-  #reconcilesAfterMissedEvents(query: Query<unknown, TMeta, unknown>): boolean {
-    return (
-      !query.config.skip &&
-      (queryPolicy(query.maintenance).responseMode !== 'snapshot' ||
-        this.#reconnectQueryIds.has(query.queryId))
-    )
-  }
-
-  #activePendingReconciliationQueries(): Array<{ queryId: string; force: boolean }> {
-    const queryIds = new Map<string, boolean>()
-    for (const service of this.getState().values()) {
-      // Materialization roots reconcile even with no subscribers — every local read
-      // depends on their completeness, and events may have been missed while offline.
-      // A root waiting out a cooldown is owed too: forcing it here lets the trailing
-      // edge fetch it, where an unforced one would park it as inactive.
-      if (service.materialized) {
-        const root = service.queries.get(service.materialized.queryId)
-        if (root && this.#reconciliation.isOwed(root.queryId)) queryIds.set(root.queryId, true)
-      }
-      for (const query of service.queries.values()) {
-        if (query.queryId === service.materialized?.queryId) continue
-        if (
-          this.#reconciliation.isPending(query.queryId) &&
-          this.#reconcilesAfterMissedEvents(query) &&
-          this.#listenerCount(query.queryId) > 0
-        ) {
-          queryIds.set(query.queryId, false)
-        }
-      }
-    }
-    return [...queryIds].map(([queryId, force]) => ({ queryId, force }))
-  }
-
-  #refetchActiveQueries(
-    queries: readonly { queryId: string; force: boolean }[],
-    cause?: TraceCause,
-  ): void {
-    for (const query of queries) {
-      this.#reconciliation.request(query.queryId, {
-        force: query.force,
-        ...(cause === undefined ? {} : { causes: [cause] }),
-      })
-    }
-  }
-
-  #scheduleReconnectSweep(
-    traceId: number | undefined,
-    {
-      missedEvents = true,
-      trigger = 'reconnect',
-    }: { missedEvents?: boolean; trigger?: 'reconnect' | 'missed-events' } = {},
-  ): void {
-    // Missed events leave every maintained query owing a reconcile. Without them,
-    // only reconciliations already owed run, such as a refetch that gave up.
-    if (missedEvents) this.#markReconciliationPending()
-    else if (this.#activePendingReconciliationQueries().length === 0) return
-    if (this.#reconnectSweepTimer) return
-    const [min, max] = this.#reconnectJitter
-    const delay = min === max ? min : min + Math.floor(Math.random() * (max - min + 1))
-    const sweep = (phase: 'scheduled' | 'started', queryCount?: number) =>
-      this.#telemetry.emit({
-        kind: 'reconnect:sweep',
-        ...(traceId === undefined ? {} : { traceId }),
-        trigger,
-        phase,
-        delayMs: delay,
-        ...(queryCount === undefined ? {} : { queryCount }),
-      })
-    const start = (): void => {
-      const queries = this.#activePendingReconciliationQueries()
-      sweep('started', queries.length)
-      this.#refetchActiveQueries(
-        queries,
-        traceId === undefined ? undefined : { kind: trigger, traceId },
-      )
-    }
-    if (delay === 0) {
-      start()
-      return
-    }
-
-    sweep('scheduled')
-    const timer = this.#clock.setTimeout(() => {
-      this.#reconnectSweepTimer = null
-      start()
-    }, delay)
-    timer.unref()
-    this.#reconnectSweepTimer = timer
-  }
-
-  #normalizeReconnectJitter(value: ReconnectJitter): readonly [number, number] {
-    if (typeof value === 'number') {
-      return [0, Math.max(0, value)]
-    }
-    const first = Math.max(0, value[0])
-    const second = Math.max(0, value[1])
-    return first <= second ? [first, second] : [second, first]
   }
 
   // Optimistic mutation support
