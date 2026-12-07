@@ -30,5 +30,8 @@
     "concurrently": "^10.1.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"
+  },
+  "overrides": {
+    "ws": "^8.23.1"
   }
 }
