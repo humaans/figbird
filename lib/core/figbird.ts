@@ -717,15 +717,29 @@ export class Figbird<
         ? undefined
         : validateStaleTime(options.staleTime, 'prepare(): staleTime')
     const ref = this.query(query)
-    // No-op listener — purely a pin. The promise drives readiness; release() drops the pin.
-    // While pinned, subsequent useQuery subscribers join the same ref. When everyone has
-    // released and unsubscribed, RelationalQueryRef cleans up and evicts the cache entry.
-    // A staleTime skips the SWR revalidation when the data is already fresh enough.
-    const release = ref.subscribe(() => {}, {
+    // Observe readiness via the prepare pin itself instead of ref.suspensePromise() so
+    // cancelling an in-flight prepare() never looks like a suspended React render and
+    // cleans up immediately instead of trapping cold failures under a 5-minute lease.
+    let settle!: (error: Error | null) => void
+    const promise = new Promise<void>((resolve, reject) => {
+      let done = false
+      settle = error => {
+        if (done) return
+        done = true
+        if (error) reject(error)
+        else resolve()
+      }
+    })
+    const check = () => {
+      const state = ref.getSnapshot()
+      if (state.status === 'success') settle(null)
+      else if (state.status === 'error') settle(state.error)
+    }
+    const unsub = ref.subscribe(check, {
       ...(staleTime === undefined ? {} : { staleTime }),
       source: 'prepare',
     })
-    const promise = ref.suspensePromise()
+    check()
     // Router integrations retain the prepare handle without awaiting `promise`
     // (mounted pages read errors via their own hooks). Mark rejections observed so
     // failed preparations never fire unhandledRejection, while callers that await
@@ -734,7 +748,10 @@ export class Figbird<
     return {
       key: ref.hash(),
       promise,
-      release,
+      release: () => {
+        unsub()
+        settle(null)
+      },
     }
   }
 

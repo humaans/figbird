@@ -16,12 +16,14 @@ export function sameValue(
   }
   if (Array.isArray(left) || Array.isArray(right)) {
     if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
-    if (seen.get(left) === right) return true
+    const prev = seen.get(left)
+    if (prev !== undefined) return prev === right
     seen.set(left, right)
     return left.every((value, index) => sameValue(value, right[index], seen))
   }
   if (!isPlainRecord(left) || !isPlainRecord(right)) return false
-  if (seen.get(left) === right) return true
+  const prev = seen.get(left)
+  if (prev !== undefined) return prev === right
   seen.set(left, right)
   const leftKeys = Object.keys(left)
   const rightKeys = Object.keys(right)

@@ -253,21 +253,34 @@ export class QueryFetchRunner<
       const current = this.#host.getQuery(queryId)
       // A local answer is read again at commit: a materialized root that committed
       // during the await (this query still loading, so not maintained by it) would
-      // otherwise be overwritten by the older answer.
-      const result = local && current ? (this.#host.readLocal(current) ?? answered) : answered
+      // otherwise be overwritten by the older answer. Because that re-read already
+      // reflects all events and optimistic overlays in the live cache, skip journal
+      // replay to avoid double-applying them to meta.total.
+      const refreshedLocal = local && current ? this.#host.readLocal(current) : undefined
+      const result = refreshedLocal ?? answered
       if (current && this.#host.getExecution(queryId) === execution) {
-        const journal = this.#host.fetchEventJournal.read(journalCursor)
-        if (journal.overflowed) {
-          this.#host.discardResponse(queryId)
-        } else {
-          const cacheCause = context.causes?.[0]
+        const cacheCause = context.causes?.[0]
+        if (refreshedLocal) {
           this.#host.commitResponse({
             queryId,
             result,
-            source: local ? 'cache' : 'server',
-            journalEvents: journal.events,
+            source: 'cache',
+            journalEvents: [],
             ...(cacheCause === undefined ? {} : { cause: cacheCause }),
           })
+        } else {
+          const journal = this.#host.fetchEventJournal.read(journalCursor)
+          if (journal.overflowed) {
+            this.#host.discardResponse(queryId)
+          } else {
+            this.#host.commitResponse({
+              queryId,
+              result,
+              source: local ? 'cache' : 'server',
+              journalEvents: journal.events,
+              ...(cacheCause === undefined ? {} : { cause: cacheCause }),
+            })
+          }
         }
         this.#recordFetchStats(execution, {
           fetchId,

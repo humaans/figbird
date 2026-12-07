@@ -72,8 +72,12 @@ export function buildFetchCommit<TMeta>({
   const policy = queryPolicy(query.maintenance)
   const mode = policy.responseMode
   const queryMutationEvents = mode === 'snapshot' ? [] : pendingMutationEvents
+  // Local cache reads already reflect projected pending mutations, so replaying them
+  // would double-count off-page optimistic creates/removes in meta.total. Keep
+  // queryMutationEvents for deferredMutationLaneKeys so rollbacks still reconcile.
+  const overlayReplayEvents = source === 'cache' ? [] : queryMutationEvents
   const latestEventById = new Map(rebasePlan.latestEventById)
-  for (const event of queryMutationEvents) latestEventById.set(event.itemId, event)
+  for (const event of overlayReplayEvents) latestEventById.set(event.itemId, event)
   const ignoredItemIds = new Set(rebasePlan.itemIds)
   // Every pending mutation protects its canonical entity from a fetch overwrite,
   // including snapshots, whose returned rows deliberately ignore those mutations.
@@ -145,7 +149,7 @@ export function buildFetchCommit<TMeta>({
     completeSet = { previousEntities, nextItemIds, ignoredItemIds }
   }
 
-  const events = [...rebasePlan.events, ...queryMutationEvents]
+  const events = [...rebasePlan.events, ...overlayReplayEvents]
   const replayEvents =
     mode === 'entity'
       ? events

@@ -630,7 +630,7 @@ Safe to call repeatedly — calls within `staleTime` are no-ops.
 
 Figbird subscribes to realtime events once per active service. Each query node (root and every relation) is classified automatically:
 
-- **`local-exact`** — unwindowed queries whose filters are locally evaluable (no `.orderBy()`, `.limit()`, or `.skip()`), and any query using `.all()`. Realtime events merge directly into the cache with no network request.
+- **`local-exact`** — unwindowed queries whose filters are locally evaluable (no `.orderBy()`, `.limit()`, or `.skip()`, unless `.all()` is used). Realtime events merge directly into the cache with no network request.
 - **`server-window`** — sorted or windowed queries (`.orderBy()`, `.limit()`, `.skip()`, `.paginate()`). Provable changes (in-place patches, inserts inside the window, underfilled pages) merge locally; unprovable changes (like removing from a full page) refetch.
 - **`server-authoritative`** — queries with server-only operators (`$regex`), `$select` projections, or `.server()`. Realtime events trigger a refetch.
 

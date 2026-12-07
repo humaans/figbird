@@ -996,7 +996,10 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     })
     listen(socket, 'connect_error', (error: unknown) => {
       const captured = connectionError(error)
-      if (disconnected || reconnectAttempt !== undefined || socket.active === true) {
+      // Socket.IO v4 sets socket.active === true during initial connection attempts
+      // whenever auto-reconnection is enabled; only suppress connect_error once a
+      // disconnect or reconnect attempt has actually occurred.
+      if (disconnected || reconnectAttempt !== undefined) {
         lastReconnectError = captured
       } else {
         handler({ type: 'error', phase: 'connect', error: captured })

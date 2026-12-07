@@ -105,11 +105,13 @@ export class OffsetWindowPager implements WindowPager {
   }
 
   requiredStarts(range: PagerRange, view: PagerView): number[] {
-    return this.targetStarts(range, 0, view.total)
+    const starts = this.targetStarts(range, 0, view.total)
+    return starts.length === 0 && view.total === 0 && view.page(0) ? [0] : starts
   }
 
   fetchingStarts(range: PagerRange, preloadPages: number, view: PagerView): number[] {
-    return this.targetStarts(range, preloadPages, view.total)
+    const starts = this.targetStarts(range, preloadPages, view.total)
+    return starts.length === 0 && view.total === 0 && view.page(0) ? [0] : starts
   }
 
   rangeReady(range: PagerRange, view: PagerView): boolean {
@@ -256,6 +258,11 @@ export class CursorWindowPager implements WindowPager {
 
   protectedStarts(targets: ReadonlySet<number>, view: PagerView): ReadonlySet<number> {
     const starts = new Set<number>([0])
+    // Protect every checkpoint planSync needs (including in-flight loading pages
+    // refilling an evicted interior gap) so eviction never drops what sync just started.
+    const { ensure, touch } = this.planSync(targets, view)
+    for (const start of ensure) starts.add(start)
+    for (const start of touch) starts.add(start)
     for (const target of targets) {
       const targetEnd = target + this.#config.pageSize
       for (const page of view.pages()) {
@@ -459,6 +466,10 @@ export class CursorWindowPager implements WindowPager {
       const page = view.page(this.#nearestCheckpoint(index))
       if (page) pages.add(page)
       break
+    }
+    if (pages.size === 0 && (this.#terminalIndex === 0 || view.total === 0)) {
+      const root = view.page(0)
+      if (root) pages.add(root)
     }
     return Array.from(pages)
   }

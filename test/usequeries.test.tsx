@@ -412,3 +412,61 @@ it('useQueries: duplicate refs recover cleanly on ErrorBoundary retry', async t 
   t.is(attempts, 2)
   unmount()
 })
+
+it('useQueries: releases an unowned warm sibling when a cold sibling fails', async t => {
+  const { render, unmount, flush, $ } = dom({ onCaughtError: () => {} })
+  const { App, feathers, figbird } = createApp()
+
+  // Warm issue 1 into QueryStore, then unmount its owner so the ref is unowned.
+  const warmBuilder = figbird.q.issues.get(1)
+  const warmUnsub = figbird.query(warmBuilder).subscribe(() => {})
+  await flush()
+  warmUnsub()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.is(figbird.inspectRelational().length, 0)
+
+  // Make issue 2 fail cold.
+  const origGet = feathers.service('issues').get.bind(feathers.service('issues'))
+  feathers.service('issues').get = (async (id: string | number) => {
+    if (Number(id) === 2) throw new Error('sibling 2 failed')
+    return origGet(id)
+  }) as never
+
+  class Boundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+    override state: { error: Error | null } = { error: null }
+    static getDerivedStateFromError(error: Error) {
+      return { error }
+    }
+    override render() {
+      if (this.state.error) return <div className='error'>{this.state.error.message}</div>
+      return this.props.children
+    }
+  }
+
+  function Pair() {
+    const [a, b] = useQueries([warmBuilder, figbird.q.issues.get(2)])
+    return (
+      <div className='ok'>
+        {a?.title}:{b?.title}
+      </div>
+    )
+  }
+
+  render(
+    <App>
+      <Boundary>
+        <React.Suspense fallback={<div className='fallback'>Loading...</div>}>
+          <Pair />
+        </React.Suspense>
+      </Boundary>
+    </App>,
+  )
+  await flush()
+  t.is($('.error')?.textContent, 'sibling 2 failed')
+
+  // Wait past suspensePromiseAll's deferred release tick and confirm the unowned
+  // warm sibling was cleaned up instead of staying subscribed with zero owners.
+  await new Promise(resolve => setTimeout(resolve, 25))
+  t.is(figbird.inspectRelational().length, 0)
+  unmount()
+})

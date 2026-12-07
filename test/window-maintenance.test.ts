@@ -919,3 +919,76 @@ test('inactive realtime: refetch query marks pending on events and refetches on 
   await settle()
   t.is(notes.counts.find, 2)
 })
+
+test('local materialized read does not double-count meta.total during an in-flight optimistic create', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+
+  // Materialize `notes` via .all() (4 seeded rows).
+  const allRef = figbird.query(figbird.q.notes.all())
+  const unsubAll = allRef.subscribe(() => {})
+  t.teardown(unsubAll)
+  await settle()
+  t.is(allRef.getSnapshot().data?.length, 4)
+
+  // Hold an optimistic off-page create in flight so service.entities has 5 rows.
+  const gate = deferred<Note>()
+  notes.create = (() => gate.promise) as never
+  const pendingCreate = figbird.m.notes.create({
+    id: 5,
+    text: 'e',
+    rank: 5,
+    tag: 'x',
+    updatedAt: 2,
+  })
+
+  const findsBefore = notes.counts.find
+  const { texts, total, unsub } = await watch(figbird, { $sort: { rank: 1 }, $limit: 2 })
+  t.teardown(unsub)
+  t.is(notes.counts.find, findsBefore, 'answered locally from the materialized service')
+  t.deepEqual(texts(), ['a', 'b'])
+  t.is(total(), 5, 'optimistic off-page create must not be double-counted in meta.total')
+
+  gate.resolve({ id: 5, text: 'e', rank: 5, tag: 'x', updatedAt: 2 })
+  await pendingCreate
+})
+
+test('uncached patch entering a $limit: 0 or full skip: 0 window refetches instead of drifting total', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+
+  const count = await watch(figbird, { tag: 'x', $limit: 0 })
+  t.teardown(count.unsub)
+  t.is(count.total(), 4)
+
+  const top = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 2 })
+  t.teardown(top.unsub)
+  t.deepEqual(top.texts(), ['a', 'b'])
+  t.is(top.total(), 4)
+
+  const findsBefore = notes.counts.find
+  // Entity 99 was never cached; patching it into tag: 'x' cannot prove prior membership locally.
+  serverPatch(notes, { id: 99, text: 'z', rank: 99, tag: 'x', updatedAt: 2 })
+  await settle()
+
+  t.is(notes.counts.find, findsBefore + 2)
+  t.is(count.total(), 5)
+  t.is(top.total(), 5)
+})
+
+test('underfilled final offset page does not decrement total on out-of-range removal echo', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+
+  // Seed has ranks 1, 2, 3, 4. skip: 2, limit: 5 returns 2 rows (underfilled final page), total: 4.
+  const page = await watch(figbird, { $sort: { rank: 1 }, $skip: 2, $limit: 5 })
+  t.teardown(page.unsub)
+  t.deepEqual(page.texts(), ['c', 'd'])
+  t.is(page.total(), 4)
+
+  // Stale/duplicate removal echo for an invisible row sorting past `last` must not push total below 4.
+  notes.emit('removed', { id: 99, text: 'ghost', rank: 99, tag: 'x', updatedAt: 1 })
+  await settle()
+  t.is(page.total(), 4)
+  t.deepEqual(page.texts(), ['c', 'd'])
+})

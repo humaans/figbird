@@ -1368,3 +1368,88 @@ test('window query: unmounting last reader with leftover settled cold read does 
   t.is(feathers.service('items').counts.find, findsBeforeUnmount)
   t.not(figbird.window(query, config), ref)
 })
+
+test('window query: cursor pager protects in-flight loading page when refilling an evicted interior gap', async t => {
+  // Server serves 2 rows/page -> checkpoints at 0, 2, 4, 6, 8, 10, 12.
+  const app = createCursorWindowApp(makeRows(14))
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 6,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+
+  // Load the tail so interior pages 2, 4, 6 are evicted while {0, 8, 10} stay cached.
+  const tail = readSettledWindow(ref, { start: 10, end: 12 })
+  const tailState = await tail.promise
+  t.is(tailState.status, 'success')
+  t.is(tailState.data.get(10)?.id, 11)
+  tail.unsubscribe()
+
+  // Scroll back into [4, 10): page 8 is cached (`nearestCheckpoint(9) === 8`), so
+  // page 4 must be protected while loading rather than evicted by the same sync pass.
+  const mid = readSettledWindow(ref, { start: 4, end: 10 })
+  const midState = await mid.promise
+  t.is(midState.status, 'success')
+  t.deepEqual(
+    [4, 5, 6, 7, 8, 9].map(i => midState.data.get(i)?.id),
+    [5, 6, 7, 8, 9, 10],
+  )
+  mid.unsubscribe()
+})
+
+test('window query: empty window surfaces refetch isFetching and error for offset and cursor', async t => {
+  // Offset empty window
+  const { figbird, feathers } = createTestApp(schema, {
+    items: { data: {} },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+  const offsetRef = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 10,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 5 }
+  const offsetRead = readSettledWindow(offsetRef, range)
+  const initialOffset = await offsetRead.promise
+  t.is(initialOffset.status, 'success')
+  t.is(initialOffset.total, 0)
+
+  let rejectRefetch!: (error: Error) => void
+  feathers.service('items').find = (() =>
+    new Promise((_resolve, reject) => {
+      rejectRefetch = reject
+    })) as never
+  offsetRef.refetch()
+  t.true(offsetRef.getSnapshot(range).isFetching)
+  rejectRefetch(new Error('offset empty refetch failed'))
+  await new Promise<void>(resolve => setTimeout(resolve, 15))
+  const failedOffset = offsetRef.getSnapshot(range)
+  t.is(failedOffset.status, 'success')
+  t.false(failedOffset.isFetching)
+  t.is(failedOffset.error?.message, 'offset empty refetch failed')
+  offsetRead.unsubscribe()
+
+  // Cursor empty window
+  const app = createCursorWindowApp([])
+  t.teardown(() => app.figbird.dispose())
+  const cursorRef = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const cursorRead = readSettledWindow(cursorRef, range)
+  const initialCursor = await cursorRead.promise
+  t.is(initialCursor.status, 'success')
+  t.is(initialCursor.total, 0)
+
+  app.failWith(new Error('cursor empty refetch failed'))
+  cursorRef.refetch()
+  await new Promise<void>(resolve => setTimeout(resolve, 15))
+  const failedCursor = cursorRef.getSnapshot(range)
+  t.is(failedCursor.status, 'success')
+  t.false(failedCursor.isFetching)
+  t.is(failedCursor.error?.message, 'cursor empty refetch failed')
+  cursorRead.unsubscribe()
+})

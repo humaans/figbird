@@ -77,12 +77,12 @@ export function maintainWindow(
   const full = limit !== undefined && rows.length >= limit
   const matches = type !== 'removed' && match(item)
   const last = rows.length > 0 ? rows[rows.length - 1] : undefined
-  // Is an invisible member provably past the window? At skip 0 everything before
-  // the window is visible, so invisible ⇒ beyond only when the page is full (on an
-  // underfilled first page every matching row is already visible); at an offset we
-  // need the comparator to prove it sorts after the last visible row.
+  // Is an invisible member provably past the window? An underfilled page is always
+  // the final page (no matching row can exist beyond it). At skip 0 everything before
+  // the window is visible, so invisible ⇒ beyond when full; at an offset we need the
+  // comparator to prove it sorts after the last visible row.
   const beyondWindow = (x: unknown) =>
-    skip === 0 ? full : cmp !== undefined && last !== undefined && cmp(x, last) > 0
+    full && (skip === 0 ? true : cmp !== undefined && last !== undefined && cmp(x, last) > 0)
   // Prior result-set membership: judged by the cached previous entity when there is
   // one; a removed event carries the full removed record, which serves the same
   // purpose when the row was never cached (it lived beyond the window).
@@ -125,7 +125,7 @@ export function maintainWindow(
       (skip === 0 && !full && previousItem == null)
         ? ('added' as const)
         : null
-    if (skip > 0 && previousItem == null && type !== 'created') {
+    if (previousItem == null && type !== 'created' && (skip > 0 || full)) {
       return { type: 'refetch' }
     }
     if (wasMember && !beyondWindow(previousItem)) {
