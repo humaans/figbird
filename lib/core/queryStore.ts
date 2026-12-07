@@ -269,7 +269,12 @@ export class QueryStore<
           if (settlement.authoritativeEvent)
             this.#fetchEventJournal.record([settlement.authoritativeEvent])
           const projected = this.#applyProjection(settlement.projection, false, cause)
-          if (!projected && settlement.authoritativeEvent && publishAuthoritative) {
+          if (
+            !projected &&
+            !settlement.alreadyProjected &&
+            settlement.authoritativeEvent &&
+            publishAuthoritative
+          ) {
             this.#appliedEventQueue.push(settlement.authoritativeEvent)
           }
         },
@@ -358,28 +363,34 @@ export class QueryStore<
     if (this.#disposed) return
     this.#disposed = true
     this.#retention.dispose()
-    try {
-      this.#connection.dispose()
-    } finally {
-      for (const unsubscribe of this.#realtime.values()) unsubscribe()
-      this.#realtime.clear()
-      this.#reconciliation.dispose()
-      if (this.#eventBatchProcessingTimer) this.#eventBatchProcessingTimer.cancel()
-      for (const execution of this.#executions.values()) execution.cancelRetry?.()
-      this.#state.clear()
-      this.#executions.clear()
-      this.#dependencyOwners.clear()
-      this.#unreferencedEntities.clear()
-      this.#eventQueue = []
-      this.#appliedEventQueue = []
-      this.#globalListeners.clear()
-      this.#processedEventListeners.clear()
-      this.#invalidationListeners.clear()
-      this.#projectionSettlementListeners.clear()
-      this.#fetchEventJournal.clear()
-      this.#telemetry.dispose()
-      this.#mutationExecutor.dispose()
+    let firstError: unknown
+    const run = (fn: () => void) => {
+      try {
+        fn()
+      } catch (error) {
+        firstError ??= error
+      }
     }
+    run(() => this.#connection.dispose())
+    for (const unsubscribe of this.#realtime.values()) run(unsubscribe)
+    this.#realtime.clear()
+    this.#reconciliation.dispose()
+    if (this.#eventBatchProcessingTimer) this.#eventBatchProcessingTimer.cancel()
+    for (const execution of this.#executions.values()) execution.cancelRetry?.()
+    this.#state.clear()
+    this.#executions.clear()
+    this.#dependencyOwners.clear()
+    this.#unreferencedEntities.clear()
+    this.#eventQueue = []
+    this.#appliedEventQueue = []
+    this.#globalListeners.clear()
+    this.#processedEventListeners.clear()
+    this.#invalidationListeners.clear()
+    this.#projectionSettlementListeners.clear()
+    this.#fetchEventJournal.clear()
+    this.#telemetry.dispose()
+    this.#mutationExecutor.dispose()
+    if (firstError !== undefined) throw firstError
   }
 
   // Public store API
@@ -1108,7 +1119,9 @@ export class QueryStore<
       if (liveHasFollowup) this.#takeFollowupFetchContext(queryId)
       if (
         !this.#disposed &&
-        (!query || queryPolicy(query.maintenance).responseMode !== 'snapshot')
+        query &&
+        !query.state.isFetching &&
+        queryPolicy(query.maintenance).responseMode !== 'snapshot'
       ) {
         this.#reconciliation.markPending(queryId)
       }
@@ -1153,13 +1166,15 @@ export class QueryStore<
               },
       })
     })
-    this.#notify(touched)
-    if (this.#disposed) return
     // Giving up leaves stale or no data, so the query still owes a reconcile: the
     // next reconnect or sweep retries it. A refusal is an answer a retry repeats.
-    if (this.#adapter.isRetryableError?.(error) ?? true) {
+    // Mark pending before #notify so a listener that synchronously calls refetch()
+    // settles it via #fetching() instead of leaving pending stuck true after success.
+    if (!this.#disposed && (this.#adapter.isRetryableError?.(error) ?? true)) {
       this.#reconciliation.markPending(queryId)
     }
+    this.#notify(touched)
+    if (this.#disposed) return
 
     const serviceName = this.#executions.get(queryId)?.serviceName
     const isMaterializedRoot =
@@ -1169,7 +1184,10 @@ export class QueryStore<
       this.#dispatch(queryId, this.#takeFollowupFetchContext(queryId))
     } else if (shouldRefetch && !(this.#listenerCount(queryId) > 0 || isMaterializedRoot)) {
       if (liveHasFollowup) this.#takeFollowupFetchContext(queryId)
-      this.#reconciliation.markPending(queryId)
+      const current = this.#getQuery(queryId)
+      if (current && !current.state.isFetching) {
+        this.#reconciliation.markPending(queryId)
+      }
     }
   }
 

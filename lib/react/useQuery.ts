@@ -70,6 +70,7 @@ export interface QueryRefLike<T> {
   prepareRead?(staleTime?: number): void
   refetch(): void
   loadMore?(): void
+  readonly coldReadGroup?: ColdReadGroup
   setColdReadGroup(group: ColdReadGroup): void
   suspensePromise(): Promise<void>
   releaseColdStart(observed?: boolean): void

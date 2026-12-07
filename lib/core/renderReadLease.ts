@@ -101,9 +101,15 @@ export class RenderRead {
   }
 
   /** The read the render is suspended on settled; the render is about to try again. */
-  settled(): void {
+  settled(failed = false): void {
     this.#renew()
     this.#settledAt = this.#clock.now()
+    if (failed) {
+      // A Suspense render never commits an error, so a failed render read must not
+      // be adopted by a later subscriber (e.g. prepare(), prefetch(), suspense: false).
+      this.#claimGeneration++
+      this.#awaitingOwner = false
+    }
   }
 
   /**

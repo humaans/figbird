@@ -1142,3 +1142,59 @@ test('snapshot .all() does not materialize the service for live queries', async 
   await waitFor(() => live.getSnapshot().status === 'success', 'live query')
   t.is(notes.counts.find, 2)
 })
+
+test('synchronous refetch inside an error listener does not strand reconciliation pending', async t => {
+  const { figbird, notes } = createApp(
+    {
+      1: { id: 1, content: 'alpha', rank: 1, updatedAt: 1 },
+      2: { id: 2, content: 'beta', rank: 2, updatedAt: 1 },
+    },
+    { retry: false },
+  )
+  t.teardown(() => figbird.dispose())
+
+  const realFind = notes.find.bind(notes)
+  let failSecond = true
+  let calls = 0
+  notes.find = ((params: Parameters<typeof realFind>[0]) => {
+    calls++
+    if (calls === 2 && failSecond) {
+      failSecond = false
+      return Promise.reject(new Error('transient'))
+    }
+    return realFind(params)
+  }) as never
+
+  // Materialize the service via unfiltered .all()
+  const root = figbird.queryDesc({ serviceName: 'notes', method: 'find' }, { allPages: true })
+  let retried = false
+  const unsub = root.subscribe(state => {
+    if (state.error && !retried) {
+      retried = true
+      root.refetch()
+    }
+  })
+  t.teardown(unsub)
+
+  await waitFor(() => root.getSnapshot()?.status === 'success', 'initial materialize')
+  t.is(calls, 1)
+
+  // Refetch fails on attempt 2, listener synchronously calls root.refetch() -> attempt 3 succeeds.
+  root.refetch()
+  await waitFor(
+    () =>
+      calls === 3 && root.getSnapshot()?.status === 'success' && !root.getSnapshot()?.isFetching,
+    'synchronous retry recovery',
+  )
+  t.true(retried, 'error listener must have triggered the synchronous refetch')
+
+  const stored = figbird.getState().get('notes')!.queries.get(root.hash())
+  t.false(stored?.pending, 'pending must be cleared after synchronous retry succeeds')
+
+  // Derived local reads must still answer from memory without hitting the server.
+  const derived = figbird.query(figbird.q.notes.where({ content: 'alpha' }).orderBy('id', 'asc'))
+  const unsubDerived = derived.subscribe(() => {})
+  t.teardown(unsubDerived)
+  await waitFor(() => derived.getSnapshot().status === 'success', 'derived local read')
+  t.is(calls, 3, 'derived find must read from materialized root without network fetch')
+})

@@ -41,7 +41,7 @@ import type { AnySchema, Schema } from './schema.js'
 import { resolveServicePath } from './schema.js'
 import type { ValueComparator } from './sort.js'
 
-export type { RelationalPaginationState } from './queryRoots.js'
+export type { InspectedPagination, RelationalPaginationState } from './queryRoots.js'
 export type { ColdReadGroup } from './relationalQueryLifetime.js'
 
 // Root query execution lives in queryRoots.ts, relation subscriptions live in
@@ -956,6 +956,7 @@ export class RelationalQueryRef<
  */
 export function suspensePromiseAll(
   refs: readonly {
+    readonly coldReadGroup?: ColdReadGroup
     suspensePromise(): Promise<void>
     releaseColdStart(observed?: boolean): void
     setColdReadGroup(group: ColdReadGroup): void
@@ -969,7 +970,12 @@ export function suspensePromiseAll(
     void Promise.allSettled(promises).then(() => {
       setTimeout(() => {
         // No reader has thrown these failures yet; the hook reports the one it throws.
-        for (const ref of refs) ref.releaseColdStart(false)
+        // Skip any ref already claimed by a newer parallel read.
+        for (const ref of refs) {
+          if (ref.coldReadGroup === undefined || ref.coldReadGroup === group) {
+            ref.releaseColdStart(false)
+          }
+        }
       }, 0)
     })
   })

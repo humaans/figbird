@@ -1,7 +1,7 @@
 export { query } from './core/queryDeclaration.js'
-export type { QueryDeclaration } from './core/queryDeclaration.js'
+export type { QueryDeclaration, QueryDeclarations } from './core/queryDeclaration.js'
 // core
-export type { CustomQuery } from './core/customQuery.js'
+export type { CustomQuery, CustomQueryMethods } from './core/customQuery.js'
 export type { CustomQueryRef } from './core/customQueryRef.js'
 export {
   defineMutationQueue,
@@ -58,6 +58,7 @@ export {
   MutationSupersededError,
   isMutationSupersededError,
 } from './core/figbird.js'
+export type { CacheQueryEffect, FetchReason, QueryGraphRef, TraceCause } from './core/events.js'
 export type { MutationQueue } from './core/mutationQueue.js'
 export { ItemRemovedError, isItemRemovedError } from './core/errors.js'
 export { compareValues } from './core/sort.js'
@@ -95,6 +96,8 @@ export type {
 // query builder
 export type {
   AnyQuery,
+  AnyQueryBuilder,
+  AnyWindowQueryBuilder,
   QueryAST,
   QueryBuilder,
   QueryBuilderItem,
@@ -121,6 +124,9 @@ export type {
   RelationalQueryRef,
   RelationalQueryState,
 } from './core/figbird.js'
+export type { ColdReadGroup, InspectedPagination } from './core/relationalQuery.js'
+export type { RootMetadata } from './core/queryRoots.js'
+export type { PageContinuation } from './adapters/queryPage.js'
 export type { QueryRef } from './core/queryRef.js'
 
 // adapters
@@ -223,6 +229,13 @@ export type {
   QueryState,
   QueryStatus,
 } from './core/figbird.js'
+export type {
+  FindDescriptor,
+  GetDescriptor,
+  QueryDescriptor,
+  QueryExecutionOptions,
+  ServiceState,
+} from './core/queryTypes.js'
 
 // React hook result types
 export type { UseActionHook, UseActionResult } from './react/useAction.js'

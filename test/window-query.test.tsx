@@ -484,10 +484,12 @@ function createCursorWindowApp(
   }: { omitTotal?: boolean; gcTime?: number; delayMs?: number } = {},
 ) {
   let rows = initialRows
+  let pageLimit = 2
   let failure: Error | null = null
   let failAtIndex: number | null = null
   let failAtError: Error | null = null
   let emptyPageAt: number | null = null
+  const heldCursors = new Map<string | null, Promise<void>>()
   const calls: CursorCall[] = []
   const listeners = new Map<string, Set<(item: unknown) => void>>()
   const cursorService = {
@@ -497,6 +499,8 @@ function createCursorWindowApp(
       const requestedLimit = query.$limit as number
       calls.push({ after, limit: requestedLimit })
       if (delayMs > 0) await new Promise<void>(resolve => setTimeout(resolve, delayMs))
+      const hold = heldCursors.get(after)
+      if (hold) await hold
       if (failure) throw failure
       const start = after ? Number(after.slice('cursor:'.length)) : 0
       if (failAtError && start === failAtIndex) throw failAtError
@@ -506,7 +510,7 @@ function createCursorWindowApp(
       }
       // Deliberately return short, non-terminal pages to prove that absolute
       // checkpoints follow actual row counts rather than requested page size.
-      const data = rows.slice(start, start + Math.min(2, requestedLimit))
+      const data = rows.slice(start, start + Math.min(pageLimit, requestedLimit))
       const end = start + data.length
       return {
         data,
@@ -553,6 +557,20 @@ function createCursorWindowApp(
     },
     replaceRows(next: Item[]) {
       rows = next
+    },
+    setPageLimit(next: number) {
+      pageLimit = next
+    },
+    holdNextCursor(after: string | null) {
+      let release = () => {}
+      const gate = new Promise<void>(resolve => {
+        release = () => {
+          heldCursors.delete(after)
+          resolve()
+        }
+      })
+      heldCursors.set(after, gate)
+      return release
     },
     serveEmptyPageAt(index: number | null) {
       emptyPageAt = index
@@ -1468,4 +1486,149 @@ test('window query: empty window surfaces refetch isFetching and error for offse
   t.false(failedCursor.isFetching)
   t.is(failedCursor.error?.message, 'cursor empty refetch failed')
   cursorRead.unsubscribe()
+})
+
+test('window query: abandoned cold Suspense error is not adopted by a later subscriber', async t => {
+  const { figbird, feathers } = createTestApp(schema, {
+    items: { data: keyed(makeRows(15)) },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+  const items = feathers.service('items')
+  const realFind = items.find.bind(items)
+  let fail = true
+  items.find = ((params: Parameters<typeof realFind>[0]) => {
+    if (fail) return Promise.reject(new Error('cold window outage'))
+    return realFind(params)
+  }) as never
+
+  const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 5,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 5 }
+  const cold = ref.suspensePromise(range)
+  cold.catch(() => {})
+  await Promise.allSettled([cold])
+  t.is(ref.getSnapshot(range).status, 'error')
+
+  // Later subscriber arrives within the adoption window after backend recovers: must refetch.
+  fail = false
+  const read = readSettledWindow(ref, range)
+  const settled = await read.promise
+  t.is(settled.status, 'success')
+  t.is(settled.data.get(0)?.id, 1)
+  read.unsubscribe()
+})
+
+test('window query: synchronous subscribe + unsubscribe with leftover cold read cleans up pages', async t => {
+  const { figbird } = createTestApp(schema, {
+    items: { data: keyed(makeRows(30)) },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+
+  const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 10,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  // Settle two cold reads so releasing the subscribing range leaves one settled cold read behind.
+  await ref.suspensePromise({ start: 0, end: 5 })
+  await ref.suspensePromise({ start: 10, end: 15 })
+  const countSubscribers = () =>
+    figbird.inspect().reduce((sum, entry) => sum + entry.subscriberCount, 0)
+  t.true(countSubscribers() > 0)
+
+  // subscribe() schedules cleanup(false) via releaseColdRead; immediate unsub() schedules cleanup(true).
+  const unsub = ref.subscribe(() => {}, { range: { start: 0, end: 5 } })
+  unsub()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.is(countSubscribers(), 0, 'owner unmount must clean up all page subscriptions')
+})
+
+test('window query: offset empty list retains page 0 under maxPages 1 and preloadPages 1', async t => {
+  const { figbird, feathers } = createTestApp(schema, {
+    items: { data: {} },
+    owners: { data: {} },
+  })
+  t.teardown(() => figbird.dispose())
+
+  const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 10,
+    preloadPages: 1,
+    maxPages: 1,
+  })
+  const range = { start: 0, end: 10 }
+  const read = readSettledWindow(ref, range)
+  const settled = await read.promise
+  t.is(settled.status, 'success')
+  t.is(settled.total, 0)
+
+  // Flush post-settlement sync/eviction. Page 0 must remain retained, not evicted in favor of $skip: 10.
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const seenSkips: unknown[] = []
+  const realFind = feathers.service('items').find.bind(feathers.service('items'))
+  feathers.service('items').find = ((params: Parameters<typeof realFind>[0]) => {
+    seenSkips.push((params as { query?: { $skip?: number } })?.query?.$skip)
+    return realFind(params)
+  }) as never
+  ref.refetch()
+  t.true(ref.getSnapshot(range).isFetching, 'empty offset window must still report isFetching')
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.true(seenSkips.includes(0), 'refetch must hit page 0, not only $skip: 10')
+  read.unsubscribe()
+})
+
+test('window query: cursor chain rebuild does not expose revalidating warm cache rows as ready', async t => {
+  const rows = makeRows(12)
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+
+  const query = app.figbird.q.items.orderBy('rank', 'asc')
+
+  // Load ref with 2-row pages: page 0 ([0, 2)) and page 2 ([2, 4)). Page 1 is never loaded on ref.
+  app.setPageLimit(2)
+  const ref = app.figbird.window(query, { pageSize: 3, preloadPages: 0, maxPages: 4 })
+  const read = readSettledWindow(ref, { start: 0, end: 4 })
+  await read.promise
+  t.is(ref.getSnapshot({ start: 0, end: 4 }).data.get(2)?.id, 3)
+
+  // Warm cursor:1 directly in QueryStore so #ensurePage(1) hits a cached 'success' snapshot
+  // during the rebuild and marks page 1 as revalidating.
+  app.setPageLimit(1)
+  const warmCursor1 = app.figbird.queryDesc(
+    {
+      serviceName: 'items',
+      method: 'find',
+      params: { query: { $sort: { rank: 1 } } },
+      page: { limit: 3, after: 'cursor:1', includeTotal: false },
+    },
+    { realtime: 'disabled', fetchPolicy: 'swr', server: true },
+  )
+  const unsubWarm = warmCursor1.subscribe(() => {}, { staleTime: Infinity })
+  t.teardown(unsubWarm)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(warmCursor1.getSnapshot()?.status, 'success')
+
+  // Shrink page 0 to 1 row so rebuilding produces endCursor: 'cursor:1' (index 1 is NOT in
+  // #retired, which only holds retired page 2 [2, 4)), while holding cursor:1's revalidation.
+  const releaseCursor1 = app.holdNextCursor('cursor:1')
+  const shifted = [{ id: 99, rank: 0, title: 'New top', ownerId: 1 }, ...rows]
+  app.replaceRows(shifted)
+  app.emit('created', shifted[0]!)
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Index 1 is not in #retired and page 1 is revalidating: stale warm cache rows must not leak.
+  t.is(ref.getSnapshot({ start: 0, end: 2 }).status, 'loading')
+  t.is(ref.getSnapshot({ start: 0, end: 2 }).data.get(1), undefined)
+
+  releaseCursor1()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const settled = ref.getSnapshot({ start: 0, end: 2 })
+  t.is(settled.status, 'success')
+  t.is(settled.data.get(0)?.id, 99)
+  t.is(settled.data.get(1)?.id, 1)
+  read.unsubscribe()
 })

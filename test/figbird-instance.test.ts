@@ -973,3 +973,72 @@ test('timers gating an awaited result keep a Node process alive', async t => {
   t.false(unreferenced.has(RETRY_DELAY), 'the retry backoff timer stays referenced')
   t.false(unreferenced.has(BATCH_INTERVAL), 'the realtime batch timer stays referenced')
 })
+
+test('QueryConnectionCoordinator unwinds visibility and continuity listeners if setup throws', t => {
+  const feathers = mockFeathers({ notes: { data: {} } })
+  let visibilityUnsubbed = false
+  let continuityUnsubbed = false
+
+  const adapter = new FeathersAdapter(feathers, {
+    connectionEvents: () => {
+      throw new Error('connection setup failed')
+    },
+  })
+
+  t.throws(
+    () =>
+      new Figbird({
+        schema,
+        adapter,
+        visibility: {
+          isHidden: () => false,
+          onChange: () => () => {
+            visibilityUnsubbed = true
+          },
+        },
+        continuity: {
+          missedEventsOnReconnect: () => false,
+          onMissedEvents: () => () => {
+            continuityUnsubbed = true
+          },
+        },
+      }),
+    { message: 'connection setup failed' },
+  )
+  t.true(visibilityUnsubbed, 'visibility listener must unwind on constructor failure')
+  t.true(continuityUnsubbed, 'continuity listener must unwind on constructor failure')
+})
+
+test('QueryStore.dispose() finishes cleanup across all services when one realtime unsubscribe throws', async t => {
+  const twoSchema = createSchema({
+    services: {
+      a: service<{ item: Note }>(),
+      b: service<{ item: Note }>(),
+    },
+  })
+  const feathers = mockFeathers({
+    a: { data: { 1: { id: 1, content: 'a1' } } },
+    b: { data: { 1: { id: 1, content: 'b1' } } },
+  })
+  const adapter = new FeathersAdapter(feathers)
+  let unsubbedB = false
+  const origSubscribe = adapter.subscribe.bind(adapter)
+  adapter.subscribe = (serviceName, handlers) => {
+    const unsub = origSubscribe(serviceName, handlers)
+    return () => {
+      if (serviceName === 'a') throw new Error('a off failed')
+      unsubbedB = true
+      unsub()
+    }
+  }
+  const figbird = new Figbird({ schema: twoSchema, adapter })
+  const refA = figbird.query(figbird.q.a)
+  const refB = figbird.query(figbird.q.b)
+  refA.subscribe(() => {})
+  refB.subscribe(() => {})
+  await flushTasks()
+
+  t.throws(() => figbird.dispose(), { message: 'a off failed' })
+  t.true(unsubbedB, 'second service realtime unsubscribe must still run')
+  t.is(figbird.getState().size, 0, 'store state must still be cleared after throwing unsubscribe')
+})

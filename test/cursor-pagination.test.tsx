@@ -900,6 +900,109 @@ test('cursor paginate: a visible patch during a page refetch survives the older 
   t.is(ref.getSnapshot().data?.[4]?.title, 'Renamed')
 })
 
+test('cursor findAll deduplicates rows that move across cursor pages and rejects cursor cycles', async t => {
+  // 1) Row 1 moves from page 1 into page 2 during .all() walk -> must appear once.
+  let rows = [
+    { id: 1, rank: 1, title: 'a' },
+    { id: 2, rank: 2, title: 'b' },
+    { id: 3, rank: 3, title: 'c' },
+  ]
+  let pageCalls = 0
+  const movingService = {
+    async find(params: { query?: { $after?: string | null; $limit?: number } } = {}) {
+      pageCalls++
+      const after = params.query?.$after ?? null
+      if (after === null) {
+        // Move row 1 past cursor c1 before page 2 runs.
+        rows = [
+          { id: 2, rank: 2, title: 'b' },
+          { id: 3, rank: 3, title: 'c' },
+          { id: 1, rank: 4, title: 'a-moved' },
+        ]
+        return {
+          data: [
+            { id: 1, rank: 1, title: 'a' },
+            { id: 2, rank: 2, title: 'b' },
+          ],
+          hasNextPage: true,
+          endCursor: 'c1',
+        }
+      }
+      return {
+        data: [rows[1]!, rows[2]!],
+        hasNextPage: false,
+      }
+    },
+    on() {},
+    off() {},
+  }
+  const adapter = new FeathersAdapter({ service: () => movingService } as never, {
+    defaultPagination: cursorPagination({ maxPageSize: 2 }),
+  })
+  const result = await adapter.findAll('items')
+  t.is(pageCalls, 2)
+  t.deepEqual(
+    result.data.map(item => (item as { id: number }).id),
+    [1, 2, 3],
+    'duplicate row across cursor pages must be deduplicated',
+  )
+  t.is(result.meta.total, 3)
+
+  // 2) Multi-step cursor cycle (c1 -> c2 -> c1) must reject instead of looping forever.
+  const cyclingService = {
+    async find(params: { query?: { $after?: string | null } } = {}) {
+      const after = params.query?.$after ?? null
+      if (after === null) return { data: [{ id: 1 }], hasNextPage: true, endCursor: 'c1' }
+      if (after === 'c1') return { data: [{ id: 2 }], hasNextPage: true, endCursor: 'c2' }
+      return { data: [{ id: 3 }], hasNextPage: true, endCursor: 'c1' }
+    },
+    on() {},
+    off() {},
+  }
+  const cyclingAdapter = new FeathersAdapter({ service: () => cyclingService } as never, {
+    defaultPagination: cursorPagination({ maxPageSize: 1 }),
+  })
+  await t.throwsAsync(() => cyclingAdapter.findAll('items'), { message: /repeated cursor/ })
+})
+
+test('cursor paginate: rerun sequential reconcile ending on page 0 done clears hasMore', async t => {
+  const initialRows = makeRows(6)
+  const { figbird, replaceRows, holdNextCursor, emit, emitReconnect } = createCursorApp(
+    initialRows,
+    3,
+    { cursorStability: false },
+  )
+  t.teardown(() => figbird.dispose())
+
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  await settle()
+  ref.loadMore()
+  await settle()
+  t.is(ref.getSnapshot().data?.length, 6)
+
+  // Start reconcile #1 (targetPages = 2) and hold page 1 (cursor:3) in flight.
+  const releasePage1 = holdNextCursor('cursor:3')
+  emitReconnect()
+  await settle()
+
+  // While page 1 of reconcile #1 is still in flight, shrink the list to 2 rows (done on page 0)
+  // and trigger reconcile #2 (setting rerun = true). Page 0 settles with done before page 1.
+  replaceRows(initialRows.slice(0, 2))
+  emit('removed', initialRows[5]!)
+  await settle()
+
+  // Now release the old page 1 so #restartReconcile -> #advanceReconcile(0) finishes the rebuild.
+  releasePage1()
+  await settle()
+
+  t.is(ref.getSnapshot().data?.length, 2)
+  t.false(
+    ref.getSnapshot().pagination?.hasMore,
+    'hasMore must be false once rerun reconcile finishes on page 0 with done',
+  )
+})
+
 test('cursor paginate: a patch outside the refetching page leaves the chain alone', async t => {
   const initialRows = makeRows(6).map(row => ({ ...row, title: `Item ${row.id}` }))
   const { figbird, calls, replaceRows, holdNextCursor, emit, emitReconnect } =

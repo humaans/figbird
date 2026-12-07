@@ -122,7 +122,12 @@ export class OffsetWindowPager implements WindowPager {
     return { ensure: Array.from(targets), touch: [] }
   }
 
-  protectedStarts(targets: ReadonlySet<number>): ReadonlySet<number> {
+  protectedStarts(targets: ReadonlySet<number>, view: PagerView): ReadonlySet<number> {
+    if (view.total === 0 && view.page(0)) {
+      const protectedSet = new Set(targets)
+      protectedSet.add(0)
+      return protectedSet
+    }
     return targets
   }
 

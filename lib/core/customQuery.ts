@@ -40,11 +40,16 @@ export class CustomQuery<S extends Schema, TResult> {
   }
 }
 
-export type CustomQueryMethods<S extends Schema, N extends ServiceNames<S>> = {
-  readonly [M in keyof ServiceQueries<S, N> & string]: (
-    ...args: MethodArgs<ServiceQueries<S, N>[M]>
-  ) => CustomQuery<S, MethodData<ServiceQueries<S, N>[M]>>
-}
+export type CustomQueryMethods<
+  S extends Schema,
+  N extends ServiceNames<S>,
+> = string extends keyof ServiceQueries<S, N>
+  ? Record<never, never>
+  : {
+      readonly [M in keyof ServiceQueries<S, N> & string]: (
+        ...args: MethodArgs<ServiceQueries<S, N>[M]>
+      ) => CustomQuery<S, MethodData<ServiceQueries<S, N>[M]>>
+    }
 
 /** Tagged values distinguish omitted/undefined arguments from null without changing transport arguments. */
 function argumentKey(value: unknown, ancestors = new Set<object>(), orderedKeys = false): unknown {

@@ -7,6 +7,7 @@ import {
   service,
   type FeathersAdapter,
 } from '../lib'
+import { suspensePromiseAll } from '../lib/core/relationalQuery.js'
 import { createTestApp } from './helpers'
 import { dom, it } from './dom'
 import { app, schema } from './custom-query-helpers'
@@ -580,4 +581,84 @@ it('ErrorBoundary retry: one reset refetches every failed sibling query', async 
     t.is(calls, 6)
     d.unmount()
   }
+})
+
+it('abandoned cold Suspense failure is not adopted by subsequent prepare() or subscribe()', async t => {
+  for (const kind of ['entity', 'custom'] as const) {
+    const { figbird, adapter } = app()
+    t.teardown(() => figbird.dispose())
+    let calls = 0
+    const first = deferred<{ id: number; status: string }>()
+    installTransport(adapter, () => {
+      calls++
+      if (calls === 1) return first.promise
+      return Promise.resolve({ id: 1, status: 'recovered' })
+    })
+
+    const builder = kind === 'entity' ? q.jobs.get(1) : q.jobs.getCheck({ id: 1 })
+    const ref = figbird.query(builder)
+    // Simulate a cold Suspense render that unmounts before the failure lands.
+    const suspended = ref.suspensePromise()
+    suspended.catch(() => {})
+    first.reject(new Error('transient outage'))
+    await Promise.allSettled([suspended])
+    t.is(ref.getSnapshot().status, 'error')
+
+    // A later prepare() within the 30s adoption window must refetch, not adopt the dead error.
+    const prepared = figbird.prepare(builder)
+    t.teardown(() => prepared.release())
+    await prepared.promise
+    t.is(calls, 2, `${kind}: prepare() must refetch instead of adopting abandoned cold error`)
+    t.deepEqual(ref.getSnapshot().data, { id: 1, status: 'recovered' })
+  }
+})
+
+it('suspensePromiseAll deferred cleanup does not evict a sibling claimed by a newer parallel read', async t => {
+  const { figbird, adapter } = app()
+  t.teardown(() => figbird.dispose())
+  const gateA1 = deferred<{ id: number; status: string }>()
+  const gateB = deferred<{ id: number; status: string }>()
+  const gateC = deferred<{ id: number; status: string }>()
+  let callsB = 0
+  adapter.call = (_service, _method, args) => {
+    const { id } = args[0] as { id: number }
+    if (id === 1) return gateA1.promise
+    if (id === 2) {
+      callsB++
+      return callsB === 1 ? gateB.promise : Promise.resolve({ id: 2, status: 'refetched' })
+    }
+    return gateC.promise
+  }
+
+  const refA = figbird.query(q.jobs.getCheck({ id: 1 }))
+  const refB = figbird.query(q.jobs.getCheck({ id: 2 }))
+  const refC = figbird.query(q.jobs.getCheck({ id: 3 }))
+
+  // Parallel read #1: A fails while B is still in flight.
+  const firstAll = suspensePromiseAll([refA, refB])
+  firstAll.catch(() => {})
+  gateA1.reject(new Error('A failed'))
+  await Promise.resolve()
+  refA.releaseColdStart(true)
+
+  // Parallel read #2 claims B alongside C before B settles.
+  const secondAll = suspensePromiseAll([refB, refC])
+  secondAll.catch(() => {})
+
+  // B settles now: read #1's deferred releaseColdStart(false) runs after allSettled + setTimeout(0)
+  // and must not evict B out from under read #2.
+  gateB.resolve({ id: 2, status: 'first-B' })
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  t.is(figbird.query(q.jobs.getCheck({ id: 2 })), refB, 'B must stay interned for read #2')
+  t.is(refB.getSnapshot().status, 'success')
+  t.is(callsB, 1)
+
+  gateC.resolve({ id: 3, status: 'C-ok' })
+  await secondAll
+  const unsubB = refB.subscribe(() => {})
+  const unsubC = refC.subscribe(() => {})
+  t.is(callsB, 1, 'committing read #2 adopts B without refetching')
+  unsubB()
+  unsubC()
 })

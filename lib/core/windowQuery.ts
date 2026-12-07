@@ -169,6 +169,7 @@ export class WindowQueryRef<
   #syncScheduled = false
   #notifyScheduled = false
   #hasUnclaimedColdRead = false
+  #cleanupFromOwnerUnmount = false
   #clock = 0
   #version = 0
   #pagerEpoch = 0
@@ -251,6 +252,7 @@ export class WindowQueryRef<
     const hadPagesBefore = this.#pages.size > 0
     const hadUnclaimedColdRead = this.#hasUnclaimedColdRead
     this.#hasUnclaimedColdRead = false
+    this.#cleanupFromOwnerUnmount = false
     this.#lifetime.acquire(listener, {
       listener,
       range,
@@ -262,10 +264,13 @@ export class WindowQueryRef<
     if (coldRead?.status === 'settled') {
       this.#releaseColdRead(key)
     }
+    const adoptingColdError = wasUnowned && this.getSnapshot(range).status === 'error'
     this.#syncPages({
       // Only re-check freshness when an unowned cold read expired past COLD_START_ADOPTION_MS;
       // synchronous owner handoffs (range scroll or StrictMode resubscribe) keep retained pages.
-      forceFreshnessCheck: wasUnowned && hadPagesBefore && hadUnclaimedColdRead && claim === null,
+      forceFreshnessCheck:
+        (wasUnowned && hadPagesBefore && hadUnclaimedColdRead && claim === null) ||
+        adoptingColdError,
       fetchedAfter: claim?.kind === 'check' ? claim.fetchedAfter : undefined,
     })
 
@@ -645,7 +650,7 @@ export class WindowQueryRef<
     }
     const pages = Array.from(this.#pages.values()).sort((a, b) => a.start - b.start)
     for (const page of pages) {
-      if (page.failure) continue
+      if (page.failure || page.revalidating) continue
       const state = page.ref.getSnapshot()
       if (state.status !== 'success') continue
       state.data.forEach((item, index) => data.set(page.start + index, item))
@@ -666,7 +671,9 @@ export class WindowQueryRef<
       settled = true
     }
     if (settled) {
-      if (this.#lifetime.owners.size === 0) this.#renderRead.settled()
+      if (this.#lifetime.owners.size === 0) {
+        this.#renderRead.settled(this.#hasOnlyFailedColdReads())
+      }
       // Settled render-phase reads stay warm independently of maxPages so
       // concurrent Suspense retries cannot evict one another. The separate cap
       // bounds abandoned renders until React commits and subscribes a reader.
@@ -680,8 +687,20 @@ export class WindowQueryRef<
     // even if a leftover settled cold read is still in #lifetime.reads.
     if (this.#lifetime.owners.size === 0 && !this.#hasPendingColdReads()) return
     const staleTime = this.#effectiveStaleTime()
+    let clearedFailure = false
+    let refetchedError = false
     for (const page of this.#pages.values()) {
       if (!force && page.staleTime === staleTime) continue
+      const pageState = page.ref.getSnapshot()
+      if (force && (page.failure || pageState.status === 'error')) {
+        if (page.failure) {
+          page.failure = undefined
+          page.revalidating = true
+          clearedFailure = true
+        }
+        page.ref.refetch()
+        refetchedError = true
+      }
       const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start), {
         staleTime,
         ...(fetchedAfter === undefined ? {} : { fetchedAfter }),
@@ -689,6 +708,11 @@ export class WindowQueryRef<
       page.unsubscribe()
       page.unsubscribe = unsubscribe
       page.staleTime = staleTime
+    }
+    if (clearedFailure || refetchedError) {
+      if (clearedFailure) this.#rebuildData()
+      this.#version += 1
+      this.#snapshotCache.clear()
     }
   }
 
@@ -847,8 +871,11 @@ export class WindowQueryRef<
   }
 
   #scheduleCleanup(fromOwnerUnmount = false): void {
+    if (fromOwnerUnmount) this.#cleanupFromOwnerUnmount = true
     this.#lifetime.scheduleCleanup(
       () => {
+        const unmounted = this.#cleanupFromOwnerUnmount
+        this.#cleanupFromOwnerUnmount = false
         if (this.#hasPendingColdReads()) {
           this.#hasUnclaimedColdRead = true
           this.#renderRead.handoffToAwaitingRender(() =>
@@ -858,7 +885,7 @@ export class WindowQueryRef<
         }
         // When the last owner unmounts, orphaned settled cold reads must not pin
         // subscriptions forever without an active render lease.
-        return fromOwnerUnmount || this.#lifetime.reads.size === 0
+        return unmounted || this.#lifetime.reads.size === 0
       },
       () => this.#cleanup(),
     )
@@ -887,6 +914,7 @@ export class WindowQueryRef<
     this.#failedReadRetries.clear()
     this.#unthrownFailures.clear()
     this.#hasUnclaimedColdRead = false
+    this.#cleanupFromOwnerUnmount = false
     this.#renderRead.reset()
     this.#lifetime.reset()
     this.#onEvict?.()

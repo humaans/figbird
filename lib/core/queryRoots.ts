@@ -581,6 +581,7 @@ export class PagedQueryRoot<
     }
 
     this.#reconcile = { phase: 'idle' }
+    this.#hasMoreSticky = continuation.kind !== 'done'
     this.#onRows(this.#allPagesData())
     this.#onChange()
   }

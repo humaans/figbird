@@ -20,6 +20,7 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
   #owners = new Map<TListener, TOwner>()
   #reads = new Map<string, ColdRead<TRead>>()
   #cleanupScheduled = false
+  #pendingCleanup: { canCleanup: () => boolean; cleanup: () => void } | null = null
   #generation = 0
   #clock = 0
 
@@ -91,19 +92,23 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
   }
 
   scheduleCleanup(canCleanup: () => boolean, cleanup: () => void): void {
+    this.#pendingCleanup = { canCleanup, cleanup }
     if (this.#cleanupScheduled) return
     this.#cleanupScheduled = true
     const generation = this.#generation
     queueMicrotask(() => {
       if (generation !== this.#generation) return
+      const pending = this.#pendingCleanup
       this.#cleanupScheduled = false
-      if (this.#owners.size === 0 && canCleanup()) cleanup()
+      this.#pendingCleanup = null
+      if (pending && this.#owners.size === 0 && pending.canCleanup()) pending.cleanup()
     })
   }
 
   reset(): void {
     this.#generation += 1
     this.#cleanupScheduled = false
+    this.#pendingCleanup = null
     this.#reads.clear()
   }
 

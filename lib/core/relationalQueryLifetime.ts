@@ -227,7 +227,7 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
     const wasPending = this.reads.get('root')?.status === 'pending'
     this.settle('root', null, error)
     this.#unthrownFailure = error ? this.#boundaryFailures.mark() : null
-    if (wasPending && !this.owned) this.#renderRead.settled()
+    if (wasPending && !this.owned) this.#renderRead.settled(error !== null)
     return wasPending
   }
 

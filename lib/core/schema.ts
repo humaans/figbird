@@ -39,7 +39,7 @@ export interface ResolvedServiceDef {
   update: unknown
   patch: unknown
   methods: AnyMethodsType
-  queries: AnyMethodsType
+  queries: Record<string, (...args: never[]) => unknown>
 }
 
 // Internal service representation — the resolved definition lives in one phantom slot
@@ -48,7 +48,7 @@ export interface Service<
   TName extends string = string,
   TPath extends string = string,
 > {
-  readonly queryMethods: QueryDeclarations
+  readonly queryMethods?: QueryDeclarations
   readonly name: TName
   readonly path: TPath
   readonly [$phantom]?: TDef
@@ -302,8 +302,7 @@ export interface RelationshipDef<
  * Map of relationships per service — the loose shape used by Figbird-agnostic code paths.
  * A concrete schema produced by createSchema narrows this further.
  */
-// oxlint-disable-next-line @typescript-eslint/no-explicit-any
-export type SchemaRelationships = Record<string, Record<string, RelationshipDef<any, any>>>
+export type SchemaRelationships = Record<string, Record<string, RelationshipDef>>
 
 /**
  * Field reference on an item: a known field name. Untyped items (schema-less usage,
@@ -510,18 +509,17 @@ export interface RelationshipHelpers<TServices = Record<string, Service>, TSourc
 export type RelationshipsConfig<TServiceMap> = {
   [K in keyof TServiceMap]?: (
     helpers: RelationshipHelpers<TServiceMap, ServiceItemOf<TServiceMap[K]>>,
-    // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-  ) => Record<string, RelationshipDef<any, any>>
+  ) => Record<string, RelationshipDef>
 }
 
 // Materialize a declaration with its literal schema name and transport path.
 type MaterializeService<TDeclaration, TName extends string> =
   TDeclaration extends Service<infer TDef, string, infer TPath>
-    ? Service<TDef, TName, TPath>
+    ? Service<TDef, TName, TPath> & { readonly queryMethods: QueryDeclarations }
     : TDeclaration extends ServiceDeclaration<infer TDef, infer TPath>
-      ? Service<TDef, TName, TPath>
+      ? Service<TDef, TName, TPath> & { readonly queryMethods: QueryDeclarations }
       : TDeclaration extends DefaultServiceDeclaration<infer TDef>
-        ? Service<TDef, TName, TName>
+        ? Service<TDef, TName, TName> & { readonly queryMethods: QueryDeclarations }
         : never
 
 // Phase 2: Create a schema with services object map (preserves literal keys + typed

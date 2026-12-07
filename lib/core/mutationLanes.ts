@@ -63,6 +63,8 @@ export interface LaneSettlement<TEntry extends MutationLaneEntry> {
   projection: ProjectionChange
   cancelled: TEntry[]
   authoritativeEvent: ProcessedServerEvent | null
+  /** True when the settling entry already projected a visible cache transition on enqueue. */
+  alreadyProjected: boolean
 }
 
 export interface ReleasedLaneEffects {
@@ -76,6 +78,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   readonly #getId: (item: unknown) => ItemId | undefined
   readonly #isItemStale: (current: unknown, next: unknown) => boolean
   readonly #wireForms = new WeakMap<MutationDescriptor, OptimisticData>()
+  readonly #projectedEntries = new WeakSet<TEntry>()
 
   constructor(
     getId: (item: unknown) => ItemId | undefined,
@@ -129,7 +132,11 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   enqueue(lane: MutationLane, entry: TEntry): ProjectionChange {
     const state = this.#require(lane)
     state.entries.push(entry)
-    return this.#reproject(state)
+    const change = this.#reproject(state)
+    if (entry.optimistic && change.previous !== change.next) {
+      this.#projectedEntries.add(entry)
+    }
+    return change
   }
 
   peekNext(lane: MutationLane): TEntry | undefined {
@@ -150,7 +157,11 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const state = this.#require(lane)
     if (state.entries.at(-1) !== entry) return null
     entry.desc = desc
-    return this.#reproject(state)
+    const change = this.#reproject(state)
+    if (entry.optimistic && change.previous !== change.next) {
+      this.#projectedEntries.add(entry)
+    }
+    return change
   }
 
   takeNext(lane: MutationLane): TEntry | undefined {
@@ -252,6 +263,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       projection: this.#reproject(state),
       cancelled,
       authoritativeEvent,
+      alreadyProjected: this.#projectedEntries.has(entry),
     }
   }
 

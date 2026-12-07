@@ -75,12 +75,15 @@ export class CustomQueryRef<T> {
   kind(): 'custom' {
     return 'custom'
   }
+  /** @internal */
   setDisplayName(name: string | undefined): void {
     this.#name ??= name
   }
+  /** @internal */
   get coldReadGroup(): ColdReadGroup {
     return this.#lifetime.coldReadGroup
   }
+  /** @internal */
   setColdReadGroup(group: ColdReadGroup): void {
     this.#lifetime.setColdReadGroup(group)
   }
@@ -139,6 +142,7 @@ export class CustomQueryRef<T> {
     }
   }
 
+  /** @internal */
   prefetch(staleTime: number): void {
     this.#assertActive()
     this.#lifetime.prefetch(staleTime, () =>
@@ -155,12 +159,13 @@ export class CustomQueryRef<T> {
     this.#start()
   }
 
-  /** Service-wide invalidation starts active queries and marks retained results stale. */
+  /** @internal Service-wide invalidation starts active queries and marks retained results stale. */
   invalidate(): void {
     this.#invalidated = true
     if (this.#lifetime.owned || this.#pending) this.refetch()
   }
 
+  /** @internal */
   suspensePromise(): Promise<void> {
     this.#assertActive()
     return this.#lifetime.suspensePromise(() => {
@@ -176,6 +181,7 @@ export class CustomQueryRef<T> {
     return true
   }
 
+  /** @internal */
   releaseColdStart(observed = true): void {
     if (this.#state.status === 'error') {
       this.#lifetime.observeColdFailure(
@@ -192,6 +198,7 @@ export class CustomQueryRef<T> {
       )
   }
 
+  /** @internal */
   retainRenderRead(onExpire: () => void): void {
     this.#lifetime.retainRenderRead(() =>
       this.#lifetime.handleLeaseExpired(
@@ -202,6 +209,7 @@ export class CustomQueryRef<T> {
     )
   }
 
+  /** @internal */
   canEvictAbandonedRead(): boolean {
     return (
       this.#lifetime.canEvict() &&
@@ -220,6 +228,7 @@ export class CustomQueryRef<T> {
     return !this.#lifetime.owned && !this.#pending
   }
 
+  /** @internal */
   evictAbandonedRead(): boolean {
     if (!this.canEvictAbandonedRead()) return false
     this.#host.onAbandoned()
@@ -265,6 +274,7 @@ export class CustomQueryRef<T> {
     }
   }
 
+  /** @internal */
   dispose(): void {
     this.#disposed = true
     this.#retryTimer?.cancel()
