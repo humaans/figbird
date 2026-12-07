@@ -690,7 +690,8 @@ export class Figbird<
    * Pre-warm a query before any component reads it. Returns a `PreparedQuery` handle whose
    * `promise` resolves when the same `useQuery(request)` would have data ready and
    * rejects with the error a Suspense read would throw. Holds the cache entry alive until
-   * `release()` is called or the underlying ref's last subscriber unmounts.
+   * `release()` is called or the underlying ref's last subscriber unmounts; after `release()`,
+   * an unsettled `promise` never settles.
    *
    * Designed for router preparation, hover prefetch, and parents that can see child needs
    * earlier than the child itself. The component still reads via `useQuery(request)` —
