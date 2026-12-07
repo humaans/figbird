@@ -75,7 +75,7 @@ function createCursorApp(
       const data = serverRows.slice(start, start + limit)
       const end = start + data.length
       const hasNextPage = end < serverRows.length
-      const hold = cursor ? cursorHolds.get(cursor)?.shift() : undefined
+      const hold = cursorHolds.get(cursor ?? 'start')?.shift()
       if (hold) await hold.promise
       return {
         data,
@@ -1055,4 +1055,55 @@ test('cursor paginate: loadMore refetches a page whose request predates the refe
 
   t.false(ref.getSnapshot().isFetching)
   t.is(ref.getSnapshot().data?.[4]?.title, 'Renamed')
+})
+
+test('cursor paginate: a patch to a row still arriving in a refetch survives the older response', async t => {
+  const { figbird, replaceRows, holdNextCursor, emit } = createCursorApp([])
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  await settle()
+
+  // The refetch for the new row reads it, then its response is held in flight.
+  const release = holdNextCursor('start')
+  const created = { id: 1, rank: 1, title: 'Item 1' }
+  replaceRows([created])
+  emit('created', created)
+  await settle()
+  const renamed = { ...created, title: 'Renamed' }
+  replaceRows([renamed])
+  emit('patched', renamed)
+  await settle()
+  release()
+  await settle()
+
+  t.false(ref.getSnapshot().isFetching)
+  t.deepEqual(
+    ref.getSnapshot().data?.map(item => item.title),
+    ['Renamed'],
+  )
+})
+
+test('cursor paginate: loadMore waits for a first page refetch instead of continuing from its old cursor', async t => {
+  const initialRows = makeRows(5)
+  const { figbird, replaceRows, holdNextCursor, emit } = createCursorApp(initialRows)
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  const ids = () => (ref.getSnapshot().data ?? []).map(item => item.id)
+  await settle()
+
+  // Removing the first row shifts every page; the first page's refetch is in flight.
+  const release = holdNextCursor('start')
+  replaceRows(initialRows.slice(1))
+  emit('removed', initialRows[0]!)
+  await settle()
+  ref.loadMore()
+  release()
+  await settle()
+  t.deepEqual(ids(), [2, 3, 4])
+
+  ref.loadMore()
+  await settle()
+  t.deepEqual(ids(), [2, 3, 4, 5])
 })
