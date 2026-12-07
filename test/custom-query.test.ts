@@ -804,3 +804,30 @@ test('custom q: disposing Figbird mid-flight rejects in-flight prepare() promise
   figbird.dispose()
   await t.throwsAsync(prepared.promise, { message: 'figbird: instance has been disposed' })
 })
+
+test('custom q: releaseColdStart followed by synchronous subscribe/unsubscribe retains idle result', async t => {
+  const { figbird, adapter } = app()
+  t.teardown(() => figbird.dispose())
+  let calls = 0
+  adapter.call = async () => ({ id: 1, status: `v${++calls}` })
+
+  const builder = figbird.q.jobs.getCheck({ id: 13 })
+  const ref = figbird.query(builder)
+  await ref.suspensePromise()
+  t.is(ref.getSnapshot().status, 'success')
+  t.is(calls, 1)
+
+  // releaseColdStart schedules abandonment; a synchronous subscribe + unsubscribe in the
+  // same turn adopts the ref and must supersede that cleanup with idle retention instead.
+  ref.releaseColdStart()
+  const unsub = ref.subscribe(() => {})
+  unsub()
+  await Promise.resolve()
+
+  t.is(
+    figbird.query(builder),
+    ref,
+    'adopted custom query must stay cached for gcTime instead of being abandoned',
+  )
+  t.deepEqual(ref.getSnapshot().data, { id: 1, status: 'v1' })
+})

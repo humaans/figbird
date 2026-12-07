@@ -603,3 +603,70 @@ test('mutation lanes: a failed optimistic transaction keeps realtime events that
   t.deepEqual(note(1), { id: 1, content: 'remote edit' })
   t.is(note(2), undefined)
 })
+
+test('mutation lanes: optimistic remove does not double-decrement off-page window total or double-reconcile', async t => {
+  const rows: Record<number, MockItem> = {}
+  for (let id = 1; id <= 15; id++) {
+    rows[id] = { id, content: `note ${id}` }
+  }
+  const { figbird, feathers } = createTestApp(
+    schema,
+    { notes: { data: rows } },
+    { queryAwareFind: true },
+  )
+  const notes = feathers.service('notes')
+  t.teardown(() => figbird.dispose())
+
+  // Load a full 5-row sorted server window (rows 1..5, total 15) and cache off-page row 12.
+  const winRef = figbird.queryDesc({
+    serviceName: 'notes',
+    method: 'find',
+    params: { query: { $sort: { id: 1 }, $limit: 5 } },
+  })
+  const offPageRef = figbird.queryDesc({
+    serviceName: 'notes',
+    method: 'get',
+    resourceId: 12,
+  })
+  const unsubWin = winRef.subscribe(() => {})
+  const unsubOff = offPageRef.subscribe(() => {})
+  t.teardown(() => {
+    unsubWin()
+    unsubOff()
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.is(winRef.getSnapshot()?.meta.total, 15)
+
+  // Optimistic remove of off-page cached row 12 must decrement total exactly once (15 -> 14).
+  const removeOff = deferred<MockItem>()
+  const realRemove = notes.remove.bind(notes)
+  notes.remove = ((id: number) => {
+    if (id === 12) return removeOff.promise
+    return realRemove(id)
+  }) as never
+  const offPromise = figbird.m.notes.remove(12)
+  t.is(winRef.getSnapshot()?.meta.total, 14, 'optimistic projection decrements total once')
+  removeOff.resolve({ id: 12, content: 'note 12' })
+  await offPromise
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.is(
+    winRef.getSnapshot()?.meta.total,
+    14,
+    'server ack must not decrement off-page window total a second time',
+  )
+
+  // Optimistic remove of visible row 1 on the full window must trigger exactly one reconciliation.
+  const findsBefore = notes.counts.find
+  const removeVisible = deferred<MockItem>()
+  notes.remove = (() => removeVisible.promise) as never
+  const visiblePromise = figbird.m.notes.remove(1)
+  delete notes.data[1]
+  removeVisible.resolve({ id: 1, content: 'note 1' })
+  await visiblePromise
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(
+    notes.counts.find - findsBefore,
+    1,
+    'acknowledging an optimistic remove must reconcile a full server window once, not twice',
+  )
+})

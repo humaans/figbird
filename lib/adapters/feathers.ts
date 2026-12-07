@@ -836,6 +836,8 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       data: [],
       meta: { total: -1, limit, skip: 0 },
     }
+    const seen = new Set<string | number>()
+    const seenCursors = new Set<PageCursor>()
     let after: PageCursor | undefined = undefined
 
     while (true) {
@@ -844,14 +846,26 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
         ...(after !== undefined ? { after } : {}),
         includeTotal: false,
       })
-      result.data.push(...page.data)
+      for (const item of page.data) {
+        const id = this.getId(item)
+        if (id !== undefined) {
+          if (seen.has(id)) continue
+          seen.add(id)
+        }
+        result.data.push(item)
+      }
       const knownTotal = result.meta.total >= 0 ? result.meta.total : page.meta.total
       result.meta = { ...result.meta, ...page.meta, total: knownTotal, limit, skip: 0 }
       if (!page.pageInfo.hasMore) {
         result.meta = { ...result.meta, total: result.data.length }
         return result
       }
-      after = page.pageInfo.endCursor
+      const nextCursor = page.pageInfo.endCursor
+      if (seenCursors.has(nextCursor)) {
+        throw new Error(`Cursor pagination for "${serviceName}" returned a repeated cursor`)
+      }
+      seenCursors.add(nextCursor)
+      after = nextCursor
     }
   }
 

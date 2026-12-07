@@ -45,6 +45,10 @@ try {
     './testing',
     './tsconfig.json',
   ])
+  assert.equal(manifest.exports['.'].import.types, './dist/esm/index.d.ts')
+  assert.equal(manifest.exports['.'].require.types, './dist/cjs/index.d.ts')
+  assert.equal(manifest.exports['./testing'].import.types, './dist/esm/testing.d.ts')
+  assert.equal(manifest.exports['./testing'].require.types, './dist/cjs/testing.d.ts')
 
   for (const mode of ['module', 'commonjs']) {
     run(process.execPath, [
@@ -72,7 +76,23 @@ try {
 
   const source = `
     import { Figbird, FeathersAdapter, createSchema, createHooks, service } from 'figbird'
-    import type { QueryBuilder, RelationalQueryRef } from 'figbird'
+    import type {
+      AnyQueryBuilder,
+      AnyWindowQueryBuilder,
+      CacheQueryEffect,
+      ColdReadGroup,
+      CustomQueryMethods,
+      InspectedPagination,
+      QueryBuilder,
+      QueryDeclarations,
+      QueryDescriptor,
+      QueryExecutionOptions,
+      QueryGraphRef,
+      RelationalQueryRef,
+      RootMetadata,
+      ServiceState,
+      TraceCause,
+    } from 'figbird'
     import { mockFeathers } from 'figbird/testing'
     const schema = createSchema({ services: { notes: service<{ item: { id: number; title: string } }>() } })
     const client = mockFeathers({ notes: { data: { 1: { id: 1, title: 'one' } } } })
@@ -82,6 +102,21 @@ try {
     const query = figbird.query(builder.get(1))
     const snapshot: ReturnType<RelationalQueryRef<{ id: number; title: string } | null>['getSnapshot']> = query.getSnapshot()
     const title: string | undefined = snapshot.data?.title
+    export const exportedPagination: InspectedPagination | undefined = figbird.inspectRelational()[0]?.pagination
+    export const exportedState: Map<string, ServiceState<import('figbird').FeathersFindMeta>> = figbird.getState()
+    export const exportedMeta: RootMetadata = query.rootMetadata()
+    export type ExportedTypes = [
+      AnyQueryBuilder<typeof schema>,
+      AnyWindowQueryBuilder<typeof schema>,
+      CacheQueryEffect,
+      ColdReadGroup,
+      CustomQueryMethods<typeof schema, 'notes'>,
+      QueryDeclarations,
+      QueryDescriptor,
+      QueryExecutionOptions,
+      QueryGraphRef,
+      TraceCause,
+    ]
     void [title, useGet, useFind, useMutation]
     figbird.dispose()
   `
@@ -90,7 +125,8 @@ try {
   }
   run(join(root, 'node_modules/.bin/tsc'), [
     '--ignoreConfig',
-    '--noEmit',
+    '--declaration',
+    '--emitDeclarationOnly',
     '--strict',
     '--skipLibCheck',
     '--module',

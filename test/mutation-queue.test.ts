@@ -1,9 +1,9 @@
 import { TestClock } from './clock.js'
 import test from 'ava'
 import type { FigbirdEvent, QueryState } from '../lib'
-import { defineMutationQueue, isMutationSupersededError } from '../lib'
+import { defineMutationQueue, FeathersAdapter, Figbird, isMutationSupersededError } from '../lib'
 import type { MutationQueueConfig } from '../lib/core/mutationQueue.js'
-import { createTestApp } from './helpers'
+import { createTestApp, mockFeathers } from './helpers'
 import { deferred, schema, services, type MockItem, type Note } from './mutation-test-helpers'
 
 test('mutation queue: buffered patches coalesce while every call projects immediately', async t => {
@@ -592,4 +592,38 @@ test('mutation queue: discarding a queued create cancels same-lane dependants', 
     0,
     'dependant patch on lane 99 must never reach transport after create is discarded',
   )
+})
+
+test('mutation queue: figbird.transaction() expedites debounced queue predecessors on shared lanes', async t => {
+  const clock = new TestClock()
+  const feathers = mockFeathers(services())
+  const ops: string[] = []
+  const origPatch = feathers.service('notes').patch.bind(feathers.service('notes'))
+  feathers.service('notes').patch = (async (id: number, data: Partial<Note>) => {
+    ops.push(`patch:${id}:${data.content}`)
+    return origPatch(id, data)
+  }) as never
+
+  const adapter = new FeathersAdapter(feathers, {
+    transactions: async (_client, operations) => {
+      ops.push(`tx:${operations.length}`)
+      return operations.map(op => ({ id: op.args[0], ...(op.args[1] as object) }))
+    },
+  })
+  const figbird = new Figbird({ schema, adapter, clock })
+  t.teardown(() => figbird.dispose())
+
+  // Enqueue a debounced patch (5000ms wait) on note 1.
+  const queue = figbird.createMutationQueue({ schedule: () => ({ wait: 5000 }) })
+  const queued = queue.m.notes.patch(1, { content: 'draft' })
+  await clock.advance(0)
+  t.deepEqual(ops, [], 'debounced patch has not run yet')
+
+  // A transaction touching note 1 must expedite the debounced predecessor immediately instead
+  // of stalling for 5000ms.
+  const tx = figbird.transaction(tctx => {
+    tctx.m.notes.patch(1, { content: 'committed' })
+  })
+  await Promise.all([queued, tx])
+  t.deepEqual(ops, ['patch:1:draft', 'tx:1'])
 })

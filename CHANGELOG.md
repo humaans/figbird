@@ -11,8 +11,9 @@
 - Fix Suspense and ErrorBoundary recovery edge cases across `useQuery`, `useQueries`, and
   `useWindowQuery`: large Suspense trees commit cleanly, ErrorBoundary retries recover even when
   another reader or `prepare()` holds the failed query, one boundary reset refetches every
-  sibling query that failed with it, and warm reads honor `staleTime` without redundant
-  refetches.
+  sibling query that failed with it, abandoned cold failures never trap subsequent subscribers or
+  `prepare()` calls, parallel `useQueries` failure cleanup never evicts refs claimed by a newer
+  read, and warm reads honor `staleTime` without redundant refetches.
 - Add `connectionEvents` to `FeathersAdapter` to customize or wrap transport connection detection
   (for example, waiting for an authenticated socket event before refetching on reconnect).
 - Improve Feathers client typing: `@feathersjs/feathers` v4/v5 clients (including partial-CRUD
@@ -21,30 +22,39 @@
 - `figbird.prepare()` no longer triggers unhandled promise rejections when `prepared.promise`
   isn't awaited (awaiting it still rejects normally).
 - Add `devtools: false` to `new Figbird(...)` to opt out of browser DevTools integration.
-- Fix cursor-paginated lists and windows refetching unnecessarily on `loadMore()` or failing to
-  load new rows after starting empty.
+- Fix cursor-paginated lists and windows refetching unnecessarily on `loadMore()`, failing to
+  load new rows after starting empty, deduplicating rows across `.all()` cursor pages, or
+  leaking stale rows during chain rebuilds.
 - Fix `.paginate()` lists: `loadMore()` no longer shows an outdated copy of a page after the
-  list was refetched or rebuilt, and a realtime update arriving during a cursor list's refetch
-  is no longer lost.
+  list was refetched or rebuilt, a realtime update arriving during a cursor list's refetch is no
+  longer lost, and `hasMore` updates accurately after a re-run cursor reconcile ends on page 0.
 - Offset windows and `.skip()` finds now refetch when a row they have not loaded may have left
-  their filter, instead of keeping shifted rows.
+  their filter, instead of keeping shifted rows, and empty offset windows retain page 0 for
+  `refetch()` and status reporting.
 - Improve TypeScript ergonomics: match scalar values against array fields in `.where()`, support
   multi-row `patch(null, ...)` / `remove(null, ...)` on `useFeathers()`, avoid widening `data`
-  with non-`skip` options, and preserve related types on items with index signatures.
+  with non-`skip` options, preserve related types on items with index signatures, export missing
+  types referenced by public signatures, and ship CJS declarations under `exports.require.types`.
 - Finds truncated by a server's default page limit now stay capped at that page size across
   realtime updates instead of growing past it.
 - Ignore `undefined` values in query filters and `$sort` (and empty `$or`/`$and` clauses)
   instead of breaking local matching or sorting.
 - Fix realtime updates for relational filters across nested, self-referential, and junction
   relations.
-- A failed optimistic write no longer reverts a realtime update that arrived just before it
-  when event batching is enabled.
+- Fix mutation and disposal edge cases: a failed optimistic write no longer reverts a realtime
+  update that arrived just before it under event batching, optimistic `remove()` no longer
+  double-applies on server acknowledgement, `figbird.transaction()` expedites debounced
+  `MutationQueue` predecessors on shared lanes, synchronous retry listeners no longer strand
+  reconciliation `pending`, and `dispose()` / connection setup isolate listener errors cleanly.
 - **Type change:** Services without declared custom `methods` now resolve `ServiceMethods` to
   `Record<never, never>` instead of `Record<string, never>`, tightening property checks on `m`.
 - **Type change:** Services that do not declare `create`, `update`, or `patch` payload types now
   get the documented defaults (`Partial<Item>`, `Item`, `Partial<Item>`) instead of `unknown`,
   so writes with fields missing from the item type no longer compile. Declare the payload type
   on the service to allow them.
+- **Type change:** Adding custom queries widens `FigbirdEvent` (`'read:start' | 'read:end' | 'read:error'`),
+  `InspectedQuery` (`method: string`, `classification` adds `'custom'`), `ExplainNode['kind']`
+  (adds `'custom'`), and `AnyQueryInput<S>` (now includes `CustomQuery`).
 
 ## 0.24.2
 

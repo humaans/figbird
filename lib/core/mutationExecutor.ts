@@ -38,7 +38,10 @@ export interface MutationCache {
   ingest(serviceName: string, event: Event, cause?: TraceCause): void
   project(change: ProjectionChange, immediate: boolean, cause?: TraceCause): boolean
   settle(
-    settlement: Pick<LaneSettlement<QueuedMutation>, 'authoritativeEvent' | 'projection'>,
+    settlement: Pick<
+      LaneSettlement<QueuedMutation>,
+      'authoritativeEvent' | 'projection' | 'alreadyProjected'
+    >,
     publishAuthoritative: boolean,
     cause?: TraceCause,
   ): void
@@ -299,7 +302,10 @@ export class MutationExecutor {
     // All affected services are projected before observers are notified.
     this.#cache.flush()
     for (const { lane, entry } of transaction.entries) {
-      entry.attempt.whenReady(() => this.#drainMutationLane(lane))
+      entry.attempt.whenReady(() => {
+        this.#expediteMutationPredecessors(lane, entry)
+        this.#drainMutationLane(lane)
+      })
     }
 
     return Promise.all(promises).then(() => undefined)

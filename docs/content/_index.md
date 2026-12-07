@@ -295,7 +295,7 @@ How states transition:
 
 1. **Cold mount** → suspends.
 2. **Warm mount** → renders cached data immediately; revalidates in the background if past `staleTime`.
-3. **Refetch with data on screen** → never suspends, and a failed refetch never throws. Previous data stays visible; use `useQueryResult` if you want to show `isFetching`, a background `error`, or call `refetch()`. (A `.get(id)` whose record is deleted does throw its `ItemRemovedError` to the error boundary.)
+3. **Refetch with data on screen** → never suspends, and a failed refetch never throws. Previous data stays visible; use `useQueryResult` if you want to show `isFetching`, a background `error` (including `ItemRemovedError` if a `.get(id)` record is deleted while on screen), or call `refetch()`.
 4. **Params change** → starts a new query key (suspends if cold). Wrap filter/tab state changes in React's `startTransition` to keep the current UI visible while loading — see [No-flash UI](#no-flash-ui).
 
 ```tsx

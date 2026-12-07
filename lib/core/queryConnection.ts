@@ -111,73 +111,90 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
     this.#reconnectJitter = normalizeReconnectJitter(options.reconnectJitter)
     this.#visibility = options.visibility ?? documentVisibility()
     this.#hiddenAt = this.#visibility.isHidden() ? host.clock.now() : null
-    this.#visibilityUnsub = this.#visibility.onChange(() => {
+    this.#continuity = options.continuity
+    const visibilityUnsub = this.#visibility.onChange(() => {
       if (host.isDisposed()) return
       this.#visibilityChanged()
     })
-    this.#continuity = options.continuity
-    this.#continuityUnsub = options.continuity?.onMissedEvents(() => {
-      if (host.isDisposed()) return
-      this.#scheduleReconnectSweep(host.telemetry.nextTraceId(), { trigger: 'missed-events' })
-    })
+    let continuityUnsub: (() => void) | undefined
+    try {
+      continuityUnsub = options.continuity?.onMissedEvents(() => {
+        if (host.isDisposed()) return
+        this.#scheduleReconnectSweep(host.telemetry.nextTraceId(), { trigger: 'missed-events' })
+      })
 
-    if (host.adapter.subscribeToConnectionEvents) {
-      this.#connectionUnsub = host.adapter.subscribeToConnectionEvents(event => {
-        if (host.isDisposed()) return
-        const traceId = host.telemetry.nextTraceId()
-        switch (event.type) {
-          case 'connected':
-            host.telemetry.emit({
-              kind: 'connection:connected',
-              ...(traceId === undefined ? {} : { traceId }),
-              ...(event.transport ? { transport: event.transport } : {}),
-              ...(event.connectionId ? { connectionId: event.connectionId } : {}),
-            })
-            break
-          case 'disconnected':
-            host.telemetry.emit({
-              kind: 'connection:disconnected',
-              ...(traceId === undefined ? {} : { traceId }),
-              ...(event.reason ? { reason: event.reason } : {}),
-              reconnecting: event.reconnecting,
-            })
-            this.#reconnectSweepTimer?.cancel()
-            this.#reconnectSweepTimer = null
-            this.#nextConnectionCycle()
-            break
-          case 'reconnected':
-            host.telemetry.emit({
-              kind: 'connection:reconnected',
-              ...(traceId === undefined ? {} : { traceId }),
-              ...(event.attempt === undefined ? {} : { attempt: event.attempt }),
-              ...(event.transport ? { transport: event.transport } : {}),
-              ...(event.connectionId ? { connectionId: event.connectionId } : {}),
-            })
-            this.#reconcileAfterReconnect(event, traceId)
-            break
-          case 'error':
-            host.telemetry.emit({
-              kind: 'connection:error',
-              ...(traceId === undefined ? {} : { traceId }),
-              phase: event.phase,
-              error: event.error,
-            })
-            break
-          case 'reconnect-failed':
-            host.telemetry.emit({
-              kind: 'connection:reconnect-failed',
-              ...(traceId === undefined ? {} : { traceId }),
-              ...(event.error ? { error: event.error } : {}),
-            })
-            break
-        }
-      })
-    } else {
-      this.#connectionUnsub = host.adapter.subscribeToReconnect?.(() => {
-        if (host.isDisposed()) return
-        this.#reconcileAfterReconnect({}, host.telemetry.nextTraceId())
-      })
+      if (host.adapter.subscribeToConnectionEvents) {
+        this.#connectionUnsub = host.adapter.subscribeToConnectionEvents(event => {
+          if (host.isDisposed()) return
+          const traceId = host.telemetry.nextTraceId()
+          switch (event.type) {
+            case 'connected':
+              host.telemetry.emit({
+                kind: 'connection:connected',
+                ...(traceId === undefined ? {} : { traceId }),
+                ...(event.transport ? { transport: event.transport } : {}),
+                ...(event.connectionId ? { connectionId: event.connectionId } : {}),
+              })
+              break
+            case 'disconnected':
+              host.telemetry.emit({
+                kind: 'connection:disconnected',
+                ...(traceId === undefined ? {} : { traceId }),
+                ...(event.reason ? { reason: event.reason } : {}),
+                reconnecting: event.reconnecting,
+              })
+              this.#reconnectSweepTimer?.cancel()
+              this.#reconnectSweepTimer = null
+              this.#nextConnectionCycle()
+              break
+            case 'reconnected':
+              host.telemetry.emit({
+                kind: 'connection:reconnected',
+                ...(traceId === undefined ? {} : { traceId }),
+                ...(event.attempt === undefined ? {} : { attempt: event.attempt }),
+                ...(event.transport ? { transport: event.transport } : {}),
+                ...(event.connectionId ? { connectionId: event.connectionId } : {}),
+              })
+              this.#reconcileAfterReconnect(event, traceId)
+              break
+            case 'error':
+              host.telemetry.emit({
+                kind: 'connection:error',
+                ...(traceId === undefined ? {} : { traceId }),
+                phase: event.phase,
+                error: event.error,
+              })
+              break
+            case 'reconnect-failed':
+              host.telemetry.emit({
+                kind: 'connection:reconnect-failed',
+                ...(traceId === undefined ? {} : { traceId }),
+                ...(event.error ? { error: event.error } : {}),
+              })
+              break
+          }
+        })
+      } else {
+        this.#connectionUnsub = host.adapter.subscribeToReconnect?.(() => {
+          if (host.isDisposed()) return
+          this.#reconcileAfterReconnect({}, host.telemetry.nextTraceId())
+        })
+      }
+    } catch (error) {
+      try {
+        continuityUnsub?.()
+      } catch {
+        // Preserve the original setup error.
+      }
+      try {
+        visibilityUnsub()
+      } catch {
+        // Preserve the original setup error.
+      }
+      throw error
     }
+    this.#visibilityUnsub = visibilityUnsub
+    this.#continuityUnsub = continuityUnsub
   }
 
   isHidden(): boolean {

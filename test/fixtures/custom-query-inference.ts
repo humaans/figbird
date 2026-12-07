@@ -124,3 +124,16 @@ service<{ item: { id: number } }>()
   .at('api/items')
   // An ordinary name is accepted after at() as well.
   .queries({ summary: query<() => Promise<number>>() })
+
+// Structural Schema/Service values without queryMethods remain assignable (backwards compatible).
+import type { Schema } from '../../lib'
+export const structuralSchema: Schema = {
+  services: {
+    legacy: { name: 'legacy', path: 'legacy' },
+  },
+}
+
+// Schemaless Figbird instances must not expose arbitrary any-typed custom query methods.
+const schemaless = new Figbird({ adapter: new FeathersAdapter({} as FeathersClient) })
+// @ts-expect-error - unknown property on schemaless query builder must fail typechecking
+schemaless.q.notes.whree({ id: 1 })
