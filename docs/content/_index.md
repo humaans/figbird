@@ -15,6 +15,7 @@ function IssueDetail({ id }: { id: number }) {
   const issue = useQuery(
     q.issues.get(id).related('creator').related('comments').related('labels'),
   )
+  if (!issue) return null
 
   return (
     <article>
@@ -214,7 +215,7 @@ q.locations.all()                               // drain all pages & materialize
 
 - **Build inline in render:** builders are immutable and keyed by a content hash, so `useQuery(q.issues.where({ status }))` needs no `useMemo` or dependency arrays.
 - **Chaining `.where()`:** multiple `.where()` calls AND together (same-field conditions combine with `$and`). Fields autocomplete from `item`, while dotted paths (`'creator.teamId'`) and server operators (`$regex`) are also allowed. Scalar values match array fields too (Feathers/Mongo semantics).
-- **`.get(id)` vs `.limit(1)`:** `.get(id)` expects the record to exist — a missing record errors, and realtime deletion transitions to `ItemRemovedError` (check with `isItemRemovedError(err)`). Use `.where(...).limit(1)` if "zero or one match" is normal. Chaining `.where()` or `.server()` works on `.get(id)` too.
+- **`.get(id)` vs `.limit(1)`:** `.get(id)` expects the record to exist — a missing record errors, and realtime deletion transitions to `ItemRemovedError` (check with `isItemRemovedError(err)`). Its data is typed `Item | null`, so narrow it before use. Use `.where(...).limit(1)` if "zero or one match" is normal. Chaining `.where()` or `.server()` works on `.get(id)` too.
 
 ## Relations
 
@@ -260,7 +261,8 @@ relationships: {
 }
 ```
 
-- **Batched fetches:** Figbird loads each relation level in a single `IN (...)` query (two for junctions), not one per parent. The only exception is a windowed child relation like `.related('comments', c => c.limit(5))` — for large parent lists, prefer `embed` or windowing the child directly.
+- **Reverse first hop:** a two-hop `one` can start from an FK on the intermediate record, with a hop `query` selecting the current row: `{ sourceField: 'id', destService: 'employments', destField: 'personId', query: { isCurrent: true } }`. If several intermediate rows match, the first one wins, so make that hop selective.
+- **Batched fetches:** Figbird loads each relation level with batched `IN (...)` queries (up to 100 ids per request; two hops for junctions), not one request per parent. The only exception is a windowed child relation like `.related('comments', c => c.limit(5))` — for large parent lists, prefer `embed` or windowing the child directly.
 - **Live updates:** new comments, renamed users, or junction changes update the assembled result automatically.
 - **Relational filters:** filter by a related entity's field with a dotted path:
 
@@ -285,7 +287,7 @@ Single-hop `one` paths are evaluated locally for realtime merges; `many`, juncti
 ```tsx
 function IssueDetail({ id }: { id: number }) {
   const issue = useQuery(q.issues.get(id).related('comments'))
-  return <h1>{issue.title}</h1>
+  return <h1>{issue?.title}</h1>
 }
 ```
 
@@ -293,7 +295,7 @@ How states transition:
 
 1. **Cold mount** → suspends.
 2. **Warm mount** → renders cached data immediately; revalidates in the background if past `staleTime`.
-3. **Refetch with data on screen** → never suspends and never throws. Previous data stays visible; use `useQueryResult` if you want to show `isFetching`, a background `error`, or call `refetch()`.
+3. **Refetch with data on screen** → never suspends, and a failed refetch never throws. Previous data stays visible; use `useQueryResult` if you want to show `isFetching`, a background `error`, or call `refetch()`. (A `.get(id)` whose record is deleted does throw its `ItemRemovedError` to the error boundary.)
 4. **Params change** → starts a new query key (suspends if cold). Wrap filter/tab state changes in React's `startTransition` to keep the current UI visible while loading — see [No-flash UI](#no-flash-ui).
 
 ```tsx
@@ -318,7 +320,7 @@ return <List items={issues.data} />
 
 ```ts
 // Either pass skip: true
-const issue = useQuery(q.issues.get(id), { skip: id == null }) // Issue | undefined
+const issue = useQuery(q.issues.get(id), { skip: id == null }) // Issue | null | undefined
 
 // Or pass null with a defineQuery factory (avoids non-null assertions)
 const issue = useQuery(id ? issueDetail({ id }) : null)
@@ -449,6 +451,7 @@ m.policies.confirmed.create(policy)            // waits for server ack
 - Both modes return a promise that resolves with the server response.
 - Writes to the same `(service, id)` run in call order; writes to different records run in parallel. If a `create` fails, later writes depending on it are cancelled.
 - Optimistic `Date` values serialize as ISO strings to match server JSON; declare date fields as `string` on your `item` type.
+- Every failed write emits `mutate:error` on [`figbird.events`](#figbirdexplain-figbirdinspect--figbirdevents), the place to report writes nobody awaits. Skip errors where `isMutationSupersededError(err)` is true: those writes were superseded and never reached the server.
 
 ### Creates and ids
 
@@ -478,7 +481,8 @@ Pass an optional trailing options object when a call needs extra transport param
 ### `useAction` rules
 
 - `pending` counts overlapping runs; `error` and `data` clear when a new run starts.
-- `run()` **never rejects** — errors land in `action.error`, so `onClick={action.run}` is always safe. Put success follow-ups (like `navigate('/')`) inside the action body.
+- `run()` **never rejects** — errors land in `action.error`, so `onClick={action.run}` is always safe. Put success follow-ups (like `navigate('/')`) inside the action body: `await run()` resolves on failure too.
+- Toggles and rapid clicks: the body closes over the render it was created in, so two quick clicks can both read the same `issue.status` and lose an update. Disable the button with `useMutating` while the record is busy, as in the example above.
 - Runs inside a React async transition, so post-write navigation keeps the current UI on screen instead of flashing a fallback. Also works as a React 19 `<form action={submit.run}>`.
 - One hook per button/row (don't multiplex N rows through one `useAction`).
 
@@ -544,6 +548,8 @@ function WorkflowEditor({ workflowId }: { workflowId: string }) {
 
 - Pass a `(definition, key)` pair to reconnect to in-flight or paused work across remounts; omit the key for a component-owned queue that flushes on unmount.
 - On a terminal error, the queue pauses with optimistic state intact until you call `sync.retry()` or `sync.discard()`.
+- Queues are ordered, not atomic or durable: nothing survives a page reload, and unfinished keyed queues are detached after 5 minutes without an owner. Use a [transaction](#atomic-transactions) when writes must commit together.
+- A numeric `retry` repeats updates, patches, removes, and creates that carry their id. Id-less creates and custom methods may already have been applied, so they only retry when a `retry` function returns `true` for them (only do that if the server handles them idempotently).
 - Outside React, use `figbird.createMutationQueue(config)` and call `sync.detach()` when done.
 
 ## Custom method queries
@@ -624,8 +630,8 @@ Safe to call repeatedly — calls within `staleTime` are no-ops.
 
 Figbird subscribes to realtime events once per active service. Each query node (root and every relation) is classified automatically:
 
-- **`local-exact`** — filters and ordering are locally evaluable. Realtime events merge directly into the cache with no network request.
-- **`server-window`** — windowed queries (`.limit()`, `.skip()`, `.paginate()`). Provable changes (in-place patches, inserts inside the window, underfilled pages) merge locally; unprovable changes (like removing from a full page) refetch.
+- **`local-exact`** — unwindowed queries whose filters are locally evaluable (no `.orderBy()`, `.limit()`, or `.skip()`), and any query using `.all()`. Realtime events merge directly into the cache with no network request.
+- **`server-window`** — sorted or windowed queries (`.orderBy()`, `.limit()`, `.skip()`, `.paginate()`). Provable changes (in-place patches, inserts inside the window, underfilled pages) merge locally; unprovable changes (like removing from a full page) refetch.
 - **`server-authoritative`** — queries with server-only operators (`$regex`), `$select` projections, or `.server()`. Realtime events trigger a refetch.
 
 Inspect any query's classification without fetching using `figbird.explain(query)`:
@@ -640,13 +646,13 @@ figbird.explain(q.issues.where({ title: { $regex: term } }).limit(30).related('c
 - **`.snapshot()`** — fetch once and ignore all realtime events until `refetch()` is called.
 - **`.all()`** — drain every page instead of stopping at the server's default page cap.
   - Filtered (`q.issues.where({ teamId }).all()`): complete slice maintained locally.
-  - Unfiltered (`q.locations.all()`): **materializes the service** so later local finds (with `$sort` or `defaultSort`) and `.get(id)` calls answer from memory with zero network requests.
+  - Unfiltered (`q.locations.all()`): **materializes the service** so later local finds (with `$sort` or `defaultSort`) and `.get(id)` calls answer from memory with zero network requests. The materialization expires with `gcTime` like any idle query; to keep it, hold `figbird.prepare(figbird.q.locations.all())` and release it when you no longer need it.
 - **`staleTime`** — how long successful data stays fresh before a new mount revalidates in the background (default: **5 minutes**). Set globally on `new Figbird({ staleTime })` or per hook (`useQuery(q.roles, { staleTime: Infinity })`, or `0` to revalidate every mount).
 - **`retry` & `retryDelay`** — failed network/timeout/`408`/`429`/`5xx` fetches retry 3 times with exponential backoff (1s, 2s, 4s, max 30s). Other `4xx` errors fail immediately. Pass `retry: false` to disable.
 - **`gcTime` & `dispose()`** — idle queries stay cached for **30 minutes** by default (`gcTime`). Call `figbird.dispose()` when tearing down an instance (SSR requests, logout, tests) to clean up subscriptions and timers.
 - **`figbird.refetch(service?)`** — manual escape hatch for out-of-band server changes without realtime events.
 
-Event-driven refetches are automatically throttled with a trailing-edge cooldown (`reconcileCooldown`, default 2s), paused while the browser tab is hidden (catching up on focus), and staggered after reconnects (`reconnectJitter`, default `[0, 3000]` ms).
+Event-driven refetches are automatically throttled (`reconcileCooldown`, default 2s: the first event refetches immediately, later events within the cooldown coalesce into one trailing refetch), paused while the browser tab is hidden (catching up when it becomes visible again), and staggered after reconnects (`reconnectJitter`, default `[0, 3000]` ms).
 
 ## Backend integration
 
@@ -679,6 +685,8 @@ const adapter = new FeathersAdapter(feathers, {
   },
 })
 ```
+
+Custom operators and `defaultSort` are correctness contracts: they must reproduce the server's filtering and ordering exactly, or realtime events merge rows into the wrong results until the next fetch. If an operator does more than filter (picks one row, orders, dedupes), leave it unregistered so refetching stays authoritative. Beware operators whose meaning shifts with time: "current as of today" changes at midnight with no event to trigger an update.
 
 ### Invalidation-only realtime events
 
@@ -743,7 +751,7 @@ const figbird = new Figbird({
 
 ## No-flash UI
 
-Because changing query params switches to a new query key (which suspends if cold), Figbird ships three small helpers to keep transitions smooth:
+Because changing query params switches to a new query key (which suspends if cold), combine React's `useTransition` with Figbird's three small helpers to keep transitions smooth:
 
 ```tsx
 // 1. Filters / tabs / sort: wrap updates in a React transition
@@ -774,7 +782,8 @@ export const issueDetail = defineQuery(({ id }: { id: number }) =>
   q.issues.get(id).related('creator').related('labels'),
 )
 
-// 2. Route loader prepares data alongside the lazy chunk
+// 2. Route config (illustrative; the shape depends on your router): the router calls
+//    figbird.prepare() for these queries while it loads the lazy chunk
 {
   path: '/issues/:id',
   resolver: () => import('./IssueDetail'),
@@ -837,7 +846,7 @@ Figbird works with any service-oriented REST, WebSocket, or RPC backend by imple
   - `subscribeToConnectionEvents` (or `subscribeToReconnect`) — trigger reconnect sweeps and connection telemetry.
   - `call(serviceName, method, args)` — custom read methods (falls back to `mutate`).
   - `pageSource(serviceName)` — native cursor pagination.
-  - `transaction(operations)` — atomic multi-operation server commits (must roll back all writes on any error; never emulate with `Promise.all`).
+  - `transaction(operations)` — atomic multi-operation server commits. Each `AdapterTransactionOperation` carries `serviceName`, `method` (`create`/`update`/`patch`/`remove`), and `args`. Execute them in order inside one server transaction, resolve after commit with one result per operation in the same order (a wrong result count rejects), and roll back every write on any failure. Never emulate it with separate requests or `Promise.all`.
   - `isRetryableError`, `findByIds`, `isIdField`, `isInvalidationEvent`.
 
 ## Comparison
@@ -911,7 +920,7 @@ Returns `data` as `ReadonlyMap<number, Item>`. Suspends on initial load; stays m
 ```ts
 const m = useMutations() // or figbird.m outside React
 
-m.notes.create(data, options?)      // options: { params?, optimisticItem? }
+m.notes.create(data, options?)      // options: { params?, optimisticItem? }; pass an array to create in batch
 m.notes.update(id, data, options?)  // options: { params?, optimisticItem?, optimisticPatch? }
 m.notes.patch(id, data, options?)   // options: { params?, optimisticItem?, optimisticPatch? }
 m.notes.remove(id, options?)        // options: { params? }
@@ -1029,13 +1038,14 @@ const figbird = new Figbird({
 | Member | Description |
 | --- | --- |
 | `q` / `m` | Schema-typed read and write proxies |
-| `query(input)` / `window(input, config)` | Non-React query and window refs |
+| `query(input)` / `window(input, { pageSize, preloadPages, maxPages })` | Non-React query and window refs (all three window options are required here) |
 | `prepare(input, opts?)` / `prefetch(input, opts?)` | Route preparation and hover prefetching |
 | `transaction(fn)` / `createMutationQueue(cfg?)` | Atomic transactions and serial write queues |
 | `refetch(service?)` | Manual refetch for one service or the whole store |
 | `mutating` | Synchronous active-mutation tracker (`subscribe`/`getSnapshot`) |
 | `explain(input)` / `inspect()` / `events` | Static classification, live snapshot, and observability stream |
 | `queryDesc(desc, cfg?)` / `mutateDesc(desc)` / `call(...)` | Low-level transport-path APIs (no schema required) |
+| `getState()` / `subscribeToStateChanges(fn)` | Raw internal state including cached entities, for debugging only (shapes may change between versions) |
 | `dispose()` | Release cache, timers, realtime/connection subscriptions, and DevTools |
 
 ### `FeathersAdapter` & `feathersTransactions`
@@ -1069,7 +1079,9 @@ export const { useQuery, useQueryResult, useMutations, useAction, useMutating, q
 export const hooks = createHooks<typeof schema, FeathersAdapter, MyFeathersApp>(schema)
 ```
 
-Wrap your React tree in `<FigbirdProvider figbird={figbird}>`. The provider instance must use the same `schema` object passed to `createHooks`. For SSR, create one instance per request, stream with `renderToPipeableStream`, and call `figbird.dispose()` afterward.
+Wrap your React tree in `<FigbirdProvider figbird={figbird}>`. The provider instance must use the same `schema` object passed to `createHooks`. Inside components, `useFigbird()` returns the provider's instance (for `transaction`, `prefetch`, `refetch`, and so on).
+
+For SSR, create one instance per request, stream with `renderToPipeableStream` (`renderToString` can't wait on Suspense and renders only fallbacks), and call `figbird.dispose()` afterward. The server's cache isn't handed to the client, so the client refetches during hydration.
 
 ## Observability & escape hatches
 
