@@ -106,7 +106,7 @@ export function makeStyles(colors: DevtoolsColors) {
     padding: '4px 8px',
     font: 'inherit',
   }
-  const chevronColor = colors.muted.replace('#', '%23')
+  const chevronColor = encodeURIComponent(colors.muted)
   return {
     drawer: {
       position: 'fixed',
