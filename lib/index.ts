@@ -111,10 +111,17 @@ export type {
   InspectedCacheEntity,
   InspectedCacheService,
   InspectedQuery,
+  InspectedRelationalQuery,
 } from './core/figbird.js'
+export type { QueryFetchHistoryEntry } from './core/queryFetchRunner.js'
 
 // relational query
-export type { RelationalQueryRef, RelationalQueryState } from './core/figbird.js'
+export type {
+  RelationalPaginationState,
+  RelationalQueryRef,
+  RelationalQueryState,
+} from './core/figbird.js'
+export type { QueryRef } from './core/queryRef.js'
 
 // adapters
 export {
@@ -205,7 +212,7 @@ export type {
   WindowQueryResult,
   WindowRange,
 } from './react/useWindowQuery.js'
-export type { WindowQueryConfig, WindowQueryState } from './core/windowQuery.js'
+export type { WindowQueryConfig, WindowQueryRef, WindowQueryState } from './core/windowQuery.js'
 export type { UseQueriesHook, UseQueriesOptions, UseQueryResultsHook } from './react/useQueries.js'
 
 // Query-related types for advanced usage

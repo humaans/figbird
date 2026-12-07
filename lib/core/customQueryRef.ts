@@ -183,7 +183,7 @@ export class CustomQueryRef<T> {
       )
       return
     }
-    if (this.#lifetime.canAbandon() && !this.#pending)
+    if (!this.#adopted && this.#lifetime.canAbandon() && !this.#pending)
       this.#lifetime.scheduleCleanup(
         () => !this.#pending,
         () => this.#host.onAbandoned(),
@@ -335,6 +335,7 @@ export class CustomQueryRef<T> {
           if (!this.#lifetime.owned && !this.#lifetime.awaited) {
             if (this.#refetchRequested) {
               this.#refetchRequested = false
+              this.#invalidated = false
               void this.#attempt(0)
               return
             }
@@ -377,7 +378,7 @@ export class CustomQueryRef<T> {
     this.#notify()
     if (!this.#lifetime.owned) {
       if (this.#state.status === 'error') {
-        if (this.#lifetime.leased || this.#lifetime.awaited) this.#host.onSettled()
+        if (this.#lifetime.leased) this.#host.onSettled()
         else this.#host.onAbandoned()
       } else if (this.#adopted) {
         // Retention postpones expiry while renderReadRetained is true, so handed-off

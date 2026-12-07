@@ -111,11 +111,15 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
     this.#reconnectJitter = normalizeReconnectJitter(options.reconnectJitter)
     this.#visibility = options.visibility ?? documentVisibility()
     this.#hiddenAt = this.#visibility.isHidden() ? host.clock.now() : null
-    this.#visibilityUnsub = this.#visibility.onChange(() => this.#visibilityChanged())
+    this.#visibilityUnsub = this.#visibility.onChange(() => {
+      if (host.isDisposed()) return
+      this.#visibilityChanged()
+    })
     this.#continuity = options.continuity
-    this.#continuityUnsub = options.continuity?.onMissedEvents(() =>
-      this.#scheduleReconnectSweep(host.telemetry.nextTraceId(), { trigger: 'missed-events' }),
-    )
+    this.#continuityUnsub = options.continuity?.onMissedEvents(() => {
+      if (host.isDisposed()) return
+      this.#scheduleReconnectSweep(host.telemetry.nextTraceId(), { trigger: 'missed-events' })
+    })
 
     if (host.adapter.subscribeToConnectionEvents) {
       this.#connectionUnsub = host.adapter.subscribeToConnectionEvents(event => {
@@ -187,16 +191,23 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
   }
 
   dispose(): void {
-    this.#visibilityUnsub()
-    this.#continuityUnsub?.()
     this.#nextConnectionCycle()
-    try {
-      this.#connectionUnsub?.()
-    } finally {
-      this.#reconnectSweepTimer?.cancel()
-      this.#reconnectSweepTimer = null
-      this.#reconnectQueryIds.clear()
+    let firstError: unknown
+    const run = (fn?: () => void) => {
+      if (!fn) return
+      try {
+        fn()
+      } catch (error) {
+        firstError ??= error
+      }
     }
+    run(this.#visibilityUnsub)
+    run(this.#continuityUnsub)
+    run(this.#connectionUnsub)
+    this.#reconnectSweepTimer?.cancel()
+    this.#reconnectSweepTimer = null
+    this.#reconnectQueryIds.clear()
+    if (firstError !== undefined) throw firstError
   }
 
   #visibilityChanged(): void {

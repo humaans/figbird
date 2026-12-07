@@ -919,3 +919,90 @@ test('inactive realtime: refetch query marks pending on events and refetches on 
   await settle()
   t.is(notes.counts.find, 2)
 })
+
+test('local materialized read does not double-count meta.total during an in-flight optimistic create', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+
+  // Materialize `notes` via .all() (4 seeded rows).
+  const allRef = figbird.query(figbird.q.notes.all())
+  const unsubAll = allRef.subscribe(() => {})
+  t.teardown(unsubAll)
+  await settle()
+  t.is(allRef.getSnapshot().data?.length, 4)
+
+  // Hold an optimistic off-page create in flight so service.entities has 5 rows.
+  const gate = deferred<Note>()
+  notes.create = (() => gate.promise) as never
+  const pendingCreate = figbird.m.notes.create({
+    id: 5,
+    text: 'e',
+    rank: 5,
+    tag: 'x',
+    updatedAt: 2,
+  })
+
+  const findsBefore = notes.counts.find
+  const { texts, total, unsub } = await watch(figbird, { $sort: { rank: 1 }, $limit: 2 })
+  t.teardown(unsub)
+  t.is(notes.counts.find, findsBefore, 'answered locally from the materialized service')
+  t.deepEqual(texts(), ['a', 'b'])
+  t.is(total(), 5, 'optimistic off-page create must not be double-counted in meta.total')
+
+  gate.resolve({ id: 5, text: 'e', rank: 5, tag: 'x', updatedAt: 2 })
+  await pendingCreate
+})
+
+test('uncached patch refetches filtered full/$limit: 0 windows but not unfiltered ones', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+
+  // Unfiltered full first page and unfiltered $limit: 0 count query: existing rows are
+  // already counted, so patching an uncached row past the window must not refetch.
+  const unfilteredCount = await watch(figbird, { $limit: 0 })
+  t.teardown(unfilteredCount.unsub)
+  const unfilteredTop = await watch(figbird, { $sort: { rank: 1 }, $limit: 2 })
+  t.teardown(unfilteredTop.unsub)
+
+  // Filtered full first page and filtered $limit: 0 count query: prior membership of an
+  // uncached row is unknown, so patching it to match must refetch to keep total exact.
+  const filteredCount = await watch(figbird, { tag: 'x', $limit: 0 })
+  t.teardown(filteredCount.unsub)
+  const filteredTop = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 2 })
+  t.teardown(filteredTop.unsub)
+
+  // Patching an uncached existing row (id 4, rank 4 > last) with an unsorted text edit
+  // must NOT refetch the unfiltered windows, and only the filtered ones refetch.
+  let findsBefore = notes.counts.find
+  serverPatch(notes, { id: 4, text: 'd2', rank: 4, tag: 'x', updatedAt: 2 })
+  await settle()
+  t.is(notes.counts.find, findsBefore + 2, 'only the two filtered windows refetch')
+  t.is(unfilteredCount.total(), 4)
+  t.is(unfilteredTop.total(), 4)
+  t.deepEqual(unfilteredTop.texts(), ['a', 'b'])
+
+  // Patching a never-cached row into tag: 'x' updates totals on the filtered windows.
+  findsBefore = notes.counts.find
+  serverPatch(notes, { id: 99, text: 'z', rank: 99, tag: 'x', updatedAt: 2 })
+  await settle()
+  t.is(notes.counts.find, findsBefore + 2)
+  t.is(filteredCount.total(), 5)
+  t.is(filteredTop.total(), 5)
+})
+
+test('underfilled final offset page does not decrement total on out-of-range removal echo', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+
+  // Seed has ranks 1, 2, 3, 4. skip: 2, limit: 5 returns 2 rows (underfilled final page), total: 4.
+  const page = await watch(figbird, { $sort: { rank: 1 }, $skip: 2, $limit: 5 })
+  t.teardown(page.unsub)
+  t.deepEqual(page.texts(), ['c', 'd'])
+  t.is(page.total(), 4)
+
+  // Stale/duplicate removal echo for an invisible row sorting past `last` must not push total below 4.
+  notes.emit('removed', { id: 99, text: 'ghost', rank: 99, tag: 'x', updatedAt: 1 })
+  await settle()
+  t.is(page.total(), 4)
+  t.deepEqual(page.texts(), ['c', 'd'])
+})

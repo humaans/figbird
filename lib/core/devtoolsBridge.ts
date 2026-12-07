@@ -250,6 +250,7 @@ function createPageBridge(): DevtoolsPageBridge {
         )(() => {
           session.queriesDirty = true
           session.relationalDirty = true
+          session.cacheDirty = true
           session.version++
         }),
       ]

@@ -6,6 +6,7 @@ import { Figbird } from '../lib/core/figbird'
 import { MAX_FETCH_JOURNAL_EVENTS } from '../lib/core/fetchRebase'
 import { MAX_RETAINED_UNREFERENCED_ENTITIES } from '../lib/core/queryStore'
 import { createSchema, service } from '../lib/core/schema'
+import { sameValue } from '../lib/core/valueEquality'
 import type { FindResult } from '../lib/testing'
 import { mockFeathers } from './helpers'
 
@@ -724,3 +725,198 @@ test.serial(
     t.deepEqual(unhandled, [])
   },
 )
+
+test('sameValue handles shared references and asymmetric cyclic objects', t => {
+  // Shared reference in a DAG must equal a distinct JSON copy.
+  const shared = { a: 1, nested: [2, 3] }
+  const dag = { first: shared, second: shared }
+  const jsonCopy = JSON.parse(JSON.stringify(dag)) as unknown
+  t.true(sameValue(dag, jsonCopy))
+  t.true(sameValue(jsonCopy, dag))
+
+  const cycle1: Record<string, unknown> = { v: 1 }
+  cycle1.self = cycle1
+
+  const cycle1Copy: Record<string, unknown> = { v: 1 }
+  cycle1Copy.self = cycle1Copy
+
+  const bisimilarInner: Record<string, unknown> = { v: 1 }
+  const bisimilarCycle2: Record<string, unknown> = { v: 1, self: bisimilarInner }
+  bisimilarInner.self = bisimilarCycle2
+
+  const unequalInner: Record<string, unknown> = { v: 2 }
+  const unequalCycle2: Record<string, unknown> = { v: 1, self: unequalInner }
+  unequalInner.self = unequalCycle2
+
+  t.true(sameValue(cycle1, cycle1Copy))
+  t.true(sameValue(cycle1, bisimilarCycle2))
+  t.false(sameValue(cycle1, unequalCycle2))
+})
+
+test('cancelled in-flight prepare cleans up immediately without trapping cold failure', async t => {
+  let rejectFirst!: (error: Error) => void
+  let calls = 0
+  const feathers = mockFeathers({ notes: { data: { 1: { id: 1, content: 'ok' } } } })
+  const origFind = feathers.service('notes').find.bind(feathers.service('notes'))
+  feathers.service('notes').find = ((params?: unknown) => {
+    calls++
+    if (calls === 1) {
+      return new Promise((_resolve, reject) => {
+        rejectFirst = reject
+      })
+    }
+    return origFind(params as never)
+  }) as never
+
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+    retry: false,
+  })
+  t.teardown(() => figbird.dispose())
+
+  const prepared = figbird.prepare(figbird.q.notes)
+  const firstRef = figbird.query(figbird.q.notes)
+  let resolvedEarly = false
+  void prepared.promise.then(() => {
+    resolvedEarly = true
+  })
+  // Cancel while still in flight — no React component ever rendered this query.
+  prepared.release()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.false(resolvedEarly, 'release() must not falsely resolve prepared.promise as data ready')
+
+  // Late rejection must not leave a trapped error ref for later mounts.
+  rejectFirst(new Error('cancelled route failed'))
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  const nextRef = figbird.query(figbird.q.notes)
+  t.not(nextRef, firstRef)
+  const unsub = nextRef.subscribe(() => {})
+  t.teardown(unsub)
+  await nextRef.suspensePromise()
+  t.is(nextRef.getSnapshot().status, 'success')
+  t.is(nextRef.getSnapshot().data?.length, 1)
+})
+
+test('disposing Figbird mid-flight rejects in-flight prepare() promises', async t => {
+  const feathers = mockFeathers({ notes: { data: {} } })
+  feathers.service('notes').find = () => new Promise(() => {})
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+    retry: false,
+  })
+
+  const prepared = figbird.prepare(figbird.q.notes)
+  figbird.dispose()
+  await t.throwsAsync(prepared.promise, { message: 'figbird: instance has been disposed' })
+})
+
+test('QueryConnectionCoordinator guards post-dispose callbacks and isolates throwing unsubscribes', async t => {
+  const feathers = mockFeathers({ notes: { data: { 1: { id: 1, content: 'hello' } } } })
+  const clock = new TestClock()
+  let fireVisibility = () => {}
+  let fireMissed = () => {}
+  let hidden = true
+  let connectionCleaned = false
+
+  const adapter = new FeathersAdapter(feathers, {
+    connectionEvents: () => () => {
+      connectionCleaned = true
+    },
+  })
+  const figbird = new Figbird({
+    schema,
+    adapter,
+    clock,
+    reconnectJitter: [50, 50],
+    visibility: {
+      isHidden: () => hidden,
+      onChange: listener => {
+        fireVisibility = listener
+        return () => {
+          throw new Error('visibility unsub failed')
+        }
+      },
+    },
+    continuity: {
+      missedEventsOnReconnect: () => false,
+      onMissedEvents: listener => {
+        fireMissed = listener
+        return () => {
+          throw new Error('continuity unsub failed')
+        }
+      },
+    },
+  })
+
+  const ref = figbird.query(figbird.q.notes)
+  ref.subscribe(() => {})
+  await flushTasks()
+  const findsBeforeDispose = feathers.service('notes').counts.find
+
+  t.throws(() => figbird.dispose(), { message: 'visibility unsub failed' })
+  t.true(connectionCleaned, 'connection unsubscribe still ran despite visibility throw')
+
+  // Firing visibility/continuity callbacks post-dispose must not throw or schedule fetches.
+  hidden = false
+  t.notThrows(() => fireVisibility())
+  t.notThrows(() => fireMissed())
+  await clock.advance(200)
+  t.is(feathers.service('notes').counts.find, findsBeforeDispose)
+})
+
+test('FeathersAdapter reports initial Socket.IO v4 connect_error even when socket.active is true', async t => {
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
+  const managerListeners = new Map<string, Set<(...args: unknown[]) => void>>()
+  const makeEmitter = (map: Map<string, Set<(...args: unknown[]) => void>>) => ({
+    on(event: string, fn: (...args: unknown[]) => void) {
+      const set = map.get(event) ?? new Set()
+      set.add(fn)
+      map.set(event, set)
+    },
+    off(event: string, fn: (...args: unknown[]) => void) {
+      map.get(event)?.delete(fn)
+    },
+    emit(event: string, ...args: unknown[]) {
+      for (const fn of map.get(event) ?? []) fn(...args)
+    },
+  })
+  const manager = makeEmitter(managerListeners)
+  const socket = {
+    ...makeEmitter(listeners),
+    // Socket.IO v4 sets active === true on initial connection attempts with auto-reconnect.
+    active: true,
+    io: manager,
+  }
+  const feathers = Object.assign(mockFeathers({ notes: { data: {} } }), { io: socket })
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+  })
+  t.teardown(() => figbird.dispose())
+
+  const observed: Array<{ kind: string; phase?: string; error?: string }> = []
+  figbird.events.subscribe(event => {
+    if (event.kind === 'connection:error') {
+      observed.push({ kind: event.kind, phase: event.phase, error: event.error.message })
+    } else if (event.kind === 'connection:reconnect-failed') {
+      observed.push({
+        kind: event.kind,
+        ...(event.error ? { error: event.error.message } : {}),
+      })
+    }
+  })
+
+  socket.emit('connect_error', new Error('initial handshake failed'))
+  socket.emit('disconnect', 'transport close')
+  socket.emit('connect_error', new Error('reconnect attempt failed'))
+  manager.emit('reconnect_failed')
+  await flushTasks()
+
+  t.deepEqual(observed, [
+    { kind: 'connection:error', phase: 'connect', error: 'initial handshake failed' },
+    { kind: 'connection:reconnect-failed', error: 'reconnect attempt failed' },
+  ])
+})

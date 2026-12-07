@@ -724,3 +724,83 @@ test('custom q: retry backoff stops once the last owner leaves and no read await
   await clock.advance(500)
   t.is(calls, 1, 'no background retries should fire after all subscribers leave')
 })
+
+test('custom q: invalidate during retry backoff + unmount clears invalidated after trailing retry succeeds', async t => {
+  const { figbird: original, adapter } = app()
+  original.dispose()
+  const clock = new TestClock()
+  const figbird = new Figbird({
+    schema,
+    adapter,
+    clock,
+    retry: 3,
+    retryDelay: 50,
+    staleTime: 60_000,
+  })
+  t.teardown(() => figbird.dispose())
+  let calls = 0
+  adapter.call = async () => {
+    calls++
+    if (calls === 1) throw new Error('temporary')
+    return { id: 1, status: `v${calls}` }
+  }
+
+  const ref = figbird.query(figbird.q.jobs.getCheck({ id: 9 }))
+  const unsub1 = ref.subscribe(() => {})
+  await clock.advance(0)
+  t.is(calls, 1)
+
+  // Invalidate while in retry backoff, then unmount before the backoff timer fires.
+  ref.invalidate()
+  unsub1()
+  await clock.advance(100)
+  t.is(calls, 2)
+  t.deepEqual(ref.getSnapshot().data, { id: 1, status: 'v2' })
+
+  // Next subscriber within staleTime must reuse the fresh retry result instead of refetching.
+  const unsub2 = ref.subscribe(() => {}, { staleTime: 60_000 })
+  await clock.advance(0)
+  t.is(calls, 2)
+  unsub2()
+})
+
+test('custom q: cancelled in-flight prepare cleans up without trapping cold failure', async t => {
+  const { figbird, adapter } = app()
+  t.teardown(() => figbird.dispose())
+  let calls = 0
+  const gate = deferred<{ id: number; status: string }>()
+  adapter.call = () => {
+    calls++
+    return calls === 1 ? gate.promise : Promise.resolve({ id: 1, status: 'recovered' })
+  }
+
+  const builder = figbird.q.jobs.getCheck({ id: 11 })
+  const prepared = figbird.prepare(builder)
+  const firstRef = figbird.query(builder)
+  let resolvedEarly = false
+  void prepared.promise.then(() => {
+    resolvedEarly = true
+  })
+  prepared.release()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.false(resolvedEarly, 'release() must not falsely resolve prepared.promise as data ready')
+
+  gate.reject(new Error('cancelled prepare failed'))
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  const nextRef = figbird.query(builder)
+  t.not(nextRef, firstRef)
+  const unsub = nextRef.subscribe(() => {})
+  await waitFor(() => nextRef.getSnapshot().status === 'success', 'fresh custom query recovery')
+  t.deepEqual(nextRef.getSnapshot().data, { id: 1, status: 'recovered' })
+  unsub()
+})
+
+test('custom q: disposing Figbird mid-flight rejects in-flight prepare() promise', async t => {
+  const { figbird, adapter } = app()
+  adapter.call = () => new Promise(() => {})
+
+  const prepared = figbird.prepare(figbird.q.jobs.getCheck({ id: 12 }))
+  figbird.dispose()
+  await t.throwsAsync(prepared.promise, { message: 'figbird: instance has been disposed' })
+})

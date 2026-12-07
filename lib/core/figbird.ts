@@ -235,6 +235,7 @@ export class Figbird<
   #customQueryCache = new Map<string, CustomQueryRef<unknown>>()
   #customRetention: QueryRetention
   #customStateListeners = new Set<() => void>()
+  #pendingPrepares = new Set<(error: Error) => void>()
   #customNotificationScheduled = false
   #retry: number | false
   #retryDelay: RetryDelay | undefined
@@ -373,6 +374,9 @@ export class Figbird<
   dispose(): void {
     if (this.#disposed) return
     this.#disposed = true
+    const disposedError = new Error('figbird: instance has been disposed')
+    for (const rejectPrepare of this.#pendingPrepares) rejectPrepare(disposedError)
+    this.#pendingPrepares.clear()
     for (const ref of this.#windowQueryCache.values()) ref.dispose()
     for (const ref of this.#relationalQueryCache.values()) ref.dispose()
     this.#customRetention.dispose()
@@ -686,7 +690,8 @@ export class Figbird<
    * Pre-warm a query before any component reads it. Returns a `PreparedQuery` handle whose
    * `promise` resolves when the same `useQuery(request)` would have data ready and
    * rejects with the error a Suspense read would throw. Holds the cache entry alive until
-   * `release()` is called or the underlying ref's last subscriber unmounts.
+   * `release()` is called or the underlying ref's last subscriber unmounts; after `release()`,
+   * an unsettled `promise` never settles.
    *
    * Designed for router preparation, hover prefetch, and parents that can see child needs
    * earlier than the child itself. The component still reads via `useQuery(request)` —
@@ -717,15 +722,33 @@ export class Figbird<
         ? undefined
         : validateStaleTime(options.staleTime, 'prepare(): staleTime')
     const ref = this.query(query)
-    // No-op listener — purely a pin. The promise drives readiness; release() drops the pin.
-    // While pinned, subsequent useQuery subscribers join the same ref. When everyone has
-    // released and unsubscribed, RelationalQueryRef cleans up and evicts the cache entry.
-    // A staleTime skips the SWR revalidation when the data is already fresh enough.
-    const release = ref.subscribe(() => {}, {
+    // Observe readiness via the prepare pin itself instead of ref.suspensePromise() so
+    // cancelling an in-flight prepare() never looks like a suspended React render and
+    // cleans up immediately instead of trapping cold failures under a 5-minute lease.
+    let done = false
+    let settle!: (error: Error | null) => void
+    const onDispose = (error: Error) => settle(error)
+    const promise = new Promise<void>((resolve, reject) => {
+      settle = error => {
+        if (done) return
+        done = true
+        this.#pendingPrepares.delete(onDispose)
+        if (error) reject(error)
+        else resolve()
+      }
+    })
+    this.#pendingPrepares.add(onDispose)
+    const check = () => {
+      if (done) return
+      const state = ref.getSnapshot()
+      if (state.status === 'success') settle(null)
+      else if (state.status === 'error') settle(state.error)
+    }
+    const unsub = ref.subscribe(check, {
       ...(staleTime === undefined ? {} : { staleTime }),
       source: 'prepare',
     })
-    const promise = ref.suspensePromise()
+    check()
     // Router integrations retain the prepare handle without awaiting `promise`
     // (mounted pages read errors via their own hooks). Mark rejections observed so
     // failed preparations never fire unhandledRejection, while callers that await
@@ -734,7 +757,11 @@ export class Figbird<
     return {
       key: ref.hash(),
       promise,
-      release,
+      release: () => {
+        done = true
+        this.#pendingPrepares.delete(onDispose)
+        unsub()
+      },
     }
   }
 

@@ -1,4 +1,5 @@
 import test from 'ava'
+import { TestClock } from './clock.js'
 import {
   createSchema,
   FeathersAdapter,
@@ -1885,4 +1886,52 @@ it('devtools: false opts out of registering on globalThis.__FIGBIRD_DEVTOOLS__',
   })
   t.teardown(() => optIn.dispose())
   t.is(countInstances(), countBefore + 1)
+})
+
+it('extension bridge refreshes cache snapshot after idle GC eviction without cache:updated', async t => {
+  dom()
+  const simpleSchema = createSchema({
+    services: { items: service<{ item: { id: number; name: string } }>() },
+  })
+  const clock = new TestClock()
+  const figbird = new Figbird({
+    schema: simpleSchema,
+    adapter: new FeathersAdapter(
+      mockFeathers({ items: { data: { 1: { id: 1, name: 'Alpha' } } } }),
+    ),
+    clock,
+    gcTime: 100,
+  })
+  t.teardown(() => figbird.dispose())
+
+  const bridge = (
+    globalThis as typeof globalThis & {
+      __FIGBIRD_DEVTOOLS__: {
+        connect(): { sessionId: string } | null
+        disconnect(sessionId: string): void
+        readJson(sessionId: string, version: number | null): string | null
+      }
+    }
+  ).__FIGBIRD_DEVTOOLS__
+  const session = bridge.connect()!
+  t.teardown(() => bridge.disconnect(session.sessionId))
+  const read = (version: number | null) =>
+    JSON.parse(bridge.readJson(session.sessionId, version)!) as {
+      version: number
+      read: { cache?: { serviceName: string; entities: unknown[] }[] } | null
+    }
+
+  const unsub = figbird.query(figbird.q.items).subscribe(() => {})
+  await clock.advance(0)
+  await sleep(10)
+  const loaded = read(null)
+  t.is(loaded.read?.cache?.[0]?.entities.length, 1)
+
+  // Unsubscribe and expire gcTime: idle GC evicts the query and unreferenced entity
+  // without emitting cache:updated, and the bridge must still send the updated cache.
+  unsub()
+  await clock.advance(150)
+  await sleep(10)
+  const afterGc = read(loaded.version)
+  t.deepEqual(afterGc.read?.cache, [])
 })

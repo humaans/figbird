@@ -1987,8 +1987,10 @@ export class QueryStore<
     this.#retention.cancel(queryId)
     this.#executions.get(queryId)?.cancelRetry?.()
     this.#reconciliation.forget(queryId)
+    let removed = false
     this.#transactOverService(queryId, (service, query) => {
       if (query) {
+        removed = true
         deleteQuery(service, queryId)
         if (service.materialized?.queryId === queryId) {
           delete service.materialized
@@ -1997,6 +1999,7 @@ export class QueryStore<
     })
     this.#executions.delete(queryId)
     if (serviceName) this.#pruneService(serviceName)
+    if (removed) this.#invokeGlobalListeners()
   }
 
   #pruneService(serviceName: string): void {

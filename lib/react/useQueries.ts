@@ -200,11 +200,11 @@ export function useQueryResultsImpl(
 
   // suspensePromiseAll materializes each pending query's root, so the whole set
   // starts fetching before the throw — that parallelism is the point of this hook.
-  // The failure-release choreography lives in core, next to the cleanup contract
-  // it depends on.
-  const pending = [...new Set(refs.filter((_, i) => states[i]?.status !== 'success'))]
-  if (pending.length > 0) {
-    throw suspensePromiseAll(pending)
+  // Pass all uniqueRefs (including warm unowned siblings prepared above) so a failed
+  // sibling releases every unowned ref started by this render.
+  const hasPending = refs.some((_, i) => states[i]?.status !== 'success')
+  if (hasPending) {
+    throw suspensePromiseAll(uniqueRefs)
   }
 
   return results
