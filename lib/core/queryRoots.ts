@@ -395,12 +395,12 @@ export class PagedQueryRoot<
 
     const firstPageState = this.#pageRefs[0]?.getSnapshot()
     if (!firstPageState || firstPageState.status !== 'success') return
-    // A refetching first page is about to replace the cursor the next page would
-    // continue from, the same as a rebuild in progress.
-    if (this.#sequential && firstPageState.isFetching) return
 
     const previousPageState = this.#pageRefs.at(-1)?.getSnapshot()
     if (!previousPageState || previousPageState.status !== 'success') return
+    // A refetching last page is about to replace the cursor the next page would
+    // continue from, the same as a rebuild in progress.
+    if (this.#sequential && previousPageState.isFetching) return
     const continuation = this.#pageRefs.at(-1)!.getPage().continuation
     if (continuation.kind === 'done') return
     // Offset pages start where the previous page ended — the server may serve
