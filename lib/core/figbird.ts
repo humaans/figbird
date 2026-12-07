@@ -297,6 +297,7 @@ export class Figbird<
     continuity,
     defaultSort,
     compare,
+    devtools = true,
     clock = systemClock,
   }: {
     adapter: A
@@ -313,6 +314,12 @@ export class Figbird<
     continuity?: ContinuitySource
     defaultSort?: Record<string, 1 | -1>
     compare?: ValueComparator
+    /**
+     * Register this instance with the browser DevTools bridge (`globalThis.__FIGBIRD_DEVTOOLS__`).
+     * Defaults to `true`. Set to `false` in production environments that wish to disable
+     * DevTools inspection and cache editing.
+     */
+    devtools?: boolean
     /** @internal Deterministic policy time for tests. */
     clock?: Clock
   }) {
@@ -359,7 +366,7 @@ export class Figbird<
       ...(defaultSort !== undefined ? { defaultSort } : {}),
       ...(compare !== undefined ? { compare } : {}),
     })
-    this.#unregisterDevtools = registerDevtoolsInstance(this)
+    this.#unregisterDevtools = devtools ? registerDevtoolsInstance(this) : () => {}
   }
 
   /** Release this instance after unmounting its readers. Registered writes finish normally. */
@@ -717,9 +724,15 @@ export class Figbird<
       ...(staleTime === undefined ? {} : { staleTime }),
       source: 'prepare',
     })
+    const promise = ref.suspensePromise()
+    // Router integrations retain the prepare handle without awaiting `promise`
+    // (mounted pages read errors via their own hooks). Mark rejections observed so
+    // failed preparations never fire unhandledRejection, while callers that await
+    // `prepared.promise` still receive the rejection.
+    promise.catch(() => {})
     return {
       key: ref.hash(),
-      promise: ref.suspensePromise(),
+      promise,
       release,
     }
   }

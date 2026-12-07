@@ -202,7 +202,8 @@ export function offsetPagination(): FeathersOffsetPagination {
 }
 
 /**
- * Feathers service interface
+ * Strict Feathers service interface returned by standalone `useFeathers()` and
+ * passed to `FeathersTransaction` helpers.
  */
 export interface FeathersService {
   get(id: string | number, params?: FeathersParams): Promise<unknown>
@@ -218,11 +219,46 @@ export interface FeathersService {
 }
 
 /**
- * Feathers client interface
+ * Strict Feathers client interface returned by standalone `useFeathers()` and
+ * exposed on `FeathersAdapter.feathers`.
  */
 export interface FeathersClient {
   service(name: string): FeathersService
+  io?: unknown
+  socket?: unknown
+  primus?: unknown
   [key: string]: unknown
+}
+
+/**
+ * Structural Feathers service input accepted by `FeathersAdapter`.
+ * Parameters are broad and CRUD methods are optional so typed `@feathersjs/feathers`
+ * v4/v5 services (including partial-CRUD services that omit `update`, auth services,
+ * and mock clients) are directly assignable without a proxy wrapper or cast.
+ */
+/* oxlint-disable @typescript-eslint/no-explicit-any -- structural input boundary for typed Feathers services */
+export interface FeathersServiceLike {
+  get?(id: any, params?: any): Promise<unknown>
+  find?(params?: any): Promise<unknown>
+  create?(data: any, params?: any): Promise<unknown>
+  update?(id: any, data: any, params?: any): Promise<unknown>
+  patch?(id: any, data: any, params?: any): Promise<unknown>
+  remove?(id: any, params?: any): Promise<unknown>
+  on(event: any, listener: (data: any) => void): unknown
+  off(event: any, listener: (data: any) => void): unknown
+}
+/* oxlint-enable @typescript-eslint/no-explicit-any */
+
+/**
+ * Structural Feathers client input accepted by `FeathersAdapter`.
+ * Compatible with `@feathersjs/feathers` `Application`, `FeathersClient`, and mock clients.
+ */
+export interface FeathersClientLike {
+  /* oxlint-disable-next-line @typescript-eslint/no-explicit-any -- structural input boundary for typed Feathers applications */
+  service(name: any): FeathersServiceLike
+  io?: unknown
+  socket?: unknown
+  primus?: unknown
 }
 
 interface ReconnectEventSource {
@@ -361,7 +397,11 @@ export function feathersTransactions({
   params,
 }: FeathersTransactionsOptions = {}): FeathersTransaction {
   return async (feathers, operations) => {
-    const result = await feathers.service(serviceName).create(
+    const service = feathers.service(serviceName)
+    if (typeof service.create !== 'function') {
+      throw new Error(`Method create not found on service ${serviceName}`)
+    }
+    const result = await service.create(
       {
         serial: true,
         calls: operations.map(operation => [
@@ -397,6 +437,17 @@ function isFeathersTransactionResult(value: unknown): value is FeathersTransacti
       (entry.status === 'fulfilled' || entry.status === 'rejected'),
   )
 }
+
+/**
+ * Custom connection-event subscriber for `FeathersAdapter`. Receives the
+ * adapter's built-in Socket.IO/Primus subscription as `defaultSubscribe`, so apps
+ * can either decorate it (e.g. gating `connected`/`reconnected` behind a custom
+ * `notification-ready` auth event) or replace it completely.
+ */
+export type ConnectionEventsSubscriber = (
+  handler: (event: AdapterConnectionEvent) => void,
+  defaultSubscribe: (handler: (event: AdapterConnectionEvent) => void) => () => void,
+) => () => void
 
 export interface FeathersAdapterOptions {
   idField?: IdFieldType
@@ -436,6 +487,12 @@ export interface FeathersAdapterOptions {
   transactions?: FeathersTransaction
   /** Classify application-specific notification payloads that must not enter the entity cache. */
   isInvalidationEvent?: (event: RealtimeEventContext) => boolean
+  /**
+   * Customize or decorate how `FeathersAdapter` subscribes to transport connection
+   * events (`connected`, `reconnected`, `disconnected`, `error`, `reconnect-failed`).
+   * Useful when HTTP reads run separately from an authenticated notification socket.
+   */
+  connectionEvents?: ConnectionEventsSubscriber
 }
 
 /**
@@ -465,6 +522,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   #defaultPagination: FeathersPagination | undefined
   #pagination: Record<string, FeathersPagination>
   #isInvalidationEvent: ((event: RealtimeEventContext) => boolean) | undefined
+  #connectionEvents: ConnectionEventsSubscriber | undefined
   transaction?: Adapter['transaction']
   findByIds?: Adapter['findByIds']
 
@@ -499,7 +557,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   constructor(
-    feathers: FeathersClient,
+    feathers: FeathersClientLike,
     {
       idField = defaultIdField,
       idFieldName,
@@ -514,9 +572,10 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       pagination = {},
       transactions,
       isInvalidationEvent,
+      connectionEvents,
     }: FeathersAdapterOptions = {},
   ) {
-    this.feathers = feathers
+    this.feathers = feathers as unknown as FeathersClient
     this.#idField = idField
     const namedIdField = typeof idField === 'string' ? idField : idFieldName
     this.#idFieldNames = new Set(
@@ -529,6 +588,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     this.#defaultPagination = defaultPagination
     this.#pagination = pagination
     this.#isInvalidationEvent = isInvalidationEvent
+    this.#connectionEvents = connectionEvents
     if (transactions) {
       this.transaction = operations => transactions(this.feathers, operations)
     }
@@ -562,7 +622,11 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     resourceId: string | number,
     params?: FeathersParams<TQuery>,
   ): Promise<QueryResponse<unknown, undefined>> {
-    const res = await this.#service(serviceName).get(resourceId, params as FeathersParams)
+    const service = this.#service(serviceName)
+    if (typeof service.get !== 'function') {
+      throw new Error(`Method get not found on service ${serviceName}`)
+    }
+    const res = await service.get(resourceId, params as FeathersParams)
     // Feathers does not provide useful meta for get; return only the item
     return { data: res }
   }
@@ -571,9 +635,16 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     serviceName: string,
     params?: FeathersParams<TQuery>,
   ): Promise<QueryResponse<unknown[], FeathersFindMeta>> {
-    const res = await this.#service(serviceName).find(params as FeathersParams)
+    const service = this.#service(serviceName)
+    if (typeof service.find !== 'function') {
+      throw new Error(`Method find not found on service ${serviceName}`)
+    }
+    const res = await service.find(params as FeathersParams)
     const requested = (params?.query as Record<string, unknown> | undefined)?.$limit
-    return this.#normalizeFind(res, typeof requested === 'number' ? requested : undefined)
+    return this.#normalizeFind(
+      res as FeathersFindResult,
+      typeof requested === 'number' ? requested : undefined,
+    )
   }
 
   /**
@@ -630,10 +701,14 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
         `Cursor pagination for "${serviceName}" accepts at most ${pagination.maxPageSize} rows per page, got ${page.limit}`,
       )
     }
-    const raw = await this.#service(serviceName).find(
+    const service = this.#service(serviceName)
+    if (typeof service.find !== 'function') {
+      throw new Error(`Method find not found on service ${serviceName}`)
+    }
+    const raw = await service.find(
       this.#mergeQueryParams(params, pagination.query(page)) as FeathersParams,
     )
-    const normalized = this.#normalizeFind(raw)
+    const normalized = this.#normalizeFind(raw as FeathersFindResult)
     const pageInfo = pagination.pageInfo(raw)
     if (typeof pageInfo.hasMore !== 'boolean') {
       throw new Error(`Cursor pagination for "${serviceName}" did not return hasMore`)
@@ -786,7 +861,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
 
   call(serviceName: string, method: string, args: unknown[]): Promise<unknown> {
     const service = this.#service(serviceName)
-    const serviceMethod = service[method]
+    const serviceMethod = (service as unknown as Record<string, unknown>)[method]
     if (typeof serviceMethod === 'function') {
       return serviceMethod.apply(service, args)
     }
@@ -816,6 +891,52 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   subscribeToConnectionEvents(handler: (event: AdapterConnectionEvent) => void): () => void {
+    if (!this.#connectionEvents) {
+      return this.#defaultSubscribeToConnectionEvents(handler)
+    }
+    let active = true
+    const defaultUnsubs = new Set<() => void>()
+    const cleanupDefaults = () => {
+      for (const unsub of defaultUnsubs) unsub()
+      defaultUnsubs.clear()
+    }
+    const safeHandler = (event: AdapterConnectionEvent) => {
+      if (active) handler(event)
+    }
+    const defaultSubscribe = (nextHandler: (event: AdapterConnectionEvent) => void) => {
+      if (!active) return () => {}
+      const unsub = this.#defaultSubscribeToConnectionEvents(event => {
+        if (active) nextHandler(event)
+      })
+      const wrapped = () => {
+        if (!defaultUnsubs.delete(wrapped)) return
+        unsub()
+      }
+      defaultUnsubs.add(wrapped)
+      return wrapped
+    }
+    let customUnsub: () => void
+    try {
+      customUnsub = this.#connectionEvents(safeHandler, defaultSubscribe)
+    } catch (error) {
+      active = false
+      cleanupDefaults()
+      throw error
+    }
+    return () => {
+      if (!active) return
+      active = false
+      try {
+        customUnsub()
+      } finally {
+        cleanupDefaults()
+      }
+    }
+  }
+
+  #defaultSubscribeToConnectionEvents(
+    handler: (event: AdapterConnectionEvent) => void,
+  ): () => void {
     const socket = this.#getSocketIoConnectionSource()
     if (!socket) {
       const source = this.#getReconnectEventSource()
@@ -916,10 +1037,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   #getSocketIoConnectionSource(): SocketIoConnectionSource | null {
-    const candidates = [
-      (this.feathers as { io?: unknown }).io,
-      (this.feathers as { socket?: unknown }).socket,
-    ]
+    const candidates = [this.feathers.io, this.feathers.socket]
     for (const candidate of candidates) {
       if (
         candidate &&
@@ -934,15 +1052,15 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   #getReconnectEventSource(): ReconnectEventSource | null {
-    const io = (this.feathers as { io?: { io?: unknown } }).io
+    const io = this.feathers.io as { io?: unknown } | undefined
     const candidates = [
       // socket.io v3+ emits 'reconnect' on the Manager (socket.io), not the Socket —
       // prefer it when present, otherwise fall back to the socket itself (older
       // clients and primus emit 'reconnect' directly).
       io?.io,
       io,
-      (this.feathers as { socket?: unknown }).socket,
-      (this.feathers as { primus?: unknown }).primus,
+      this.feathers.socket,
+      this.feathers.primus,
     ]
 
     for (const candidate of candidates) {

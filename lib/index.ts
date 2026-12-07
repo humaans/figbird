@@ -125,6 +125,7 @@ export {
   offsetPagination,
 } from './adapters/feathers.js'
 export type {
+  ConnectionEventsSubscriber,
   CursorPaginationOptions,
   CustomOperator,
   CustomOperatorContext,
@@ -226,9 +227,11 @@ export type { QueryResult } from './react/useQueryByDesc.js'
 // Feathers-specific types for TypeScript users
 export type {
   FeathersClient,
+  FeathersClientLike,
   FeathersFindMeta,
   FeathersParams,
   FeathersService,
+  FeathersServiceLike,
   TypedFeathersClient,
   TypedFeathersService,
 } from './adapters/feathers.js'

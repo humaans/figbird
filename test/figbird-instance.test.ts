@@ -528,3 +528,199 @@ test('a proven continuous reconnect preserves data and telemetry without a fetch
   t.is(reads, 1)
   t.is(observed.filter(kind => kind === 'reconnect:sweep').length, 1)
 })
+
+test('FeathersAdapter connectionEvents can decorate or replace default connection subscriptions', async t => {
+  const socketListeners = new Map<string, Set<(...args: unknown[]) => void>>()
+  const emitSocket = (event: string, ...args: unknown[]) => {
+    for (const listener of socketListeners.get(event) ?? []) listener(...args)
+  }
+  const feathers = mockFeathers({ notes: { data: { 1: { id: 1, content: 'hello' } } } })
+  feathers.io = {
+    active: true,
+    on(event: string, listener: (...args: unknown[]) => void) {
+      const set = socketListeners.get(event) ?? new Set()
+      set.add(listener)
+      socketListeners.set(event, set)
+    },
+    off(event: string, listener: (...args: unknown[]) => void) {
+      socketListeners.get(event)?.delete(listener)
+    },
+  }
+
+  let readyListeners = 0
+  let triggerReady = () => {}
+  const adapter = new FeathersAdapter(feathers, {
+    connectionEvents: (handler, defaultSubscribe) => {
+      let pendingReconnect = false
+      const unsubDefault = defaultSubscribe(event => {
+        if (event.type === 'disconnected') {
+          pendingReconnect = false
+          handler(event)
+          return
+        }
+        if (event.type === 'reconnected') {
+          pendingReconnect = true
+          return
+        }
+        if (event.type !== 'connected') {
+          handler(event)
+        }
+      })
+      readyListeners += 1
+      triggerReady = () => {
+        if (pendingReconnect) {
+          pendingReconnect = false
+          handler({ type: 'reconnected' })
+        } else {
+          handler({ type: 'connected' })
+        }
+      }
+      return () => {
+        readyListeners -= 1
+        unsubDefault()
+      }
+    },
+  })
+
+  const figbird = new Figbird({
+    adapter,
+    schema,
+    reconnectJitter: 0,
+    reconcileCooldown: 0,
+  })
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.queryDesc({ serviceName: 'notes', method: 'find' })
+  const unsub = ref.subscribe(() => {})
+  t.teardown(unsub)
+  await flushTasks()
+
+  const notes = feathers.service('notes')
+  let reads = 0
+  const find = notes.find.bind(notes)
+  notes.find = (...args) => {
+    reads += 1
+    return find(...args)
+  }
+
+  // Raw socket disconnect + reconnect does not sweep until custom notification-ready fires.
+  emitSocket('disconnect', 'transport close')
+  emitSocket('connect')
+  await flushTasks()
+  t.is(reads, 0)
+
+  triggerReady()
+  await flushTasks()
+  t.is(reads, 1)
+
+  t.is(readyListeners, 1)
+  figbird.dispose()
+  t.is(readyListeners, 0)
+  t.is(socketListeners.get('connect')?.size ?? 0, 0)
+  t.is(socketListeners.get('disconnect')?.size ?? 0, 0)
+
+  // Events fired after dispose/unsubscribe are ignored.
+  triggerReady()
+  await flushTasks()
+  t.is(reads, 1)
+
+  // Complete replacement works without calling defaultSubscribe, and unsubscribe is idempotent.
+  let replacementUnsubCount = 0
+  let emitLate = () => {}
+  const received: string[] = []
+  const replaced = new FeathersAdapter(feathers, {
+    connectionEvents: handler => {
+      handler({ type: 'connected' })
+      emitLate = () => handler({ type: 'reconnected' })
+      return () => {
+        replacementUnsubCount += 1
+      }
+    },
+  })
+  const stopReplaced = replaced.subscribeToConnectionEvents(event => received.push(event.type))
+  t.deepEqual(received, ['connected'])
+  t.is(socketListeners.get('connect')?.size ?? 0, 0)
+  stopReplaced()
+  stopReplaced()
+  emitLate()
+  t.is(replacementUnsubCount, 1)
+  t.deepEqual(received, ['connected'])
+
+  // If connectionEvents throws during setup after calling defaultSubscribe, default listeners clean up.
+  const failing = new FeathersAdapter(feathers, {
+    connectionEvents: (_handler, defaultSubscribe) => {
+      defaultSubscribe(() => {})
+      throw new Error('setup failed')
+    },
+  })
+  t.throws(() => failing.subscribeToConnectionEvents(() => {}), { message: 'setup failed' })
+  t.is(socketListeners.get('connect')?.size ?? 0, 0)
+  t.is(socketListeners.get('disconnect')?.size ?? 0, 0)
+
+  // If custom connectionEvents unsubscribe throws during dispose(), realtime subscriptions
+  // and the rest of the store still clean up without leaking.
+  let realtimeUnsubscribed = false
+  const throwingFeathers = mockFeathers({ notes: { data: { 1: { id: 1, content: 'hi' } } } })
+  const notesService = throwingFeathers.service('notes')
+  const origOff = notesService.off.bind(notesService)
+  notesService.off = (event, listener) => {
+    realtimeUnsubscribed = true
+    return origOff(event, listener)
+  }
+  const throwingAdapter = new FeathersAdapter(throwingFeathers, {
+    connectionEvents: () => () => {
+      throw new Error('teardown boom')
+    },
+  })
+  const throwingFigbird = new Figbird({ adapter: throwingAdapter, schema })
+  const unsubThrowing = throwingFigbird.query(throwingFigbird.q.notes).subscribe(() => {})
+  t.teardown(unsubThrowing)
+  await flushTasks()
+  t.throws(() => throwingFigbird.dispose(), { message: 'teardown boom' })
+  t.true(realtimeUnsubscribed)
+})
+
+test.serial(
+  'figbird.prepare marks rejected promises handled while still rejecting when awaited',
+  async t => {
+    const boom = new Error('prepare failed')
+    const feathers = mockFeathers({ notes: { data: {} } })
+    feathers.service('notes').find = () => Promise.reject(boom)
+    const figbird = new Figbird({
+      schema,
+      adapter: new FeathersAdapter(feathers),
+      retry: false,
+    })
+    t.teardown(() => figbird.dispose())
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    t.teardown(() => process.off('unhandledRejection', onUnhandled))
+
+    // Retaining the prepare handle without awaiting `prepared.promise` must not
+    // trigger an unhandledRejection event.
+    const prepared = figbird.prepare(figbird.q.notes)
+    t.teardown(prepared.release)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    t.deepEqual(unhandled, [])
+
+    // Callers that do await `prepared.promise` still observe the original error.
+    const err = await t.throwsAsync(() => prepared.promise)
+    t.is(err, boom)
+
+    // Disposing while an unawaited prepare is still in flight also avoids unhandledRejection.
+    const pendingFeathers = mockFeathers({ notes: { data: {} } })
+    pendingFeathers.service('notes').find = () => new Promise(() => {})
+    const pendingFigbird = new Figbird({
+      schema,
+      adapter: new FeathersAdapter(pendingFeathers),
+      retry: false,
+    })
+    pendingFigbird.prepare(pendingFigbird.q.notes)
+    pendingFigbird.dispose()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    t.deepEqual(unhandled, [])
+  },
+)
