@@ -274,8 +274,6 @@ export class CursorWindowPager implements WindowPager {
           starts.add(page.start)
         }
       }
-      const covering = this.#pageCovering(target, view)
-      if (covering) starts.add(covering.start)
       const lastIndex = Math.min(target + this.#config.pageSize - 1, (view.total ?? Infinity) - 1)
       const nearest = this.#nearestCheckpoint(lastIndex)
       if (view.page(nearest)) starts.add(nearest)

@@ -777,10 +777,14 @@ test('cancelled in-flight prepare cleans up immediately without trapping cold fa
 
   const prepared = figbird.prepare(figbird.q.notes)
   const firstRef = figbird.query(figbird.q.notes)
+  let resolvedEarly = false
+  void prepared.promise.then(() => {
+    resolvedEarly = true
+  })
   // Cancel while still in flight — no React component ever rendered this query.
   prepared.release()
-  await prepared.promise
   await new Promise(resolve => setTimeout(resolve, 10))
+  t.false(resolvedEarly, 'release() must not falsely resolve prepared.promise as data ready')
 
   // Late rejection must not leave a trapped error ref for later mounts.
   rejectFirst(new Error('cancelled route failed'))
@@ -793,6 +797,20 @@ test('cancelled in-flight prepare cleans up immediately without trapping cold fa
   await nextRef.suspensePromise()
   t.is(nextRef.getSnapshot().status, 'success')
   t.is(nextRef.getSnapshot().data?.length, 1)
+})
+
+test('disposing Figbird mid-flight rejects in-flight prepare() promises', async t => {
+  const feathers = mockFeathers({ notes: { data: {} } })
+  feathers.service('notes').find = () => new Promise(() => {})
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+    retry: false,
+  })
+
+  const prepared = figbird.prepare(figbird.q.notes)
+  figbird.dispose()
+  await t.throwsAsync(prepared.promise, { message: 'figbird: instance has been disposed' })
 })
 
 test('QueryConnectionCoordinator guards post-dispose callbacks and isolates throwing unsubscribes', async t => {

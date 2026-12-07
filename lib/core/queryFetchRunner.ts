@@ -259,28 +259,20 @@ export class QueryFetchRunner<
       const refreshedLocal = local && current ? this.#host.readLocal(current) : undefined
       const result = refreshedLocal ?? answered
       if (current && this.#host.getExecution(queryId) === execution) {
-        const cacheCause = context.causes?.[0]
-        if (refreshedLocal) {
+        const journal = refreshedLocal
+          ? { overflowed: false, events: [] }
+          : this.#host.fetchEventJournal.read(journalCursor)
+        if (journal.overflowed) {
+          this.#host.discardResponse(queryId)
+        } else {
+          const cacheCause = context.causes?.[0]
           this.#host.commitResponse({
             queryId,
             result,
-            source: 'cache',
-            journalEvents: [],
+            source: local ? 'cache' : 'server',
+            journalEvents: journal.events,
             ...(cacheCause === undefined ? {} : { cause: cacheCause }),
           })
-        } else {
-          const journal = this.#host.fetchEventJournal.read(journalCursor)
-          if (journal.overflowed) {
-            this.#host.discardResponse(queryId)
-          } else {
-            this.#host.commitResponse({
-              queryId,
-              result,
-              source: local ? 'cache' : 'server',
-              journalEvents: journal.events,
-              ...(cacheCause === undefined ? {} : { cause: cacheCause }),
-            })
-          }
         }
         this.#recordFetchStats(execution, {
           fetchId,

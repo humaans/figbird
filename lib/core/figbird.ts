@@ -235,6 +235,7 @@ export class Figbird<
   #customQueryCache = new Map<string, CustomQueryRef<unknown>>()
   #customRetention: QueryRetention
   #customStateListeners = new Set<() => void>()
+  #pendingPrepares = new Set<(error: Error) => void>()
   #customNotificationScheduled = false
   #retry: number | false
   #retryDelay: RetryDelay | undefined
@@ -373,6 +374,9 @@ export class Figbird<
   dispose(): void {
     if (this.#disposed) return
     this.#disposed = true
+    const disposedError = new Error('figbird: instance has been disposed')
+    for (const rejectPrepare of this.#pendingPrepares) rejectPrepare(disposedError)
+    this.#pendingPrepares.clear()
     for (const ref of this.#windowQueryCache.values()) ref.dispose()
     for (const ref of this.#relationalQueryCache.values()) ref.dispose()
     this.#customRetention.dispose()
@@ -720,17 +724,21 @@ export class Figbird<
     // Observe readiness via the prepare pin itself instead of ref.suspensePromise() so
     // cancelling an in-flight prepare() never looks like a suspended React render and
     // cleans up immediately instead of trapping cold failures under a 5-minute lease.
+    let done = false
     let settle!: (error: Error | null) => void
+    const onDispose = (error: Error) => settle(error)
     const promise = new Promise<void>((resolve, reject) => {
-      let done = false
       settle = error => {
         if (done) return
         done = true
+        this.#pendingPrepares.delete(onDispose)
         if (error) reject(error)
         else resolve()
       }
     })
+    this.#pendingPrepares.add(onDispose)
     const check = () => {
+      if (done) return
       const state = ref.getSnapshot()
       if (state.status === 'success') settle(null)
       else if (state.status === 'error') settle(state.error)
@@ -749,8 +757,9 @@ export class Figbird<
       key: ref.hash(),
       promise,
       release: () => {
+        done = true
+        this.#pendingPrepares.delete(onDispose)
         unsub()
-        settle(null)
       },
     }
   }

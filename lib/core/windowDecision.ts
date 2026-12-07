@@ -5,6 +5,10 @@ export interface WindowState {
   skip: number
   /** The served page size, after applying any server cap. */
   limit: number | undefined
+  /** Whether the query filters rows (false = every existing row on the service already matches). */
+  hasFilter?: boolean
+  /** Whether the query's metadata maintains a result-set total. */
+  tracksTotal?: boolean
 }
 
 export interface WindowChange {
@@ -71,7 +75,7 @@ export function maintainWindow(
   change: WindowChange,
   context: WindowContext,
 ): WindowDecision {
-  const { rows, skip, limit } = state
+  const { rows, skip, limit, hasFilter = true, tracksTotal = true } = state
   const { type, item, previousItem, itemId, hasItem } = change
   const { matches: match, compare: cmp, keyOf } = context
   const full = limit !== undefined && rows.length >= limit
@@ -125,7 +129,14 @@ export function maintainWindow(
       (skip === 0 && !full && previousItem == null)
         ? ('added' as const)
         : null
-    if (previousItem == null && type !== 'created' && (skip > 0 || full)) {
+    // An uncached patch/update can only make total unprovable on a full skip: 0
+    // window when the query filters rows AND tracks a total; unfiltered windows
+    // already count every existing row, and no-total windows only need exact rows.
+    if (
+      previousItem == null &&
+      type !== 'created' &&
+      (skip > 0 || (full && hasFilter && tracksTotal))
+    ) {
       return { type: 'refetch' }
     }
     if (wasMember && !beyondWindow(previousItem)) {

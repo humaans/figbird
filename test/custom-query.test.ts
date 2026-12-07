@@ -777,9 +777,13 @@ test('custom q: cancelled in-flight prepare cleans up without trapping cold fail
   const builder = figbird.q.jobs.getCheck({ id: 11 })
   const prepared = figbird.prepare(builder)
   const firstRef = figbird.query(builder)
+  let resolvedEarly = false
+  void prepared.promise.then(() => {
+    resolvedEarly = true
+  })
   prepared.release()
-  await prepared.promise
   await new Promise(resolve => setTimeout(resolve, 10))
+  t.false(resolvedEarly, 'release() must not falsely resolve prepared.promise as data ready')
 
   gate.reject(new Error('cancelled prepare failed'))
   await new Promise(resolve => setTimeout(resolve, 10))
@@ -790,4 +794,13 @@ test('custom q: cancelled in-flight prepare cleans up without trapping cold fail
   await waitFor(() => nextRef.getSnapshot().status === 'success', 'fresh custom query recovery')
   t.deepEqual(nextRef.getSnapshot().data, { id: 1, status: 'recovered' })
   unsub()
+})
+
+test('custom q: disposing Figbird mid-flight rejects in-flight prepare() promise', async t => {
+  const { figbird, adapter } = app()
+  adapter.call = () => new Promise(() => {})
+
+  const prepared = figbird.prepare(figbird.q.jobs.getCheck({ id: 12 }))
+  figbird.dispose()
+  await t.throwsAsync(prepared.promise, { message: 'figbird: instance has been disposed' })
 })

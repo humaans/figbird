@@ -953,27 +953,41 @@ test('local materialized read does not double-count meta.total during an in-flig
   await pendingCreate
 })
 
-test('uncached patch entering a $limit: 0 or full skip: 0 window refetches instead of drifting total', async t => {
+test('uncached patch refetches filtered full/$limit: 0 windows but not unfiltered ones', async t => {
   const { figbird, notes } = createApp()
   t.teardown(() => figbird.dispose())
 
-  const count = await watch(figbird, { tag: 'x', $limit: 0 })
-  t.teardown(count.unsub)
-  t.is(count.total(), 4)
+  // Unfiltered full first page and unfiltered $limit: 0 count query: existing rows are
+  // already counted, so patching an uncached row past the window must not refetch.
+  const unfilteredCount = await watch(figbird, { $limit: 0 })
+  t.teardown(unfilteredCount.unsub)
+  const unfilteredTop = await watch(figbird, { $sort: { rank: 1 }, $limit: 2 })
+  t.teardown(unfilteredTop.unsub)
 
-  const top = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 2 })
-  t.teardown(top.unsub)
-  t.deepEqual(top.texts(), ['a', 'b'])
-  t.is(top.total(), 4)
+  // Filtered full first page and filtered $limit: 0 count query: prior membership of an
+  // uncached row is unknown, so patching it to match must refetch to keep total exact.
+  const filteredCount = await watch(figbird, { tag: 'x', $limit: 0 })
+  t.teardown(filteredCount.unsub)
+  const filteredTop = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 2 })
+  t.teardown(filteredTop.unsub)
 
-  const findsBefore = notes.counts.find
-  // Entity 99 was never cached; patching it into tag: 'x' cannot prove prior membership locally.
+  // Patching an uncached existing row (id 4, rank 4 > last) with an unsorted text edit
+  // must NOT refetch the unfiltered windows, and only the filtered ones refetch.
+  let findsBefore = notes.counts.find
+  serverPatch(notes, { id: 4, text: 'd2', rank: 4, tag: 'x', updatedAt: 2 })
+  await settle()
+  t.is(notes.counts.find, findsBefore + 2, 'only the two filtered windows refetch')
+  t.is(unfilteredCount.total(), 4)
+  t.is(unfilteredTop.total(), 4)
+  t.deepEqual(unfilteredTop.texts(), ['a', 'b'])
+
+  // Patching a never-cached row into tag: 'x' updates totals on the filtered windows.
+  findsBefore = notes.counts.find
   serverPatch(notes, { id: 99, text: 'z', rank: 99, tag: 'x', updatedAt: 2 })
   await settle()
-
   t.is(notes.counts.find, findsBefore + 2)
-  t.is(count.total(), 5)
-  t.is(top.total(), 5)
+  t.is(filteredCount.total(), 5)
+  t.is(filteredTop.total(), 5)
 })
 
 test('underfilled final offset page does not decrement total on out-of-range removal echo', async t => {

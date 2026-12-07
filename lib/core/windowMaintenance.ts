@@ -7,6 +7,7 @@ import { commitQuery } from './queryResults.js'
 import { queryPolicy } from './queryMaintenance.js'
 import {
   isServerMaintained,
+  SERVER_WINDOW_QUERY_FILTERS,
   type ClassificationReason,
   type StoredQueryClass,
 } from './queryClassification.js'
@@ -361,6 +362,12 @@ function sortQueryRows<TMeta>(rows: unknown[], query: Query<unknown, TMeta, unkn
   return query.maintenance.compare ? rows.sort(query.maintenance.compare) : rows
 }
 
+function windowHasFilter<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
+  if ('matcher' in query.config && query.config.matcher !== undefined) return true
+  const q = queryOfParams(query.desc.params)
+  return q !== undefined && Object.keys(q).some(key => !SERVER_WINDOW_QUERY_FILTERS.has(key))
+}
+
 function applyMergeEventToQuery<TMeta>(
   context: QueryEventContext<TMeta>,
   queryId: string,
@@ -387,6 +394,8 @@ function applyMergeEventToQuery<TMeta>(
         rows: query.rows.data,
         skip: query.maintenance.skip,
         limit: windowLimit(query),
+        hasFilter: windowHasFilter(query),
+        tracksTotal: itemAdded(query.state.meta) !== query.state.meta,
       },
       {
         type,

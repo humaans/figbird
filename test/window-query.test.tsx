@@ -477,7 +477,11 @@ interface CursorCall {
 
 function createCursorWindowApp(
   initialRows: Item[],
-  { omitTotal = false }: { omitTotal?: boolean } = {},
+  {
+    omitTotal = false,
+    gcTime,
+    delayMs = 0,
+  }: { omitTotal?: boolean; gcTime?: number; delayMs?: number } = {},
 ) {
   let rows = initialRows
   let failure: Error | null = null
@@ -492,6 +496,7 @@ function createCursorWindowApp(
       const after = (query.$after as string | null) ?? null
       const requestedLimit = query.$limit as number
       calls.push({ after, limit: requestedLimit })
+      if (delayMs > 0) await new Promise<void>(resolve => setTimeout(resolve, delayMs))
       if (failure) throw failure
       const start = after ? Number(after.slice('cursor:'.length)) : 0
       if (failAtError && start === failAtIndex) throw failAtError
@@ -534,6 +539,7 @@ function createCursorWindowApp(
     retry: false,
     eventBatchInterval: 0,
     reconcileCooldown: 0,
+    ...(gcTime === undefined ? {} : { gcTime }),
   })
   return {
     calls,
@@ -1371,7 +1377,9 @@ test('window query: unmounting last reader with leftover settled cold read does 
 
 test('window query: cursor pager protects in-flight loading page when refilling an evicted interior gap', async t => {
   // Server serves 2 rows/page -> checkpoints at 0, 2, 4, 6, 8, 10, 12.
-  const app = createCursorWindowApp(makeRows(14))
+  // gcTime: 0 ensures evicted interior pages actually leave QueryStore and refetch
+  // asynchronously (status: 'loading' during #syncPages), reproducing the eviction race.
+  const app = createCursorWindowApp(makeRows(14), { gcTime: 0, delayMs: 5 })
   t.teardown(() => app.figbird.dispose())
   const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
     pageSize: 6,
@@ -1379,20 +1387,28 @@ test('window query: cursor pager protects in-flight loading page when refilling 
     maxPages: 3,
   })
 
-  // Load the tail so interior pages 2, 4, 6 are evicted while {0, 8, 10} stay cached.
-  const tail = readSettledWindow(ref, { start: 10, end: 12 })
+  // Load [10, 14) (targets {6, 12}) so interior pages 2 and 4 are evicted from
+  // WindowQueryRef, then let gcTime: 0 evict them from QueryStore while tail holds ref alive.
+  const tail = readSettledWindow(ref, { start: 10, end: 14 })
   const tailState = await tail.promise
   t.is(tailState.status, 'success')
   t.is(tailState.data.get(10)?.id, 11)
-  tail.unsubscribe()
+  await new Promise<void>(resolve => setTimeout(resolve, 10))
 
-  // Scroll back into [4, 10): page 8 is cached (`nearestCheckpoint(9) === 8`), so
-  // page 4 must be protected while loading rather than evicted by the same sync pass.
+  // Scroll synchronously into [4, 10) (targets {0, 6}): pages 6, 8, 10 stay cached and
+  // protected (>= maxPages: 3), while page 2 is created in status: 'loading' to walk the gap.
+  // Without protecting planSync.ensure, #evictPages drops page 2 on the same sync pass.
+  tail.unsubscribe()
   const mid = readSettledWindow(ref, { start: 4, end: 10 })
-  const midState = await mid.promise
-  t.is(midState.status, 'success')
+  const outcome = await Promise.race([
+    mid.promise,
+    new Promise<null>(resolve => setTimeout(() => resolve(null), 200)),
+  ])
+  t.truthy(outcome, 'evicted interior gap must finish loading instead of self-evicting')
+  if (!outcome) return
+  t.is(outcome.status, 'success')
   t.deepEqual(
-    [4, 5, 6, 7, 8, 9].map(i => midState.data.get(i)?.id),
+    [4, 5, 6, 7, 8, 9].map(i => outcome.data.get(i)?.id),
     [5, 6, 7, 8, 9, 10],
   )
   mid.unsubscribe()
