@@ -258,17 +258,23 @@ export class PagedQueryRoot<
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
         if (cursorRealtime.canKeepPrefix(event)) {
           // A page refetch already in flight may have read its rows before this event,
-          // and its response replaces the page, so fetch again once it lands. Only a
-          // page the event changed is at risk; other patches leave the chain alone.
-          let overwritten = false
+          // and its response replaces the page, so fetch again once it lands. A row
+          // shown on a settled page is the one case that response cannot carry; a row
+          // on no page yet may be arriving in it.
+          let refetching = false
+          let onSettledPage = false
           for (const pageRef of this.#pageRefs) {
             const state = pageRef.getSnapshot()
             const rows = pageRef.getRows()
             pageRef.applyVisibleEvent(event)
-            overwritten ||=
-              state?.status === 'success' && state.isFetching && pageRef.getRows() !== rows
+            if (state?.status === 'success' && state.isFetching) refetching = true
+            else if (pageRef.getRows() !== rows) onSettledPage = true
           }
-          if (overwritten && !(event.mode === 'server' && event.source === 'fetch')) {
+          if (
+            refetching &&
+            !onSettledPage &&
+            !(event.mode === 'server' && event.source === 'fetch')
+          ) {
             this.#pageRefs[0]?.reconcile()
           }
         } else if (event.mode === 'server') {
@@ -392,6 +398,9 @@ export class PagedQueryRoot<
 
     const previousPageState = this.#pageRefs.at(-1)?.getSnapshot()
     if (!previousPageState || previousPageState.status !== 'success') return
+    // A refetching last page is about to replace the cursor the next page would
+    // continue from, the same as a rebuild in progress.
+    if (this.#sequential && previousPageState.isFetching) return
     const continuation = this.#pageRefs.at(-1)!.getPage().continuation
     if (continuation.kind === 'done') return
     // Offset pages start where the previous page ended — the server may serve
