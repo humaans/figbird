@@ -61,9 +61,40 @@ type FetchAttemptOutcome =
   | { kind: 'stale' }
   | { kind: 'failed'; error: Error }
 
-function normalizeRetry(retry: number | false): number | false {
+export function normalizeRetry(retry: number | false): number | false {
   if (retry === false || !Number.isFinite(retry) || retry <= 0) return false
   return Math.floor(retry)
+}
+
+export function computeRetryDelay(
+  configured: RetryDelay | undefined,
+  attempt: number,
+  error: Error,
+): number {
+  if (configured === undefined) return defaultRetryDelay(attempt)
+  return resolveRetryDelay(
+    () => (typeof configured === 'function' ? configured(attempt, error) : configured),
+    defaultRetryDelay(attempt),
+  )
+}
+
+export function appendQueryFetchStat(
+  current: QueryFetchStats | undefined,
+  entry: QueryFetchHistoryEntry,
+): QueryFetchStats {
+  const base = current ?? {
+    fetchCount: 0,
+    errorCount: 0,
+    totalDurationMs: 0,
+    history: [],
+  }
+  return {
+    fetchCount: base.fetchCount + 1,
+    errorCount: base.errorCount + (entry.ok ? 0 : 1),
+    totalDurationMs: base.totalDurationMs + entry.durationMs,
+    lastDurationMs: entry.durationMs,
+    history: [...base.history.slice(-(QUERY_FETCH_HISTORY_LIMIT - 1)), entry],
+  }
 }
 
 export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unknown>, TQuery> {
@@ -182,7 +213,7 @@ export class QueryFetchRunner<
 
         retryAttempt++
         const configuredDelay = query.config.retryDelay ?? this.#retryDelay
-        const delay = this.#resolveRetryDelay(configuredDelay, retryAttempt, outcome.error)
+        const delay = computeRetryDelay(configuredDelay, retryAttempt, outcome.error)
         await new Promise<void>(resolve => {
           const cancel = () => {
             timer.cancel()
@@ -341,13 +372,6 @@ export class QueryFetchRunner<
     )
   }
 
-  #resolveRetryDelay(delay: RetryDelay, attempt: number, error: Error): number {
-    return resolveRetryDelay(
-      () => (typeof delay === 'function' ? delay(attempt, error) : delay),
-      defaultRetryDelay(attempt),
-    )
-  }
-
   #fetch(queryId: string): Promise<StoreResponse<TMeta>> {
     const query = this.#host.getQuery(queryId)
     if (!query) {
@@ -432,19 +456,6 @@ export class QueryFetchRunner<
   }
 
   #recordFetchStats(execution: FetchExecution, entry: QueryFetchHistoryEntry): void {
-    const { ok, durationMs } = entry
-    const current = execution.stats ?? {
-      fetchCount: 0,
-      errorCount: 0,
-      totalDurationMs: 0,
-      history: [],
-    }
-    execution.stats = {
-      fetchCount: current.fetchCount + 1,
-      errorCount: current.errorCount + (ok ? 0 : 1),
-      totalDurationMs: current.totalDurationMs + durationMs,
-      lastDurationMs: durationMs,
-      history: [...current.history.slice(-(QUERY_FETCH_HISTORY_LIMIT - 1)), entry],
-    }
+    execution.stats = appendQueryFetchStat(execution.stats, entry)
   }
 }

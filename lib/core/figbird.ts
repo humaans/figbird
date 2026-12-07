@@ -566,6 +566,7 @@ export class Figbird<
           clock: this.clock,
           boundaryFailures: this.queryStore.boundaryFailures,
           assertActive: () => this.queryStore.assertActive(),
+          nextFetchId: () => this.queryStore.nextFetchId(),
           fetch: () =>
             this.queryStore.read(serviceName, builder.method, builder.dispatchArgs(), key),
           isRetryable: error => this.adapter.isRetryableError?.(error) ?? true,

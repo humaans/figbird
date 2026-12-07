@@ -2,17 +2,24 @@ import { sameValue } from './valueEquality.js'
 import type { BoundaryFailures } from './renderReadLease.js'
 import type { Clock, ClockTimer } from './clock.js'
 import { normalizeError } from './errors.js'
+import type { FetchReason } from './events.js'
 import type { InspectedQuery } from './figbird.js'
+import {
+  appendQueryFetchStat,
+  computeRetryDelay,
+  normalizeRetry,
+  type QueryFetchStats,
+  type RetryDelay,
+} from './queryFetchRunner.js'
 import { RelationalQueryLifetime, type ColdReadGroup } from './relationalQueryLifetime.js'
 import type { RelationalQueryState } from './relationalQuery.js'
 import { isWithinStaleTime } from './staleTime.js'
-import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
-import type { RetryDelay } from './queryStore.js'
 
 interface CustomQueryHost<T> {
   clock: Clock
   boundaryFailures: BoundaryFailures
   assertActive(): void
+  nextFetchId(): number
   fetch(): Promise<T>
   isRetryable(error: Error): boolean
   retry: number | false
@@ -27,13 +34,14 @@ interface CustomQueryHost<T> {
 
 type Listener<T> = (state: RelationalQueryState<T>) => void
 
-/** Opaque query results share read leases with entity queries, never entity maintenance. */
+/** Opaque query results share read leases and retry/stats helpers with entity queries, never entity maintenance. */
 export class CustomQueryRef<T> {
   readonly #host: CustomQueryHost<T>
   readonly #key: string
   readonly #serviceName: string
   readonly #method: string
   readonly #args: readonly unknown[]
+  readonly #retry: number | false
   readonly #lifetime: RelationalQueryLifetime<Listener<T>>
   #state: RelationalQueryState<T> = { status: 'idle', data: null, error: null, isFetching: false }
   #pending = false
@@ -43,10 +51,7 @@ export class CustomQueryRef<T> {
   #invalidated = false
   #retryTimer: ClockTimer | null = null
   #fetchedAt: number | undefined
-  #fetchCount = 0
-  #errorCount = 0
-  #lastDurationMs: number | undefined
-  #totalDurationMs = 0
+  #stats: QueryFetchStats | undefined
   #name: string | undefined
 
   constructor(
@@ -62,6 +67,7 @@ export class CustomQueryRef<T> {
     this.#method = method
     this.#args = args
     this.#host = host
+    this.#retry = normalizeRetry(host.retry)
     this.#lifetime = new RelationalQueryLifetime(host.clock, staleTime, host.boundaryFailures)
   }
 
@@ -106,7 +112,7 @@ export class CustomQueryRef<T> {
       (freshness.kind === 'check' &&
         !isWithinStaleTime(this.#fetchedAt, freshness.staleTime, this.#host.clock.now()))
     ) {
-      this.#start()
+      this.#start('subscription')
     }
     this.#host.onChange()
     return () => {
@@ -152,7 +158,7 @@ export class CustomQueryRef<T> {
       this.#refetchRequested = true
       return
     }
-    this.#start()
+    this.#start('manual')
   }
 
   /** @internal Service-wide invalidation starts active queries and marks retained results stale. */
@@ -165,7 +171,7 @@ export class CustomQueryRef<T> {
   suspensePromise(): Promise<void> {
     this.#assertActive()
     return this.#lifetime.suspensePromise(() => {
-      if (this.#state.status === 'idle') this.#start()
+      if (this.#state.status === 'idle') this.#start('subscription')
       this.#settle()
     })
   }
@@ -236,6 +242,7 @@ export class CustomQueryRef<T> {
   }
 
   inspect(): InspectedQuery {
+    const stats = this.#stats
     return {
       queryId: this.#key,
       generation: 1,
@@ -267,10 +274,11 @@ export class CustomQueryRef<T> {
       subscriberCount: [...this.#lifetime.owners.values()].filter(
         owner => owner.source === 'subscriber',
       ).length,
-      fetchCount: this.#fetchCount,
-      errorCount: this.#errorCount,
-      ...(this.#lastDurationMs === undefined ? {} : { lastDurationMs: this.#lastDurationMs }),
-      totalDurationMs: this.#totalDurationMs,
+      fetchCount: stats?.fetchCount ?? 0,
+      errorCount: stats?.errorCount ?? 0,
+      ...(stats?.lastDurationMs === undefined ? {} : { lastDurationMs: stats.lastDurationMs }),
+      totalDurationMs: stats?.totalDurationMs ?? 0,
+      ...(stats && stats.history.length > 0 ? { fetchHistory: stats.history.slice() } : {}),
     }
   }
 
@@ -288,7 +296,7 @@ export class CustomQueryRef<T> {
     if (this.#disposed) throw new Error('figbird: custom query reference has been released')
   }
 
-  #start(): void {
+  #start(reason: Exclude<FetchReason, 'retry'>): void {
     if (this.#pending) return
     this.#host.onActive()
     this.#lifetime.clearFailedReadRetry()
@@ -305,42 +313,34 @@ export class CustomQueryRef<T> {
         ? { ...this.#state, error: null, isFetching: true }
         : { status: 'loading', data: null, error: null, isFetching: true }
     this.#notify()
-    void this.#attempt(0)
+    void this.#attempt(0, reason)
   }
 
-  async #attempt(attempt: number): Promise<void> {
+  async #attempt(attempt: number, reason: FetchReason): Promise<void> {
     const startedAt = this.#host.clock.now()
-    this.#fetchCount++
+    const fetchId = this.#host.nextFetchId()
     try {
       const data = await this.#host.fetch()
       if (this.#disposed) return
-      this.#recordDuration(startedAt)
+      this.#recordStat(fetchId, startedAt, true, reason)
       this.#fetchedAt = this.#host.clock.now()
       const stableData =
         this.#state.status === 'success' && sameValue(this.#state.data, data)
           ? this.#state.data
           : data
-      this.#state = { status: 'success', data: stableData, error: null, isFetching: false }
+      this.#finish({ status: 'success', data: stableData, error: null, isFetching: false })
     } catch (value) {
       if (this.#disposed) return
-      this.#recordDuration(startedAt)
-      this.#errorCount++
+      this.#recordStat(fetchId, startedAt, false, reason)
       const error = normalizeError(value)
       if (
-        this.#host.retry !== false &&
-        attempt < this.#host.retry &&
+        this.#retry !== false &&
+        attempt < this.#retry &&
         this.#host.isRetryable(error) &&
         (this.#lifetime.owned || this.#lifetime.awaited)
       ) {
         const next = attempt + 1
-        const configured = this.#host.retryDelay
-        const delay =
-          configured === undefined
-            ? defaultRetryDelay(next)
-            : resolveRetryDelay(
-                () => (typeof configured === 'function' ? configured(next, error) : configured),
-                defaultRetryDelay(next),
-              )
+        const delay = computeRetryDelay(this.#host.retryDelay, next, error)
         this.#retryTimer = this.#host.clock.setTimeout(() => {
           this.#retryTimer = null
           if (this.#disposed) return
@@ -348,43 +348,36 @@ export class CustomQueryRef<T> {
             if (this.#refetchRequested) {
               this.#refetchRequested = false
               this.#invalidated = false
-              void this.#attempt(0)
+              void this.#attempt(0, 'follow-up')
               return
             }
-            this.#state =
-              this.#state.status === 'success'
-                ? { ...this.#state, error, isFetching: false }
-                : { status: 'error', data: null, error, isFetching: false }
-            this.#pending = false
-            this.#refetchRequested = false
-            this.#settle()
-            this.#notify()
-            if (this.#state.status === 'error') {
-              if (this.#lifetime.leased) this.#host.onSettled()
-              else this.#host.onAbandoned()
-            } else if (this.#adopted) {
-              this.#host.onIdle()
-            } else {
-              this.#host.onSettled()
-            }
+            this.#finish(this.#errorState(error), false)
             return
           }
-          void this.#attempt(next)
+          void this.#attempt(next, 'retry')
         }, delay)
         this.#host.onChange()
         return
       }
-      this.#state =
-        this.#state.status === 'success'
-          ? { ...this.#state, error, isFetching: false }
-          : { status: 'error', data: null, error, isFetching: false }
+      this.#finish(this.#errorState(error))
     }
+  }
+
+  #errorState(error: Error): RelationalQueryState<T> {
+    return this.#state.status === 'success'
+      ? { ...this.#state, error, isFetching: false }
+      : { status: 'error', data: null, error, isFetching: false }
+  }
+
+  #finish(nextState: RelationalQueryState<T>, allowFollowup = true): void {
+    this.#state = nextState
     this.#pending = false
-    if (this.#refetchRequested) {
+    if (allowFollowup && this.#refetchRequested) {
       this.#refetchRequested = false
-      this.#start()
+      this.#start('follow-up')
       return
     }
+    this.#refetchRequested = false
     this.#settle()
     this.#notify()
     if (!this.#lifetime.owned) {
@@ -401,9 +394,14 @@ export class CustomQueryRef<T> {
     }
   }
 
-  #recordDuration(startedAt: number): void {
-    this.#lastDurationMs = this.#host.clock.now() - startedAt
-    this.#totalDurationMs += this.#lastDurationMs
+  #recordStat(fetchId: number, startedAt: number, ok: boolean, reason: FetchReason): void {
+    this.#stats = appendQueryFetchStat(this.#stats, {
+      fetchId,
+      startedAt,
+      durationMs: this.#host.clock.now() - startedAt,
+      ok,
+      reason,
+    })
   }
 
   #settle(): void {

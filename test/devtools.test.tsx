@@ -1935,3 +1935,43 @@ it('extension bridge refreshes cache snapshot after idle GC eviction without cac
   const afterGc = read(loaded.version)
   t.deepEqual(afterGc.read?.cache, [])
 })
+
+it('custom queries record fetchHistory and surface read:error details in DevTools', async t => {
+  const customSchema = createSchema({
+    services: {
+      jobs: service<{ item: { id: number } }>().queries({
+        getCheck: query<(id: number) => Promise<{ progress: number }>>(),
+      }),
+    },
+  })
+  const { figbird, adapter } = createTestApp(customSchema, { jobs: { data: {} } })
+  t.teardown(() => figbird.dispose())
+  let fail = false
+  adapter.call = async () => {
+    if (fail) throw new Error('custom check exploded')
+    return { progress: 42 }
+  }
+
+  const collector = createCollector(figbird)
+  collector.start()
+  t.teardown(() => collector.stop())
+
+  const ref = figbird.query(figbird.q.jobs.getCheck(1))
+  const release = ref.subscribe(() => {})
+  t.teardown(release)
+  await ref.suspensePromise()
+  await sleep(10)
+
+  const afterSuccess = figbird.inspect().find(q => q.custom && q.method === 'getCheck')
+  t.is(afterSuccess?.fetchHistory?.length, 1)
+  t.true(afterSuccess?.fetchHistory?.[0]?.ok)
+
+  fail = true
+  ref.refetch()
+  await sleep(20)
+
+  const record = collector.getSnapshot().queries.find(q => q.custom && q.method === 'getCheck')
+  t.is(record?.fetchHistory?.length, 2)
+  t.false(record?.fetchHistory?.[1]?.ok)
+  t.is(record?.lastError?.message, 'custom check exploded')
+})

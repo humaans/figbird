@@ -773,7 +773,10 @@ class FigbirdCollector implements Collector {
           ...(capturedEvent.queryId === undefined ? {} : { queryId: capturedEvent.queryId }),
           serviceName: capturedEvent.serviceName,
           method: capturedEvent.method,
-          startAt: capturedEvent.kind === 'read:start' ? at : at - capturedEvent.durationMs,
+          startAt:
+            capturedEvent.kind === 'read:start'
+              ? at
+              : Math.max(at - capturedEvent.durationMs, this.#timelineStartedAt),
         }
         this.#reads.set(
           capturedEvent.readId,
@@ -781,13 +784,36 @@ class FigbirdCollector implements Collector {
             ? base
             : {
                 ...base,
-                endAt: at,
+                endAt: Math.max(base.startAt, at),
                 durationMs: capturedEvent.durationMs,
                 ...(capturedEvent.kind === 'read:error'
                   ? { error: capturedEvent.error.message }
                   : {}),
               },
         )
+        if (capturedEvent.kind === 'read:error' && capturedEvent.queryId !== undefined) {
+          if (!this.#queries.has(capturedEvent.queryId)) this.#refreshQueries()
+          const record = this.#queries.get(capturedEvent.queryId)
+          if (record) {
+            const capturedErrorDetails = this.#captureValue(errorDetails(capturedEvent.error))
+            record.metrics.lastError = {
+              message: errorMessage(capturedEvent.error),
+              at,
+              generation: record.lastKnown.generation,
+              ...(capturedErrorDetails === undefined
+                ? {}
+                : { details: retainedValue(capturedErrorDetails) }),
+            }
+            if (capturedErrorDetails !== undefined) {
+              this.#retainQueryError(
+                capturedEvent.queryId,
+                record.metrics,
+                capturedErrorDetails,
+                at,
+              )
+            }
+          }
+        }
         break
       }
       case 'fetch:start':
