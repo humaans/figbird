@@ -2064,3 +2064,56 @@ it('remote collector retains event-only custom read:error and does not double-co
   t.is(counted?.errorCount, 1)
   t.is(counted?.lastError?.message, 'already counted')
 })
+
+it('remote collector counts a custom read:error for a query last seen loading', t => {
+  const now = Date.now()
+  const loading = (queryId: string) => ({
+    queryId,
+    generation: 1,
+    serviceName: 'jobs',
+    method: 'getCheck',
+    custom: true,
+    query: { args: [1] },
+    classification: 'custom' as const,
+    classificationReasons: [{ code: 'custom-method' as const }],
+    realtimeStrategy: 'manual' as const,
+    status: 'loading' as const,
+    isFetching: true,
+    itemCount: 0,
+    fetchedAt: undefined,
+    subscriberCount: 0,
+    fetchCount: 0,
+    errorCount: 0,
+    totalDurationMs: 0,
+  })
+  const failed = (queryId: string, readId: number) => ({
+    kind: 'read:error' as const,
+    readId,
+    queryId,
+    serviceName: 'jobs',
+    method: 'getCheck',
+    durationMs: 12,
+    error: new Error('failed while loading'),
+    timestamp: now,
+  })
+  const find = (remote: ReturnType<typeof createRemoteCollector>, queryId: string) =>
+    remote.getSnapshot().queries.find(q => q.queryId === queryId)
+
+  // The failed query was dropped before the frame's queries were read.
+  const dropped = createRemoteCollector()
+  dropped.ingest({ queries: [loading('cq/dropped')], events: [] })
+  t.is(find(dropped, 'cq/dropped')?.status, 'loading')
+  dropped.ingest({ queries: [], events: [failed('cq/dropped', 1)] })
+  t.is(find(dropped, 'cq/dropped')?.fetchCount, 1)
+  t.is(find(dropped, 'cq/dropped')?.errorCount, 1)
+  t.is(find(dropped, 'cq/dropped')?.status, 'error')
+
+  // The frame brought the event without any queries.
+  const eventOnly = createRemoteCollector()
+  eventOnly.ingest({ queries: [loading('cq/event-only')], events: [] })
+  t.is(find(eventOnly, 'cq/event-only')?.status, 'loading')
+  eventOnly.ingest({ events: [failed('cq/event-only', 1)] })
+  t.is(find(eventOnly, 'cq/event-only')?.fetchCount, 1)
+  t.is(find(eventOnly, 'cq/event-only')?.errorCount, 1)
+  t.is(find(eventOnly, 'cq/event-only')?.status, 'error')
+})

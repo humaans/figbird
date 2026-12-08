@@ -616,7 +616,9 @@ class FigbirdCollector implements Collector {
     if (frame.cache) this.#remoteCache = frame.cache
     if (frame.relational) this.#remoteRelational = frame.relational
     if (frame.queries || frame.cache || frame.relational) this.#sourceStateDirty = true
-    for (const event of frame.events) this.#recordEvent(event, false)
+    // A frame's queries are read after its events happened, so they already count them.
+    const frameQueryIds = new Set(frame.queries?.map(query => query.queryId))
+    for (const event of frame.events) this.#recordEvent(event, false, frameQueryIds)
     if (frame.events.length > 0) this.#trimTimeline()
     this.#scheduleNotify()
   }
@@ -748,7 +750,7 @@ class FigbirdCollector implements Collector {
     }
   }
 
-  #recordEvent(event: FigbirdEvent, trim = true): void {
+  #recordEvent(event: FigbirdEvent, trim = true, frameQueryIds?: ReadonlySet<string>): void {
     const wallAt = event.timestamp ?? Date.now()
     const at = wallAt + this.#wallClockOffset
     const capturedEvent = this.#captureEvent(event)
@@ -821,13 +823,15 @@ class FigbirdCollector implements Collector {
             this.#queries.set(capturedEvent.queryId, record)
           }
           record.lastObservedAt = at
+          // A query in the same remote frame carries its state and counts from
+          // CustomQueryRef.inspect(). Otherwise this event is all there is: the query
+          // was dropped when it failed, or the frame brought no queries.
+          const carriedByFrame = frameQueryIds?.has(capturedEvent.queryId) ?? false
           if (record.lastKnown.status === 'loading') {
             record.lastKnown = { ...record.lastKnown, status: 'error', isFetching: false }
+            if (record.current !== null && !carriedByFrame) record.current = record.lastKnown
           }
-          // In remote mode, a record present in frame.queries (current !== null) already
-          // carries counts from CustomQueryRef.inspect(). Increment only when the query is
-          // absent from frame.queries (current === null) or in local collector mode.
-          if (record.current === null || this.#figbird !== null) {
+          if (!carriedByFrame) {
             record.metrics.fetchCount += 1
             record.metrics.errorCount += 1
             record.metrics.totalDurationMs += capturedEvent.durationMs
