@@ -832,11 +832,6 @@ export class QueryStore<
 
   #nextReadId = 1
 
-  /** Allocate a unique fetch id shared across store fetches and custom reads. */
-  nextFetchId(): number {
-    return this.#telemetry.nextFetchId()
-  }
-
   /** Custom reads share adapter dispatch with custom writes, never their lifecycle. */
   async read(
     serviceName: string,

@@ -19,7 +19,6 @@ interface CustomQueryHost<T> {
   clock: Clock
   boundaryFailures: BoundaryFailures
   assertActive(): void
-  nextFetchId(): number
   fetch(): Promise<T>
   isRetryable(error: Error): boolean
   retry: number | false
@@ -52,6 +51,7 @@ export class CustomQueryRef<T> {
   #retryTimer: ClockTimer | null = null
   #fetchedAt: number | undefined
   #stats: QueryFetchStats | undefined
+  #nextFetchId = 1
   #name: string | undefined
 
   constructor(
@@ -318,7 +318,7 @@ export class CustomQueryRef<T> {
 
   async #attempt(attempt: number, reason: FetchReason): Promise<void> {
     const startedAt = this.#host.clock.now()
-    const fetchId = this.#host.nextFetchId()
+    const fetchId = this.#nextFetchId++
     let data: T
     try {
       data = await this.#host.fetch()
