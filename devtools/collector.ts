@@ -794,7 +794,6 @@ class FigbirdCollector implements Collector {
         if (capturedEvent.kind === 'read:error' && capturedEvent.queryId !== undefined) {
           if (!this.#queries.has(capturedEvent.queryId)) this.#refreshQueries()
           let record = this.#queries.get(capturedEvent.queryId)
-          const createdPlaceholder = !record
           if (!record) {
             const placeholder: CapturedQueryState = {
               queryId: capturedEvent.queryId,
@@ -825,10 +824,10 @@ class FigbirdCollector implements Collector {
           if (record.lastKnown.status === 'loading') {
             record.lastKnown = { ...record.lastKnown, status: 'error', isFetching: false }
           }
-          // In remote mode, a record refreshed from frame.queries already carries the
-          // error counts from CustomQueryRef.inspect(). Only increment for placeholders
-          // or local collectors (where read:error fires before CustomQueryRef stats).
-          if (createdPlaceholder || this.#figbird !== null) {
+          // In remote mode, a record present in frame.queries (current !== null) already
+          // carries counts from CustomQueryRef.inspect(). Increment only when the query is
+          // absent from frame.queries (current === null) or in local collector mode.
+          if (record.current === null || this.#figbird !== null) {
             record.metrics.fetchCount += 1
             record.metrics.errorCount += 1
             record.metrics.totalDurationMs += capturedEvent.durationMs

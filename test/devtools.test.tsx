@@ -2002,6 +2002,26 @@ it('remote collector retains event-only custom read:error and does not double-co
   t.is(eventOnly?.errorCount, 1)
   t.is(eventOnly?.lastError?.message, 'event-only failure')
 
+  // A second event-only read:error for the same absent query must increment counts to 2.
+  remote.ingest({
+    events: [
+      {
+        kind: 'read:error',
+        readId: 2,
+        queryId: 'cq/event-only',
+        serviceName: 'jobs',
+        method: 'getCheck',
+        durationMs: 14,
+        error: new Error('event-only failure 2'),
+        timestamp: now + 1,
+      },
+    ],
+  })
+  const eventOnlySecond = remote.getSnapshot().queries.find(q => q.queryId === 'cq/event-only')
+  t.is(eventOnlySecond?.fetchCount, 2)
+  t.is(eventOnlySecond?.errorCount, 2)
+  t.is(eventOnlySecond?.lastError?.message, 'event-only failure 2')
+
   // 2) Frame carrying both frame.queries (already counting the error) and read:error must not double-count.
   remote.ingest({
     queries: [
