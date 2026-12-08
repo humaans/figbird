@@ -1,7 +1,9 @@
+import type { PageCursor } from '../adapters/adapter.js'
 import type { PageContinuation } from '../adapters/queryPage.js'
-import { buildCursorPageDescriptor, buildOffsetPageDescriptor, CursorChain } from './pageChain.js'
+import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
 import type { RelationalRootOverride } from './relationalQuery.js'
+import { sameValue } from './valueEquality.js'
 
 export interface PagerRange {
   start: number
@@ -183,6 +185,179 @@ export class OffsetWindowPager implements WindowPager {
   // keeps the preloaded and retained row counts rather than shrinking them.
   #pagesPerConfiguredPage(): number {
     return Math.ceil(this.#config.pageSize / this.#pageSize)
+  }
+}
+
+const EMPTY_CURSOR_PAGE_ERROR = 'Native window page reported hasMore without returning rows'
+
+interface RootChainSignature {
+  rowCount: number
+  continuation: PageContinuation
+  total: number | undefined
+  ids?: ReadonlyArray<string | number | undefined>
+}
+
+/**
+ * Pure cursor-checkpoint topology tracker.
+ *
+ * Tracks absolute-index cursor checkpoints, root-chain stability (ordering-stable vs
+ * opaque cursors), terminal/server totals, empty-page protocol violations, and descendant
+ * retirements when checkpoints shift.
+ */
+export class CursorChain {
+  readonly #cursorStability: 'ordering' | undefined
+  #generation = 0
+  #cursorAt = new Map<number, PageCursor | undefined>([[0, undefined]])
+  #terminalIndex: number | undefined
+  #serverTotal: number | undefined
+  #rootChain: RootChainSignature | undefined
+
+  constructor(cursorStability: 'ordering' | undefined) {
+    this.#cursorStability = cursorStability
+  }
+
+  /** Monotonic counter incremented whenever checkpoints after a page are invalidated. */
+  get generation(): number {
+    return this.#generation
+  }
+
+  get terminalIndex(): number | undefined {
+    return this.#terminalIndex
+  }
+
+  cursorAt(start: number): PageCursor | undefined {
+    return this.#cursorAt.get(start)
+  }
+
+  hasCheckpoint(start: number): boolean {
+    return this.#cursorAt.has(start)
+  }
+
+  nearestCheckpoint(index: number): number {
+    let nearest = 0
+    for (const checkpoint of this.#cursorAt.keys()) {
+      if (checkpoint <= index && checkpoint > nearest) nearest = checkpoint
+    }
+    return nearest
+  }
+
+  recordPage(page: PagerPageSuccess, existingStarts: Iterable<number>): PagerSuccessEffect {
+    let updateTotal = false
+    let total: number | undefined
+    const retire: number[] = []
+    const setTotal = (next: number | undefined) => {
+      updateTotal = true
+      total = next
+    }
+    const resetAfter = (start: number) => {
+      let invalidated = start === 0
+      for (const existingStart of existingStarts) {
+        if (existingStart > start) {
+          retire.push(existingStart)
+          invalidated = true
+        }
+      }
+      for (const checkpoint of Array.from(this.#cursorAt.keys())) {
+        if (checkpoint > start) {
+          this.#cursorAt.delete(checkpoint)
+          invalidated = true
+        }
+      }
+      if (start === 0) {
+        this.#serverTotal = undefined
+        this.#terminalIndex = undefined
+        setTotal(undefined)
+      } else if (this.#terminalIndex !== undefined && this.#terminalIndex > start) {
+        this.#terminalIndex = this.#serverTotal
+        if (this.#serverTotal === undefined) setTotal(undefined)
+      }
+      if (invalidated) this.#generation += 1
+    }
+
+    if (page.start === 0) {
+      // Later pages hang off page zero's end cursor, and their absolute starts off
+      // its row count and the total; a value-only change to its rows keeps them.
+      // Only an `ordering` cursor promises to stay valid while those hold. Any other
+      // cursor is opaque — a position-encoded one repeats when a row moves out of
+      // page zero — so its row ids must match too.
+      const chain: RootChainSignature = {
+        rowCount: page.rowCount,
+        continuation: page.continuation,
+        total: page.total,
+        ...(this.#cursorStability === 'ordering' ? {} : { ids: page.ids }),
+      }
+      if (this.#rootChain !== undefined && !sameValue(this.#rootChain, chain)) {
+        resetAfter(0)
+      }
+      this.#rootChain = chain
+    }
+    if (page.total !== undefined) {
+      this.#serverTotal = page.total
+      setTotal(page.total)
+      this.#terminalIndex = page.total
+    }
+    if (page.continuation.kind === 'done') {
+      if (page.start > 0) resetAfter(page.start)
+      this.#terminalIndex = page.start + page.rowCount
+      if (this.#serverTotal === undefined) {
+        setTotal(this.#terminalIndex)
+      }
+      return {
+        ...(updateTotal ? { updateTotal: true, total } : {}),
+        ...(retire.length > 0 ? { retire } : {}),
+      }
+    }
+    if (page.rowCount === 0) {
+      return {
+        ...(updateTotal ? { updateTotal: true, total } : {}),
+        ...(retire.length > 0 ? { retire } : {}),
+        fail: new Error(EMPTY_CURSOR_PAGE_ERROR),
+      }
+    }
+    if (page.continuation.kind === 'cursor') {
+      const nextStart = page.start + page.rowCount
+      // If this page previously terminated the list (no server total), growing into a
+      // cursor lifts the stale terminal cap so paging can continue past it.
+      if (
+        this.#terminalIndex !== undefined &&
+        this.#serverTotal === undefined &&
+        nextStart >= this.#terminalIndex
+      ) {
+        this.#terminalIndex = undefined
+        setTotal(undefined)
+      }
+      if (page.start > 0) {
+        let nextCheckpoint: number | undefined
+        for (const checkpoint of this.#cursorAt.keys()) {
+          if (
+            checkpoint > page.start &&
+            (nextCheckpoint === undefined || checkpoint < nextCheckpoint)
+          ) {
+            nextCheckpoint = checkpoint
+          }
+        }
+        if (
+          nextCheckpoint !== undefined &&
+          (nextCheckpoint !== nextStart ||
+            !sameValue(this.#cursorAt.get(nextCheckpoint), page.continuation.cursor))
+        ) {
+          resetAfter(page.start)
+        }
+      }
+      this.#cursorAt.set(nextStart, page.continuation.cursor)
+    }
+    return {
+      ...(updateTotal ? { updateTotal: true, total } : {}),
+      ...(retire.length > 0 ? { retire } : {}),
+    }
+  }
+
+  reset(): void {
+    this.#generation += 1
+    this.#cursorAt = new Map([[0, undefined]])
+    this.#terminalIndex = undefined
+    this.#serverTotal = undefined
+    this.#rootChain = undefined
   }
 }
 

@@ -695,3 +695,49 @@ test('offset paginate: loadMore after refetch preserves SWR cached rows while re
   t.false(settled.pagination?.isLoadingMore)
   t.is(settled.data?.find(issue => issue.id === 4)?.title, 'Issue 4 updated')
 })
+
+test('offset paginate: loadMore onto a page request already in flight uses its response', async t => {
+  const { figbird, issuesService } = createPaginateApp({ totalIssues: 6 })
+  t.teardown(() => figbird.dispose())
+
+  let releasePage1 = () => {}
+  let page1Requests = 0
+  const originalFind = issuesService.find.bind(issuesService)
+  issuesService.find = async (params?: Record<string, unknown>) => {
+    const query = (params?.query ?? {}) as Record<string, unknown>
+    if (query.$skip === 3) {
+      page1Requests++
+      if (page1Requests === 1) {
+        await new Promise<void>(resolve => {
+          releasePage1 = resolve
+        })
+      }
+    }
+    return originalFind(params)
+  }
+
+  const ref = figbird.query(figbird.q.issues.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}, { staleTime: Infinity }))
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Start page 1, then drop it with a refetch while its request is still held.
+  ref.loadMore()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  ref.refetch()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.deepEqual(
+    ref.getSnapshot().data?.map(issue => issue.id),
+    [1, 2, 3],
+  )
+
+  // Re-attaching page 1 joins the held request: an offset page is addressed by position
+  // alone, so its response is that page and needs no second fetch.
+  ref.loadMore()
+  releasePage1()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.deepEqual(
+    ref.getSnapshot().data?.map(issue => issue.id),
+    [1, 2, 3, 4, 5, 6],
+  )
+  t.is(page1Requests, 1)
+})

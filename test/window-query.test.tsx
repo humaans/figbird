@@ -14,7 +14,8 @@ import {
   type WindowQueryState,
   type WindowRange,
 } from '../lib/index.js'
-import { CursorChain, PageChainSlot } from '../lib/core/pageChain.js'
+import { PageChainSlot } from '../lib/core/pageChain.js'
+import { CursorChain } from '../lib/core/windowQueryPager.js'
 import type { QueryLifecycleConfig } from '../lib/core/queryIdentity.js'
 import type { QueryConfig } from '../lib/core/queryTypes.js'
 import { RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease.js'
@@ -1726,99 +1727,81 @@ test('window query: cursor chain rebuild revalidates a warm root page whose rela
   read.unsubscribe()
 })
 
-test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalidating -> fresh', t => {
-  const slot = new PageChainSlot({ epoch: 2, inFlightBeforeAttach: true })
+test('page chain slot transitions awaiting-stale-flight -> revalidating -> fresh', t => {
+  const slot = new PageChainSlot({ inFlightBeforeAttach: true })
   t.is(slot.phase, 'awaiting-stale-flight')
   t.true(slot.isPending)
 
-  // Stale epoch callbacks are structurally ignored.
-  t.deepEqual(slot.observe({ isFetching: false, error: null }, { currentEpoch: 3 }), {
-    kind: 'ignore',
-  })
-  t.is(slot.phase, 'awaiting-stale-flight')
-
   // While the pre-existing request is still fetching, ignore updates.
-  t.deepEqual(slot.observe({ isFetching: true, error: null }, { currentEpoch: 2 }), {
+  t.deepEqual(slot.observe({ isFetching: true, error: null }), {
     kind: 'ignore',
   })
 
   // Once the stale in-flight request settles, ask caller to refetch and enter revalidating.
-  t.deepEqual(
-    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 5 }),
-    { kind: 'refetch' },
-  )
+  t.deepEqual(slot.observe({ isFetching: false, error: null }, { currentRevision: 5 }), {
+    kind: 'refetch',
+  })
   t.is(slot.phase, 'revalidating')
   t.true(slot.isPending)
 
   // Settled stale state (success or prior error) before the refetch starts must be ignored.
-  t.deepEqual(
-    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 5 }),
-    { kind: 'ignore' },
-  )
+  t.deepEqual(slot.observe({ isFetching: false, error: null }, { currentRevision: 5 }), {
+    kind: 'ignore',
+  })
   t.deepEqual(
     slot.observe(
       { isFetching: false, error: new Error('prior stale error') },
-      { currentEpoch: 2, currentRevision: 5 },
+      { currentRevision: 5 },
     ),
     { kind: 'ignore' },
   )
   t.is(slot.phase, 'revalidating')
 
   // Ignore updates while the epoch's own refetch is in flight.
-  t.deepEqual(
-    slot.observe({ isFetching: true, error: null }, { currentEpoch: 2, currentRevision: 5 }),
-    { kind: 'ignore' },
-  )
+  t.deepEqual(slot.observe({ isFetching: true, error: null }, { currentRevision: 5 }), {
+    kind: 'ignore',
+  })
 
   // A discarded fetch (isFetching=false without advancing revision) stays revalidating.
-  t.deepEqual(
-    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 5 }),
-    { kind: 'ignore' },
-  )
+  t.deepEqual(slot.observe({ isFetching: false, error: null }, { currentRevision: 5 }), {
+    kind: 'ignore',
+  })
   t.is(slot.phase, 'revalidating')
 
   // When the revalidation fails, move to 'failed' so stale rows stay hidden on later notifications.
   const err = new Error('revalidation failed')
-  t.deepEqual(
-    slot.observe({ isFetching: false, error: err }, { currentEpoch: 2, currentRevision: 5 }),
-    {
-      kind: 'revalidation-failed',
-      error: err,
-    },
-  )
+  t.deepEqual(slot.observe({ isFetching: false, error: err }, { currentRevision: 5 }), {
+    kind: 'revalidation-failed',
+    error: err,
+  })
   t.is(slot.phase, 'failed')
   t.false(slot.isPending)
 
   // Subsequent notifications on the stale success payload must keep returning 'ignore'.
-  t.deepEqual(
-    slot.observe({ isFetching: false, error: err }, { currentEpoch: 2, currentRevision: 5 }),
-    { kind: 'ignore' },
-  )
+  t.deepEqual(slot.observe({ isFetching: false, error: err }, { currentRevision: 5 }), {
+    kind: 'ignore',
+  })
   t.is(slot.phase, 'failed')
 
   // Starting a retry fetch from 'failed' transitions back to 'revalidating'.
-  t.deepEqual(
-    slot.observe({ isFetching: true, error: err }, { currentEpoch: 2, currentRevision: 5 }),
-    { kind: 'ignore' },
-  )
+  t.deepEqual(slot.observe({ isFetching: true, error: err }, { currentRevision: 5 }), {
+    kind: 'ignore',
+  })
   t.is(slot.phase, 'revalidating')
-  t.deepEqual(
-    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 6 }),
-    { kind: 'ready' },
-  )
+  t.deepEqual(slot.observe({ isFetching: false, error: null }, { currentRevision: 6 }), {
+    kind: 'ready',
+  })
   t.is(slot.phase, 'fresh')
 
   // markRevalidating supports retrying a protocol/revalidation error once a newer fetch commits.
   slot.markRevalidating(6)
   t.is(slot.phase, 'revalidating')
-  t.deepEqual(
-    slot.observe({ isFetching: true, error: null }, { currentEpoch: 2, currentRevision: 6 }),
-    { kind: 'ignore' },
-  )
-  t.deepEqual(
-    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 7 }),
-    { kind: 'ready' },
-  )
+  t.deepEqual(slot.observe({ isFetching: true, error: null }, { currentRevision: 6 }), {
+    kind: 'ignore',
+  })
+  t.deepEqual(slot.observe({ isFetching: false, error: null }, { currentRevision: 7 }), {
+    kind: 'ready',
+  })
   t.is(slot.phase, 'fresh')
 })
 
