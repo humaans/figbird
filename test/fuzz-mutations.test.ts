@@ -10,7 +10,7 @@ import {
   type FeathersService,
 } from '../lib/index.js'
 import { flushTasks, TestClock } from './clock.js'
-import { createRng, fuzzSeeds, withFuzzTrace } from './fuzz-prng.js'
+import { createRng, fuzzSeeds, requestedFuzzSeed, withFuzzTrace } from './fuzz-prng.js'
 
 interface Note {
   id: number
@@ -486,7 +486,7 @@ test('fuzz: optimistic mutations, queues, transactions, and out-of-order echoes 
       env.figbird.dispose()
     }
   }
-  if (process.env.FUZZ_SEED === undefined) {
+  if (requestedFuzzSeed() === undefined) {
     t.true(
       totalAtomicRollbacks > 0,
       'mutation fuzzer must exercise mid-transaction rollback and echo staging',

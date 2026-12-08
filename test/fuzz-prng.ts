@@ -31,15 +31,21 @@ export function createRng(seed: number): SeededRng {
   }
 }
 
+/** The single seed `FUZZ_SEED=<int>` asks to replay, or undefined for a full run. */
+export function requestedFuzzSeed(): number | undefined {
+  const raw = process.env.FUZZ_SEED
+  if (raw === undefined || raw.trim() === '') return undefined
+  const seed = Number(raw)
+  if (!Number.isInteger(seed)) {
+    throw new Error(`FUZZ_SEED must be an integer, got ${JSON.stringify(raw)}`)
+  }
+  return seed
+}
+
 /** Return `[start..end]`, or `[seed]` if `FUZZ_SEED=<int>` falls inside `[start..end]`. */
 export function fuzzSeeds(start: number, end: number): number[] {
-  const raw = process.env.FUZZ_SEED
-  if (raw !== undefined && raw.trim() !== '') {
-    const parsed = Number(raw)
-    if (Number.isInteger(parsed)) {
-      return parsed >= start && parsed <= end ? [parsed] : []
-    }
-  }
+  const seed = requestedFuzzSeed()
+  if (seed !== undefined) return seed >= start && seed <= end ? [seed] : []
   return Array.from({ length: end - start + 1 }, (_, i) => start + i)
 }
 

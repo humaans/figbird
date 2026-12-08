@@ -10,7 +10,7 @@ import {
   type FeathersService,
 } from '../lib/index.js'
 import { flushTasks, TestClock } from './clock.js'
-import { createRng, fuzzSeeds, withFuzzTrace } from './fuzz-prng.js'
+import { createRng, fuzzSeeds, requestedFuzzSeed, withFuzzTrace } from './fuzz-prng.js'
 
 interface Item {
   id: number
@@ -337,7 +337,7 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
         }
 
         const snap = ref.getSnapshot()
-        const ctx = trace.join(' -> ')
+        let ctx = trace.join(' -> ')
         t.is(env.pending.length, 0, `pending fetches did not drain: ${ctx}`)
         t.is(snap.status, 'success', `status should settle to success: ${ctx}`)
         t.false(snap.isFetching, `isFetching should settle false: ${ctx}`)
@@ -382,6 +382,7 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
         // Pin loadMore(): whenever unloaded rows remain, loadMore() must append the next page.
         if (ids.length < truth.length) {
           trace.push('verify:loadMore()')
+          ctx = trace.join(' -> ')
           ref.loadMore()
           await env.drainAll()
           const afterMore = ref.getSnapshot()
@@ -416,6 +417,7 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
         const loadedBeforeReconnect = ref.getSnapshot().data?.length ?? 0
         if (loadedBeforeReconnect > pageSize) {
           trace.push('verify:reconnectDepth()')
+          ctx = trace.join(' -> ')
           env.reconnect()
           await env.drainAll()
           const afterReconnect = ref.getSnapshot()
@@ -450,7 +452,7 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
       env.figbird.dispose()
     }
   }
-  if (process.env.FUZZ_SEED === undefined) {
+  if (requestedFuzzSeed() === undefined) {
     t.true(
       verifiedLoadMoreGrowth >= 10,
       `expected loadMore growth oracle to run across multi-page seeds (got ${verifiedLoadMoreGrowth})`,

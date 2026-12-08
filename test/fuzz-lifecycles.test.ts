@@ -11,7 +11,7 @@ import {
 } from '../lib/index.js'
 import { RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease.js'
 import { flushTasks, TestClock } from './clock.js'
-import { createRng, fuzzSeeds, withFuzzTrace } from './fuzz-prng.js'
+import { createRng, fuzzSeeds, requestedFuzzSeed, withFuzzTrace } from './fuzz-prng.js'
 
 interface Job {
   id: number
@@ -404,7 +404,7 @@ test.serial(
       }
     }
 
-    if (process.env.FUZZ_SEED === undefined) {
+    if (requestedFuzzSeed() === undefined) {
       t.true(retryOracleHits.relational > 0, 'relational ErrorBoundary retry oracle must run')
       t.true(retryOracleHits.custom > 0, 'custom ErrorBoundary retry oracle must run')
       t.true(retryOracleHits.window > 0, 'window ErrorBoundary retry oracle must run')
