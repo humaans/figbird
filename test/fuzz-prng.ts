@@ -30,3 +30,26 @@ export function createRng(seed: number): SeededRng {
     pick: items => items[Math.floor(next() * items.length)]!,
   }
 }
+
+/** Return `[start..end]`, or a single seed when `FUZZ_SEED=<int>` is set for quick replay. */
+export function fuzzSeeds(start: number, end: number): number[] {
+  const raw = process.env.FUZZ_SEED
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw)
+    if (Number.isInteger(parsed)) return [parsed]
+  }
+  return Array.from({ length: end - start + 1 }, (_, i) => start + i)
+}
+
+/** Annotate any uncaught failure inside a fuzz seed with its seed and action trace. */
+export async function withFuzzTrace<T>(trace: readonly string[], fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn()
+  } catch (error) {
+    const summary = trace.join(' -> ')
+    if (error instanceof Error && !error.message.includes(summary)) {
+      error.message = `${error.message} [fuzz trace: ${summary}]`
+    }
+    throw error
+  }
+}

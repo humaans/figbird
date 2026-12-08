@@ -10,7 +10,7 @@ import {
   type FeathersService,
 } from '../lib/index.js'
 import { flushTasks, TestClock } from './clock.js'
-import { createRng } from './fuzz-prng.js'
+import { createRng, fuzzSeeds, withFuzzTrace } from './fuzz-prng.js'
 
 interface Item {
   id: number
@@ -40,7 +40,14 @@ function createFuzzPaginationEnv(
     omitTotal = false,
     pageCap,
     gcTime = 60_000,
-  }: { filtered?: boolean; omitTotal?: boolean; pageCap?: number; gcTime?: number } = {},
+    balanceCreates = false,
+  }: {
+    filtered?: boolean
+    omitTotal?: boolean
+    pageCap?: number
+    gcTime?: number
+    balanceCreates?: boolean
+  } = {},
 ) {
   const clock = new TestClock()
   const rows = new Map<number, Item>(initialRows.map(item => [item.id, { ...item }]))
@@ -177,14 +184,14 @@ function createFuzzPaginationEnv(
     nextIdRef: { current: number },
   ): string => {
     const ids = [...rows.keys()]
-    const op = ids.length === 0 ? 0 : rng.int(5)
-    if (op === 0) {
+    const op = ids.length === 0 ? 0 : rng.int(balanceCreates ? 10 : 5)
+    if (balanceCreates ? op <= 2 || (op === 7 && !filtered) : op === 0) {
       const id = nextIdRef.current++
       const item: Item = {
         id,
         rank: rng.int(25),
         title: `created-${id}`,
-        active: filtered ? rng.bool(0.7) : true,
+        active: filtered ? rng.bool(0.75) : true,
         updatedAt: ++rev,
       }
       rows.set(id, item)
@@ -193,21 +200,21 @@ function createFuzzPaginationEnv(
     }
     const id = rng.pick(ids)
     const existing = rows.get(id)!
-    if (op === 1) {
+    if (balanceCreates ? op <= 4 : op === 1) {
       // Value-only patch (same rank, same active)
       const next: Item = { ...existing, title: `v${++rev}`, updatedAt: rev }
       rows.set(id, next)
       emit('patched', next)
       return `patchValue(id=${id})`
     }
-    if (op === 2) {
+    if (balanceCreates ? op <= 6 : op === 2) {
       // Rank change (may reorder across pages)
       const next: Item = { ...existing, rank: rng.int(25), updatedAt: ++rev }
       rows.set(id, next)
       emit('patched', next)
       return `patchRank(id=${id},rank=${next.rank})`
     }
-    if (op === 3 && filtered) {
+    if ((balanceCreates ? op === 7 : op === 3) && filtered) {
       // Toggle filter membership
       const next: Item = { ...existing, active: !existing.active, updatedAt: ++rev }
       rows.set(id, next)
@@ -243,13 +250,14 @@ function createFuzzPaginationEnv(
 
 test('fuzz: .paginate() converges to exact server prefix across offset, opaque cursor, and ordering cursor', async t => {
   const modes: Mode[] = ['offset', 'cursor-opaque', 'cursor-ordering']
-  for (let seed = 1; seed <= 36; seed++) {
+  let verifiedLoadMoreGrowth = 0
+  for (const seed of fuzzSeeds(1, 36)) {
     const rng = createRng(seed)
     const mode = modes[(seed - 1) % modes.length]!
     const filtered = rng.bool(0.5)
     const includeTotal = rng.bool(0.6)
     const pageSize = rng.pick([2, 3])
-    const initialCount = rng.int(9)
+    const initialCount = rng.int(9) + 4
     const initialRows: Item[] = Array.from({ length: initialCount }, (_, i) => ({
       id: i + 1,
       rank: i * 2 + 1,
@@ -258,116 +266,162 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
       updatedAt: 1,
     }))
     const nextIdRef = { current: initialCount + 1 }
-    const env = createFuzzPaginationEnv(mode, initialRows, { filtered })
+    const env = createFuzzPaginationEnv(mode, initialRows, { filtered, balanceCreates: true })
     const trace: string[] = [`seed=${seed} mode=${mode} filtered=${filtered} pageSize=${pageSize}`]
 
     try {
-      const base = filtered ? env.figbird.q.items.where({ active: true }) : env.figbird.q.items
-      const builder = base.orderBy('rank', 'asc').orderBy('id', 'asc').paginate({
-        pageSize,
-        includeTotal,
-      })
-      const ref = env.figbird.query(builder)
-      const unsub = ref.subscribe(() => {})
+      await withFuzzTrace(trace, async () => {
+        const base = filtered ? env.figbird.q.items.where({ active: true }) : env.figbird.q.items
+        const builder = base.orderBy('rank', 'asc').orderBy('id', 'asc').paginate({
+          pageSize,
+          includeTotal,
+        })
+        const ref = env.figbird.query(builder)
+        const unsub = ref.subscribe(() => {})
 
-      const steps = 24
-      for (let step = 0; step < steps; step++) {
-        const action = rng.int(10)
-        if (action <= 2 && env.pending.length > 0) {
-          // Settle a random in-flight request (out-of-order, with occasional transient failures)
-          const idx = rng.int(env.pending.length)
-          const req = env.pending.splice(idx, 1)[0]!
-          if (rng.bool(0.2)) {
-            trace.push(`reject(${req.label})`)
-            req.reject(new Error(`transient-${step}`))
-          } else {
+        const steps = 24
+        for (let step = 0; step < steps; step++) {
+          const action = rng.int(10)
+          if (action <= 2 && env.pending.length > 0) {
+            // Settle a random in-flight request (out-of-order, with occasional transient failures)
+            const idx = rng.int(env.pending.length)
+            const req = env.pending.splice(idx, 1)[0]!
+            if (rng.bool(0.2)) {
+              trace.push(`reject(${req.label})`)
+              req.reject(new Error(`transient-${step}`))
+            } else {
+              trace.push(`resolve(${req.label})`)
+              req.resolve()
+            }
+          } else if (action <= 5) {
+            trace.push(env.mutateServer(rng, nextIdRef))
+          } else if (action === 6) {
+            trace.push('loadMore()')
+            ref.loadMore()
+          } else if (action === 7) {
+            trace.push('refetch()')
+            ref.refetch()
+          } else if (action === 8) {
+            trace.push('reconnect()')
+            env.reconnect()
+          } else if (env.pending.length > 0) {
+            const req = env.pending.shift()!
             trace.push(`resolve(${req.label})`)
             req.resolve()
           }
-        } else if (action <= 5) {
-          trace.push(env.mutateServer(rng, nextIdRef))
-        } else if (action === 6) {
-          trace.push('loadMore()')
-          ref.loadMore()
-        } else if (action === 7) {
-          trace.push('refetch()')
-          ref.refetch()
-        } else if (action === 8) {
-          trace.push('reconnect()')
-          env.reconnect()
-        } else if (env.pending.length > 0) {
-          const req = env.pending.shift()!
-          trace.push(`resolve(${req.label})`)
-          req.resolve()
+          await flushTasks()
         }
-        await flushTasks()
-      }
 
-      await env.drainAll()
-      // Recover from any transient failure injected during the fuzz run:
-      // loadMore() retries failed prefix rebuilds; refetch() recovers cold/background errors.
-      for (let recover = 0; recover < 3; recover++) {
-        const current = ref.getSnapshot()
-        if (current.status === 'error' || current.error !== null) {
-          trace.push('recover:refetch()')
-          ref.refetch()
-          await env.drainAll()
-        } else if (current.pagination?.loadMoreError) {
-          trace.push('recover:loadMore()')
-          ref.loadMore()
-          await env.drainAll()
-        } else {
-          break
+        await env.drainAll()
+        // Recover from any transient failure injected during the fuzz run:
+        // loadMore() retries failed prefix rebuilds; refetch() recovers cold/background errors.
+        for (let recover = 0; recover < 3; recover++) {
+          const current = ref.getSnapshot()
+          if (current.status === 'error' || current.error !== null) {
+            trace.push('recover:refetch()')
+            ref.refetch()
+            await env.drainAll()
+          } else if (current.pagination?.loadMoreError) {
+            trace.push('recover:loadMore()')
+            ref.loadMore()
+            await env.drainAll()
+          } else {
+            break
+          }
         }
-      }
 
-      const snap = ref.getSnapshot()
-      const ctx = trace.join(' -> ')
-      t.is(env.pending.length, 0, `pending fetches did not drain: ${ctx}`)
-      t.is(snap.status, 'success', `status should settle to success: ${ctx}`)
-      t.false(snap.isFetching, `isFetching should settle false: ${ctx}`)
-      t.is(snap.error, null, `error should be null: ${ctx}`)
-      if (snap.status !== 'success') continue
+        const snap = ref.getSnapshot()
+        const ctx = trace.join(' -> ')
+        t.is(env.pending.length, 0, `pending fetches did not drain: ${ctx}`)
+        t.is(snap.status, 'success', `status should settle to success: ${ctx}`)
+        t.false(snap.isFetching, `isFetching should settle false: ${ctx}`)
+        t.is(snap.error, null, `error should be null: ${ctx}`)
+        if (snap.status !== 'success') {
+          unsub()
+          return
+        }
 
-      const truth = env.sortedTruth()
-      const ids = snap.data.map(item => item.id)
-      // Zero duplicate IDs
-      t.is(new Set(ids).size, ids.length, `no duplicate rows: ${ctx}`)
-      if (truth.length > 0) {
-        t.true(ids.length > 0, `loaded prefix must not collapse to empty: ${ctx}`)
-      }
-      // Loaded data must equal exact prefix of sorted server truth
-      const expectedPrefix = truth.slice(0, ids.length)
-      t.deepEqual(
-        snap.data.map(r => ({ id: r.id, rank: r.rank, title: r.title, active: r.active })),
-        expectedPrefix.map(r => ({ id: r.id, rank: r.rank, title: r.title, active: r.active })),
-        `prefix must match server truth: ${ctx}`,
-      )
-      // hasMore and total must match server truth (offset pagination only learns
-      // end-of-list on a partial page, so an exact pageSize multiple keeps hasMore true).
-      if (mode !== 'offset') {
-        t.is(snap.pagination?.hasMore, ids.length < truth.length, `hasMore mismatch: ${ctx}`)
-      } else if (ids.length < truth.length) {
-        t.true(snap.pagination?.hasMore, `offset hasMore should be true with unloaded rows: ${ctx}`)
-      } else if (truth.length % pageSize !== 0) {
-        t.false(
-          snap.pagination?.hasMore,
-          `offset hasMore should be false on partial final page: ${ctx}`,
+        const truth = env.sortedTruth()
+        const ids = snap.data.map(item => item.id)
+        // Zero duplicate IDs
+        t.is(new Set(ids).size, ids.length, `no duplicate rows: ${ctx}`)
+        if (truth.length > 0) {
+          t.true(ids.length > 0, `loaded prefix must not collapse to empty: ${ctx}`)
+        }
+        // Loaded data must equal exact prefix of sorted server truth
+        const expectedPrefix = truth.slice(0, ids.length)
+        t.deepEqual(
+          snap.data.map(r => ({ id: r.id, rank: r.rank, title: r.title, active: r.active })),
+          expectedPrefix.map(r => ({ id: r.id, rank: r.rank, title: r.title, active: r.active })),
+          `prefix must match server truth: ${ctx}`,
         )
-      }
-      if (includeTotal) {
-        t.is(snap.pagination?.total, truth.length, `total mismatch: ${ctx}`)
-      }
-      unsub()
+        // hasMore and total must match server truth (offset pagination only learns
+        // end-of-list on a partial page, so an exact pageSize multiple keeps hasMore true).
+        if (mode !== 'offset') {
+          t.is(snap.pagination?.hasMore, ids.length < truth.length, `hasMore mismatch: ${ctx}`)
+        } else if (ids.length < truth.length) {
+          t.true(
+            snap.pagination?.hasMore,
+            `offset hasMore should be true with unloaded rows: ${ctx}`,
+          )
+        } else if (truth.length % pageSize !== 0) {
+          t.false(
+            snap.pagination?.hasMore,
+            `offset hasMore should be false on partial final page: ${ctx}`,
+          )
+        }
+        if (includeTotal) {
+          t.is(snap.pagination?.total, truth.length, `total mismatch: ${ctx}`)
+        }
+        // Pin loadMore(): whenever unloaded rows remain, loadMore() must append the next page.
+        if (ids.length < truth.length) {
+          trace.push('verify:loadMore()')
+          ref.loadMore()
+          await env.drainAll()
+          const afterMore = ref.getSnapshot()
+          t.is(afterMore.status, 'success', `loadMore status mismatch: ${ctx}`)
+          if (afterMore.status === 'success') {
+            const expectedNextLen = Math.min(truth.length, ids.length + pageSize)
+            t.is(
+              afterMore.data.length,
+              expectedNextLen,
+              `loadMore must advance prefix by next page: ${ctx}`,
+            )
+            t.deepEqual(
+              afterMore.data.map(r => ({
+                id: r.id,
+                rank: r.rank,
+                title: r.title,
+                active: r.active,
+              })),
+              truth.slice(0, expectedNextLen).map(r => ({
+                id: r.id,
+                rank: r.rank,
+                title: r.title,
+                active: r.active,
+              })),
+              `loadMore prefix must match server truth: ${ctx}`,
+            )
+            verifiedLoadMoreGrowth += 1
+          }
+        }
+        unsub()
+      })
     } finally {
       env.figbird.dispose()
     }
+  }
+  if (process.env.FUZZ_SEED === undefined) {
+    t.true(
+      verifiedLoadMoreGrowth >= 10,
+      `expected loadMore growth oracle to run across multi-page seeds (got ${verifiedLoadMoreGrowth})`,
+    )
   }
 })
 
 test('fuzz: window() converges to exact visible server slice across offset and cursor scrolls', async t => {
   const modes: Mode[] = ['offset', 'cursor-opaque', 'cursor-ordering']
-  for (let seed = 101; seed <= 130; seed++) {
+  for (const seed of fuzzSeeds(101, 130)) {
     const rng = createRng(seed)
     const mode = modes[(seed - 101) % modes.length]!
     const filtered = rng.bool(0.4)
@@ -394,89 +448,96 @@ test('fuzz: window() converges to exact visible server slice across offset and c
     ]
 
     try {
-      const base = filtered ? env.figbird.q.items.where({ active: true }) : env.figbird.q.items
-      const ref = env.figbird.window(base.orderBy('rank', 'asc').orderBy('id', 'asc'), {
-        pageSize,
-        preloadPages: rng.pick([0, 1]),
-        maxPages: rng.pick([3, 4]),
-      })
+      await withFuzzTrace(trace, async () => {
+        const base = filtered ? env.figbird.q.items.where({ active: true }) : env.figbird.q.items
+        const ref = env.figbird.window(base.orderBy('rank', 'asc').orderBy('id', 'asc'), {
+          pageSize,
+          preloadPages: rng.pick([0, 1]),
+          maxPages: rng.pick([3, 4]),
+        })
 
-      let range = { start: 0, end: pageSize }
-      let unsub = ref.subscribe(() => {}, { range })
+        let range = { start: 0, end: pageSize }
+        let unsub = ref.subscribe(() => {}, { range })
 
-      const steps = 24
-      for (let step = 0; step < steps; step++) {
-        const action = rng.int(10)
-        if (action <= 2 && env.pending.length > 0) {
-          const idx = rng.int(env.pending.length)
-          const req = env.pending.splice(idx, 1)[0]!
-          if (rng.bool(0.2)) {
-            trace.push(`reject(${req.label})`)
-            req.reject(new Error(`transient-${step}`))
-          } else {
-            trace.push(`resolve(${req.label})`)
-            req.resolve()
+        const steps = 24
+        for (let step = 0; step < steps; step++) {
+          const action = rng.int(10)
+          if (action <= 2 && env.pending.length > 0) {
+            const idx = rng.int(env.pending.length)
+            const req = env.pending.splice(idx, 1)[0]!
+            if (rng.bool(0.2)) {
+              trace.push(`reject(${req.label})`)
+              req.reject(new Error(`transient-${step}`))
+            } else {
+              trace.push(`resolve(${req.label})`)
+              req.resolve()
+            }
+          } else if (action <= 5) {
+            trace.push(env.mutateServer(rng, nextIdRef))
+          } else if (action <= 7) {
+            // Synchronous range scroll
+            const maxStart = Math.max(0, env.sortedTruth().length - 1)
+            const start = rng.int(maxStart + 3)
+            range = { start, end: start + pageSize }
+            trace.push(`scroll(${range.start}..${range.end})`)
+            unsub()
+            unsub = ref.subscribe(() => {}, { range })
+          } else if (action === 8) {
+            trace.push('refetch()')
+            ref.refetch()
+          } else if (action === 9) {
+            trace.push('reconnect()')
+            env.reconnect()
           }
-        } else if (action <= 5) {
-          trace.push(env.mutateServer(rng, nextIdRef))
-        } else if (action <= 7) {
-          // Synchronous range scroll
-          const maxStart = Math.max(0, env.sortedTruth().length - 1)
-          const start = rng.int(maxStart + 3)
-          range = { start, end: start + pageSize }
-          trace.push(`scroll(${range.start}..${range.end})`)
-          unsub()
-          unsub = ref.subscribe(() => {}, { range })
-        } else if (action === 8) {
-          trace.push('refetch()')
-          ref.refetch()
-        } else if (action === 9) {
-          trace.push('reconnect()')
-          env.reconnect()
+          await flushTasks()
         }
-        await flushTasks()
-      }
 
-      await env.drainAll()
-      // Recover from any transient page or revalidation failure injected during the fuzz run.
-      for (let recover = 0; recover < 3; recover++) {
-        const current = ref.getSnapshot(range)
-        if (current.status === 'error' || current.error !== null) {
-          trace.push('recover:refetch()')
-          ref.refetch()
-          await env.drainAll()
-        } else {
-          break
+        await env.drainAll()
+        // Recover from any transient page or revalidation failure injected during the fuzz run.
+        for (let recover = 0; recover < 3; recover++) {
+          const current = ref.getSnapshot(range)
+          if (current.status === 'error' || current.error !== null) {
+            trace.push('recover:refetch()')
+            ref.refetch()
+            await env.drainAll()
+          } else {
+            break
+          }
         }
-      }
 
-      const snap = ref.getSnapshot(range)
-      const ctx = trace.join(' -> ')
-      t.is(env.pending.length, 0, `pending window fetches did not drain: ${ctx}`)
-      t.is(snap.status, 'success', `window status should settle to success: ${ctx}`)
-      t.false(snap.isFetching, `window isFetching should settle false: ${ctx}`)
-      t.is(snap.error, null, `window error should be null: ${ctx}`)
+        const snap = ref.getSnapshot(range)
+        const ctx = trace.join(' -> ')
+        t.is(env.pending.length, 0, `pending window fetches did not drain: ${ctx}`)
+        t.is(snap.status, 'success', `window status should settle to success: ${ctx}`)
+        t.false(snap.isFetching, `window isFetching should settle false: ${ctx}`)
+        t.is(snap.error, null, `window error should be null: ${ctx}`)
 
-      const truth = env.sortedTruth()
-      const visibleEnd = Math.min(range.end, truth.length)
-      for (let idx = range.start; idx < visibleEnd; idx++) {
-        const actual = snap.data.get(idx)
-        const expected = truth[idx]!
-        t.deepEqual(
-          actual
-            ? { id: actual.id, rank: actual.rank, title: actual.title, active: actual.active }
-            : undefined,
-          { id: expected.id, rank: expected.rank, title: expected.title, active: expected.active },
-          `row[${idx}] mismatch: ${ctx}`,
-        )
-      }
-      for (let idx = visibleEnd; idx < range.end; idx++) {
-        t.is(snap.data.get(idx), undefined, `stale tail row[${idx}] past truth.length: ${ctx}`)
-      }
-      if (!omitTotal || range.end >= truth.length) {
-        t.is(snap.total, truth.length, `window total mismatch: ${ctx}`)
-      }
-      unsub()
+        const truth = env.sortedTruth()
+        const visibleEnd = Math.min(range.end, truth.length)
+        for (let idx = range.start; idx < visibleEnd; idx++) {
+          const actual = snap.data.get(idx)
+          const expected = truth[idx]!
+          t.deepEqual(
+            actual
+              ? { id: actual.id, rank: actual.rank, title: actual.title, active: actual.active }
+              : undefined,
+            {
+              id: expected.id,
+              rank: expected.rank,
+              title: expected.title,
+              active: expected.active,
+            },
+            `row[${idx}] mismatch: ${ctx}`,
+          )
+        }
+        for (let idx = visibleEnd; idx < range.end; idx++) {
+          t.is(snap.data.get(idx), undefined, `stale tail row[${idx}] past truth.length: ${ctx}`)
+        }
+        if (!omitTotal || range.end >= truth.length) {
+          t.is(snap.total, truth.length, `window total mismatch: ${ctx}`)
+        }
+        unsub()
+      })
     } finally {
       env.figbird.dispose()
     }

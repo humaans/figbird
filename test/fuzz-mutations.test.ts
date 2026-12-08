@@ -10,7 +10,7 @@ import {
   type FeathersService,
 } from '../lib/index.js'
 import { flushTasks, TestClock } from './clock.js'
-import { createRng } from './fuzz-prng.js'
+import { createRng, fuzzSeeds, withFuzzTrace } from './fuzz-prng.js'
 
 interface Note {
   id: number
@@ -39,6 +39,7 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
   const pendingRpcs: PendingRpc[] = []
   const pendingEchoes: Array<{ label: string; fire(): void }> = []
   let stagedTxEchoes: Array<{ event: string; item: Note; label: string }> | null = null
+  let atomicRollbacks = 0
   let rev = 10
 
   const emit = (event: string, item: Note) => {
@@ -257,6 +258,7 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
             }
             resolve(results)
           } catch (error) {
+            atomicRollbacks += 1
             stagedTxEchoes = null
             rev = revBefore
             server.clear()
@@ -284,6 +286,7 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
     server,
     pendingRpcs,
     pendingEchoes,
+    getAtomicRollbacks: () => atomicRollbacks,
     setRng(rng: ReturnType<typeof createRng>) {
       currentRng = rng
     },
@@ -296,7 +299,8 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
 }
 
 test('fuzz: optimistic mutations, queues, transactions, and out-of-order echoes converge to server truth', async t => {
-  for (let seed = 201; seed <= 228; seed++) {
+  let totalAtomicRollbacks = 0
+  for (const seed of fuzzSeeds(201, 228)) {
     const rng = createRng(seed)
     const initial: Note[] = Array.from({ length: 4 }, (_, i) => ({
       id: i + 1,
@@ -327,149 +331,160 @@ test('fuzz: optimistic mutations, queues, transactions, and out-of-order echoes 
     ]
 
     try {
-      await flushTasks()
-
-      const knownIds = () => {
-        const ids = new Set<number>([...env.server.keys()])
-        for (const item of allRef.getSnapshot().data ?? []) ids.add(item.id)
-        return [...ids]
-      }
-
-      const steps = 28
-      for (let step = 0; step < steps; step++) {
-        const action = rng.int(13)
-        const ids = knownIds()
-
-        if (action === 0) {
-          // Optimistic create with client ID
-          const id = nextClientId++
-          const note: Note = {
-            id,
-            text: `c-${id}`,
-            rank: rng.int(12),
-            tag: rng.bool() ? 'x' : 'y',
-            updatedAt: 5,
-          }
-          trace.push(`create(${id})`)
-          env.figbird.m.notes.create(note).catch(() => {})
-        } else if (action === 1 && ids.length > 0) {
-          // Optimistic patch
-          const id = rng.pick(ids)
-          const patch = {
-            text: `p-${step}`,
-            rank: rng.int(12),
-            tag: (rng.bool() ? 'x' : 'y') as 'x' | 'y',
-          }
-          trace.push(`patch(${id})`)
-          env.figbird.m.notes.patch(id, patch).catch(() => {})
-        } else if (action === 2 && ids.length > 0) {
-          // Optimistic remove
-          const id = rng.pick(ids)
-          trace.push(`remove(${id})`)
-          env.figbird.m.notes.remove(id).catch(() => {})
-        } else if (action === 3 && ids.length > 0) {
-          // Confirmed patch
-          const id = rng.pick(ids)
-          trace.push(`confirmedPatch(${id})`)
-          env.figbird.m.notes.confirmed.patch(id, { text: `cp-${step}` }).catch(() => {})
-        } else if (action === 4 && ids.length > 0) {
-          // Debounced MutationQueue patch (coalescing)
-          const id = rng.pick(ids)
-          trace.push(`queuePatch(${id})`)
-          queue.m.notes.patch(id, { text: `q-${step}` }).catch(() => {})
-        } else if (action === 5 && ids.length >= 2) {
-          // Atomic transaction across 2 random distinct records
-          const a = rng.pick(ids)
-          const b = rng.pick(ids.filter(id => id !== a))
-          trace.push(`tx(${a},${b})`)
-          env.figbird
-            .transaction(({ m }) => {
-              m.notes.patch(a, { text: `tx-${step}-a`, rank: rng.int(12) })
-              m.notes.patch(b, { text: `tx-${step}-b`, tag: rng.bool() ? 'x' : 'y' })
-            })
-            .catch(() => {})
-        } else if (action === 6 && ids.length > 0) {
-          // Optimistic full-record update
-          const id = rng.pick(ids)
-          const next: Note = {
-            id,
-            text: `u-${step}`,
-            rank: rng.int(12),
-            tag: rng.bool() ? 'x' : 'y',
-            updatedAt: 5,
-          }
-          trace.push(`update(${id})`)
-          env.figbird.m.notes.update(id, next).catch(() => {})
-        } else if (action <= 9 && env.pendingRpcs.length > 0) {
-          // Complete a random pending RPC (with 25% server failure rate)
-          const idx = rng.int(env.pendingRpcs.length)
-          const rpc = env.pendingRpcs.splice(idx, 1)[0]!
-          const fail = rng.bool(0.25)
-          trace.push(`rpc:${rpc.label}:${fail ? 'fail' : 'ok'}`)
-          rpc.complete(fail)
-        } else if (action === 10 && env.pendingEchoes.length > 0) {
-          // Deliver the next FIFO realtime echo from the server socket
-          const echo = env.pendingEchoes.shift()!
-          trace.push(echo.label)
-          echo.fire()
-        } else if (action === 11 && env.server.size > 0) {
-          // Emit a stale older realtime echo (must be ignored)
-          const id = rng.pick([...env.server.keys()])
-          trace.push(`staleEcho(${id})`)
-          env.emitStaleEcho(id)
-        } else {
-          trace.push('advance(30)')
-          await env.clock.advance(30)
-        }
+      await withFuzzTrace(trace, async () => {
         await flushTasks()
-      }
 
-      // Drain queues, pending RPCs, echoes, and any paused queue error.
-      for (let guard = 0; guard < 150; guard++) {
-        await env.clock.advance(30)
-        if (queue.getSnapshot().status === 'failed') {
-          queue.discard()
+        const knownIds = () => {
+          const ids = new Set<number>([...env.server.keys()])
+          for (const item of allRef.getSnapshot().data ?? []) ids.add(item.id)
+          return [...ids]
+        }
+
+        const steps = 28
+        for (let step = 0; step < steps; step++) {
+          const action = rng.int(13)
+          const ids = knownIds()
+
+          if (action === 0) {
+            // Optimistic create with client ID
+            const id = nextClientId++
+            const note: Note = {
+              id,
+              text: `c-${id}`,
+              rank: rng.int(12),
+              tag: rng.bool() ? 'x' : 'y',
+              updatedAt: 5,
+            }
+            trace.push(`create(${id})`)
+            env.figbird.m.notes.create(note).catch(() => {})
+          } else if (action === 1 && ids.length > 0) {
+            // Optimistic patch
+            const id = rng.pick(ids)
+            const patch = {
+              text: `p-${step}`,
+              rank: rng.int(12),
+              tag: (rng.bool() ? 'x' : 'y') as 'x' | 'y',
+            }
+            trace.push(`patch(${id})`)
+            env.figbird.m.notes.patch(id, patch).catch(() => {})
+          } else if (action === 2 && ids.length > 0) {
+            // Optimistic remove
+            const id = rng.pick(ids)
+            trace.push(`remove(${id})`)
+            env.figbird.m.notes.remove(id).catch(() => {})
+          } else if (action === 3 && ids.length > 0) {
+            // Confirmed patch
+            const id = rng.pick(ids)
+            trace.push(`confirmedPatch(${id})`)
+            env.figbird.m.notes.confirmed.patch(id, { text: `cp-${step}` }).catch(() => {})
+          } else if (action === 4 && ids.length > 0) {
+            // Debounced MutationQueue patch (coalescing)
+            const id = rng.pick(ids)
+            trace.push(`queuePatch(${id})`)
+            queue.m.notes.patch(id, { text: `q-${step}` }).catch(() => {})
+          } else if (action === 5 && ids.length >= 2) {
+            // Atomic transaction across 2 random distinct records (25% target a missing second id
+            // to exercise mid-transaction rollback and staged-echo suppression).
+            const a = rng.pick(ids)
+            const failMidTx = rng.bool(0.25)
+            const b = failMidTx ? 999_999 : rng.pick(ids.filter(id => id !== a))
+            trace.push(`tx(${a},${b})`)
+            env.figbird
+              .transaction(({ m }) => {
+                m.notes.patch(a, { text: `tx-${step}-a`, rank: rng.int(12) })
+                m.notes.patch(b, { text: `tx-${step}-b`, tag: rng.bool() ? 'x' : 'y' })
+              })
+              .catch(() => {})
+          } else if (action === 6 && ids.length > 0) {
+            // Optimistic full-record update
+            const id = rng.pick(ids)
+            const next: Note = {
+              id,
+              text: `u-${step}`,
+              rank: rng.int(12),
+              tag: rng.bool() ? 'x' : 'y',
+              updatedAt: 5,
+            }
+            trace.push(`update(${id})`)
+            env.figbird.m.notes.update(id, next).catch(() => {})
+          } else if (action <= 9 && env.pendingRpcs.length > 0) {
+            // Complete a random pending RPC (with 25% server failure rate)
+            const idx = rng.int(env.pendingRpcs.length)
+            const rpc = env.pendingRpcs.splice(idx, 1)[0]!
+            const fail = rng.bool(0.25)
+            trace.push(`rpc:${rpc.label}:${fail ? 'fail' : 'ok'}`)
+            rpc.complete(fail)
+          } else if (action === 10 && env.pendingEchoes.length > 0) {
+            // Deliver the next FIFO realtime echo from the server socket
+            const echo = env.pendingEchoes.shift()!
+            trace.push(echo.label)
+            echo.fire()
+          } else if (action === 11 && env.server.size > 0) {
+            // Emit a stale older realtime echo (must be ignored)
+            const id = rng.pick([...env.server.keys()])
+            trace.push(`staleEcho(${id})`)
+            env.emitStaleEcho(id)
+          } else {
+            trace.push('advance(30)')
+            await env.clock.advance(30)
+          }
           await flushTasks()
         }
-        if (env.pendingRpcs.length === 0 && env.pendingEchoes.length === 0) {
-          if (env.figbird.mutating.getSnapshot().length === 0) break
+
+        // Drain queues, pending RPCs, echoes, and any paused queue error.
+        for (let guard = 0; guard < 150; guard++) {
+          await env.clock.advance(30)
+          if (queue.getSnapshot().status === 'failed') {
+            queue.discard()
+            await flushTasks()
+          }
+          if (env.pendingRpcs.length === 0 && env.pendingEchoes.length === 0) {
+            if (env.figbird.mutating.getSnapshot().length === 0) break
+          }
+          while (env.pendingRpcs.length > 0) {
+            env.pendingRpcs.shift()!.complete(false)
+            await flushTasks()
+          }
+          while (env.pendingEchoes.length > 0) {
+            env.pendingEchoes.shift()!.fire()
+            await flushTasks()
+          }
         }
-        while (env.pendingRpcs.length > 0) {
-          env.pendingRpcs.shift()!.complete(false)
-          await flushTasks()
-        }
-        while (env.pendingEchoes.length > 0) {
-          env.pendingEchoes.shift()!.fire()
-          await flushTasks()
-        }
-      }
-      await env.clock.advance(50)
+        await env.clock.advance(50)
 
-      const ctx = trace.join(' -> ')
-      t.is(env.pendingRpcs.length, 0, `pending RPCs did not drain: ${ctx}`)
-      t.is(env.pendingEchoes.length, 0, `pending echoes did not drain: ${ctx}`)
-      t.is(env.figbird.mutating.getSnapshot().length, 0, `mutating count leaked: ${ctx}`)
+        const ctx = trace.join(' -> ')
+        t.is(env.pendingRpcs.length, 0, `pending RPCs did not drain: ${ctx}`)
+        t.is(env.pendingEchoes.length, 0, `pending echoes did not drain: ${ctx}`)
+        t.is(env.figbird.mutating.getSnapshot().length, 0, `mutating count leaked: ${ctx}`)
 
-      const serverSorted = [...env.server.values()].sort((a, b) => a.rank - b.rank || a.id - b.id)
-      const serverFiltered = serverSorted.filter(n => n.tag === 'x')
-      const serverTop = serverSorted.slice(0, 3)
+        const serverSorted = [...env.server.values()].sort((a, b) => a.rank - b.rank || a.id - b.id)
+        const serverFiltered = serverSorted.filter(n => n.tag === 'x')
+        const serverTop = serverSorted.slice(0, 3)
 
-      const strip = (items: readonly Note[] | null | undefined) =>
-        (items ?? []).map(n => ({ id: n.id, text: n.text, rank: n.rank, tag: n.tag }))
+        const strip = (items: readonly Note[] | null | undefined) =>
+          (items ?? []).map(n => ({ id: n.id, text: n.text, rank: n.rank, tag: n.tag }))
 
-      t.deepEqual(strip(allRef.getSnapshot().data), strip(serverSorted), `all() mismatch: ${ctx}`)
-      t.deepEqual(
-        strip(filteredRef.getSnapshot().data),
-        strip(serverFiltered),
-        `filtered mismatch: ${ctx}`,
-      )
-      t.deepEqual(strip(topRef.getSnapshot().data), strip(serverTop), `top(3) mismatch: ${ctx}`)
-      // Verify total on windowed query via rootMetadata()
-      t.is(topRef.rootMetadata().total, serverSorted.length, `top(3) total mismatch: ${ctx}`)
+        t.deepEqual(strip(allRef.getSnapshot().data), strip(serverSorted), `all() mismatch: ${ctx}`)
+        t.deepEqual(
+          strip(filteredRef.getSnapshot().data),
+          strip(serverFiltered),
+          `filtered mismatch: ${ctx}`,
+        )
+        t.deepEqual(strip(topRef.getSnapshot().data), strip(serverTop), `top(3) mismatch: ${ctx}`)
+        // Verify total on windowed query via rootMetadata()
+        t.is(topRef.rootMetadata().total, serverSorted.length, `top(3) total mismatch: ${ctx}`)
+        totalAtomicRollbacks += env.getAtomicRollbacks()
+      })
     } finally {
       queue.detach()
       for (const unsub of unsubs) unsub()
       env.figbird.dispose()
     }
+  }
+  if (process.env.FUZZ_SEED === undefined) {
+    t.true(
+      totalAtomicRollbacks > 0,
+      'mutation fuzzer must exercise mid-transaction rollback and echo staging',
+    )
   }
 })
