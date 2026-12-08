@@ -515,7 +515,9 @@ class FigbirdCollector implements Collector {
   #writeLimit: number
   #started = false
   #dirty = true
-  #sourceStateDirty = true
+  #queriesDirty = true
+  #relationalDirty = true
+  #cacheDirty = true
   #notificationScheduled = false
   #eventUnsub: (() => void) | null = null
   #heartbeat: ReturnType<typeof setInterval> | null = null
@@ -570,7 +572,9 @@ class FigbirdCollector implements Collector {
     this.#refreshQueries()
     this.#refreshRelational()
     this.#refreshCache()
-    this.#sourceStateDirty = false
+    this.#queriesDirty = false
+    this.#relationalDirty = false
+    this.#cacheDirty = false
     this.#eventUnsub =
       this.#figbird?.events.subscribe(event => {
         this.#recordEvent(event)
@@ -581,12 +585,12 @@ class FigbirdCollector implements Collector {
         this.#figbird?.subscribeToInspectionChanges?.bind(this.#figbird) ??
         this.#figbird?.subscribeToStateChanges?.bind(this.#figbird)
       )?.(() => {
-        this.#sourceStateDirty = true
+        this.#markSourceStateDirty()
         this.#scheduleNotify()
       }) ?? null
     if (this.#heartbeatMs > 0) {
       this.#heartbeat = setInterval(() => {
-        if (!this.#stateUnsub) this.#sourceStateDirty = true
+        if (!this.#stateUnsub) this.#markSourceStateDirty()
         this.#scheduleNotify()
       }, this.#heartbeatMs)
     }
@@ -612,10 +616,18 @@ class FigbirdCollector implements Collector {
 
   ingest(frame: RemoteCollectorFrame): void {
     if (this.#figbird) throw new Error('Only remote collectors accept bridge frames')
-    if (frame.queries) this.#remoteQueries = frame.queries
-    if (frame.cache) this.#remoteCache = frame.cache
-    if (frame.relational) this.#remoteRelational = frame.relational
-    if (frame.queries || frame.cache || frame.relational) this.#sourceStateDirty = true
+    if (frame.queries) {
+      this.#remoteQueries = frame.queries
+      this.#queriesDirty = true
+    }
+    if (frame.cache) {
+      this.#remoteCache = frame.cache
+      this.#cacheDirty = true
+    }
+    if (frame.relational) {
+      this.#remoteRelational = frame.relational
+      this.#relationalDirty = true
+    }
     // A frame's queries are read after its events happened, so they already count them.
     const frameQueryIds = new Set(frame.queries?.map(query => query.queryId))
     for (const event of frame.events) this.#recordEvent(event, false, frameQueryIds)
@@ -626,11 +638,17 @@ class FigbirdCollector implements Collector {
   getSnapshot(): DevtoolsSnapshot {
     if (!this.#dirty) return this.#snapshot
     this.#trimTimeline()
-    if (this.#sourceStateDirty) {
+    if (this.#queriesDirty) {
       this.#refreshQueries()
+      this.#queriesDirty = false
+    }
+    if (this.#relationalDirty) {
       this.#refreshRelational()
+      this.#relationalDirty = false
+    }
+    if (this.#cacheDirty) {
       this.#refreshCache()
-      this.#sourceStateDirty = false
+      this.#cacheDirty = false
     }
     const queries = Array.from(this.#queries.values())
       .map(record => toPublicQueryRecord(record))
@@ -718,11 +736,17 @@ class FigbirdCollector implements Collector {
     this.#remoteQueries = []
     this.#remoteCache = []
     this.#remoteRelational = []
-    this.#sourceStateDirty = true
+    this.#markSourceStateDirty()
     this.#payloads.clear()
     this.#queryErrorPayloadHandles.clear()
     this.#writePayloadHandles.clear()
     this.#scheduleNotify()
+  }
+
+  #markSourceStateDirty(): void {
+    this.#queriesDirty = true
+    this.#relationalDirty = true
+    this.#cacheDirty = true
   }
 
   #captureValue<T>(value: T): T {
@@ -794,7 +818,10 @@ class FigbirdCollector implements Collector {
               },
         )
         if (capturedEvent.kind === 'read:error' && capturedEvent.queryId !== undefined) {
-          if (!this.#queries.has(capturedEvent.queryId)) this.#refreshQueries()
+          if (!this.#queries.has(capturedEvent.queryId) && (this.#figbird || this.#queriesDirty)) {
+            this.#refreshQueries()
+            this.#queriesDirty = false
+          }
           let record = this.#queries.get(capturedEvent.queryId)
           if (!record) {
             const placeholder: CapturedQueryState = {
@@ -830,6 +857,9 @@ class FigbirdCollector implements Collector {
           if (record.lastKnown.status === 'loading') {
             record.lastKnown = { ...record.lastKnown, status: 'error', isFetching: false }
             if (record.current !== null && !carriedByFrame) record.current = record.lastKnown
+          } else if (!carriedByFrame && record.lastKnown.isFetching) {
+            record.lastKnown = { ...record.lastKnown, isFetching: false }
+            if (record.current !== null) record.current = record.lastKnown
           }
           if (!carriedByFrame) {
             record.metrics.fetchCount += 1
@@ -902,7 +932,8 @@ class FigbirdCollector implements Collector {
         }
         break
       case 'cache:updated':
-        this.#sourceStateDirty = true
+        if (this.#figbird) this.#markSourceStateDirty()
+        else this.#cacheDirty = true
         if (capturedEvent.traceId !== undefined) {
           const traceId = capturedEvent.traceId
           this.#timelineTraces.recordCacheUpdate(traceId, capturedEvent.queryEffects)

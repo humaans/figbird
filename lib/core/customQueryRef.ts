@@ -379,7 +379,6 @@ export class CustomQueryRef<T> {
       this.#start('follow-up')
       return
     }
-    this.#refetchRequested = false
     this.#settle()
     this.#notify()
     if (!this.#lifetime.owned) {

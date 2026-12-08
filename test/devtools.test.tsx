@@ -2116,4 +2116,37 @@ it('remote collector counts a custom read:error for a query last seen loading', 
   t.is(find(eventOnly, 'cq/event-only')?.fetchCount, 1)
   t.is(find(eventOnly, 'cq/event-only')?.errorCount, 1)
   t.is(find(eventOnly, 'cq/event-only')?.status, 'error')
+
+  // Later cache/relational-only frames or unrelated event-only read:error frames must not
+  // replay stale remote queries and clobber the event-only error update.
+  eventOnly.ingest({ cache: [], events: [] })
+  eventOnly.ingest({ events: [failed('cq/unrelated', 2)] })
+  const preserved = find(eventOnly, 'cq/event-only')
+  t.is(preserved?.status, 'error')
+  t.is(preserved?.fetchCount, 1)
+  t.is(preserved?.errorCount, 1)
+  t.is(preserved?.lastError?.message, 'failed while loading')
+
+  // A background refetch error on a previously successful custom query clears isFetching.
+  const background = createRemoteCollector()
+  background.ingest({
+    queries: [
+      {
+        ...loading('cq/background'),
+        status: 'success',
+        isFetching: true,
+        fetchCount: 1,
+        errorCount: 0,
+      },
+    ],
+    events: [],
+  })
+  t.true(find(background, 'cq/background')?.isFetching)
+  background.ingest({ events: [failed('cq/background', 3)] })
+  const settledBg = find(background, 'cq/background')
+  t.is(settledBg?.status, 'success')
+  t.false(settledBg?.isFetching)
+  t.is(settledBg?.fetchCount, 2)
+  t.is(settledBg?.errorCount, 1)
+  t.is(settledBg?.lastError?.message, 'failed while loading')
 })
