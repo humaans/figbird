@@ -299,6 +299,26 @@ test('mutation queue: a throwing retryDelay cannot replace the transport failure
   t.is(calls, 2)
 })
 
+test('mutation queue: a non-finite retryDelay falls back to the normal retry delay', async t => {
+  const clock = new TestClock()
+  const { figbird, feathers } = createTestApp(schema, services(), { clock })
+  let calls = 0
+  feathers.service('notes').patch = ((_id: number, data: Partial<Note>) => {
+    calls += 1
+    return calls === 1 ? Promise.reject(new Error('offline')) : Promise.resolve({ id: 1, ...data })
+  }) as never
+  const queue = figbird.createMutationQueue({ retry: 1, retryDelay: () => Number.NaN })
+
+  const pending = queue.m.notes.patch(1, { content: 'retried' })
+  await clock.advance(999)
+  t.is(calls, 1, 'a NaN delay waits the normal backoff instead of retrying immediately')
+  t.is(queue.status, 'retrying')
+  await clock.advance(1)
+  const result = await pending
+  t.is(result.content, 'retried')
+  t.is(calls, 2)
+})
+
 test('mutation queue: a throwing retry predicate preserves the terminal failure', async t => {
   const { figbird, feathers } = createTestApp(schema, services())
   feathers.service('notes').patch = (() => Promise.reject(new Error('offline'))) as never
