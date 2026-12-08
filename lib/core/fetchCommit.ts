@@ -2,7 +2,7 @@ import { servedPageCap } from '../adapters/queryPage.js'
 import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
 import { rebaseResponseData, type FetchRebasePlan } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
-import { commitQuery } from './queryResults.js'
+import { commitQuery } from './queryRows.js'
 import {
   entityKey,
   type EntityKey,

@@ -3,7 +3,7 @@ import type { RelationPlan, RelationQueryPlan } from './relationPlan.js'
 import type { QueryRef } from './queryRef.js'
 import type { QueryLifecycleConfig } from './queryIdentity.js'
 import type { QueryConfig, QueryDescriptor, QueryGraphRef } from './queryTypes.js'
-import { subscribeAndSeed } from './queryRoots.js'
+import { subscribeAndSeed } from './relationalQueryRoots.js'
 import {
   embeddedIds,
   perParentSource,

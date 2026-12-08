@@ -1,5 +1,3 @@
-export { query } from './core/queryDeclaration.js'
-export type { QueryDeclaration, QueryDeclarations } from './core/queryDeclaration.js'
 // core
 export type { CustomQuery, CustomQueryMethods } from './core/customQuery.js'
 export type { CustomQueryRef } from './core/customQueryRef.js'
@@ -65,10 +63,12 @@ export { compareValues } from './core/sort.js'
 export type { ValueComparator } from './core/sort.js'
 
 // schema
-export { createSchema, service } from './core/schema.js'
+export { createSchema, query, service } from './core/schema.js'
 export type {
   AnySchema,
   DefaultServiceDeclaration,
+  QueryDeclaration,
+  QueryDeclarations,
   RelationshipDef,
   RelationshipHelpers,
   RelationshipHop,
@@ -125,7 +125,7 @@ export type {
   RelationalQueryState,
 } from './core/figbird.js'
 export type { ColdReadGroup, InspectedPagination } from './core/relationalQuery.js'
-export type { RootMetadata } from './core/queryRoots.js'
+export type { RootMetadata } from './core/relationalQueryRoots.js'
 export type { PageContinuation } from './adapters/queryPage.js'
 export type { QueryRef } from './core/queryRef.js'
 

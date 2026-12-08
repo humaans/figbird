@@ -1,7 +1,7 @@
 import { servedLimit } from '../adapters/queryPage.js'
 import { maintainWindow } from './windowDecision.js'
 import { sameValue } from './valueEquality.js'
-import { commitQuery } from './queryResults.js'
+import { commitQuery } from './queryRows.js'
 /** Apply entity changes and window decisions to queries before publishing effects. */
 
 import { queryPolicy } from './queryMaintenance.js'

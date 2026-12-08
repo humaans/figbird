@@ -32,7 +32,7 @@ import {
   type RelationalPaginationState,
   type RootMetadata,
   type RootSource,
-} from './queryRoots.js'
+} from './relationalQueryRoots.js'
 import { createRelationAssembler, type AssembledRelationData } from './relationalAssembly.js'
 import {
   createRelationalFilterMatcher,
@@ -43,10 +43,10 @@ import type { AnySchema, Schema } from './schema.js'
 import { resolveServicePath } from './schema.js'
 import type { ValueComparator } from './sort.js'
 
-export type { InspectedPagination, RelationalPaginationState } from './queryRoots.js'
+export type { InspectedPagination, RelationalPaginationState } from './relationalQueryRoots.js'
 export type { ColdReadGroup } from './relationalQueryLifetime.js'
 
-// Root query execution lives in queryRoots.ts, relation subscriptions live in
+// Root query execution lives in relationalQueryRoots.ts, relation subscriptions live in
 // relationTree.ts, filter invalidation lives in relationalFilterInvalidation.ts,
 // and the pure assembly pass lives in relationalAssembly.ts.
 

@@ -1,4 +1,4 @@
-import type { QueryRows } from './queryResults.js'
+import type { QueryRows } from './queryRows.js'
 import type { AnySchema, Schema, ServiceDefinitionByPath, ServicePaths } from './schema.js'
 import type { QueryMaintenance } from './queryMaintenance.js'
 import type { PageInfo, PageRequest } from '../adapters/adapter.js'
