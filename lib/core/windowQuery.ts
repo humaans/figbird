@@ -578,6 +578,9 @@ export class WindowQueryRef<
     // predates the rebuilt chain; wait for it to settle, ignore it, then refetch.
     const inFlightBeforeAttach = predatesRebuild && ref.rootHasRequestInFlight()
     const slot = new PageChainSlot({ inFlightBeforeAttach })
+    // Read before subscribing: the root's cached rows are what the rebuilt chain can't
+    // trust, even while a cold relation still keeps the page's own snapshot loading.
+    const baselineRevision = ref.rootFetchedRevision()
     const page: WindowPage<T, S, TParams, TMeta, TQuery> = {
       start,
       ref,
@@ -591,8 +594,8 @@ export class WindowQueryRef<
     page.unsubscribe = ref.subscribe(() => this.#pageChanged(start, page), {
       staleTime,
     })
-    if (!inFlightBeforeAttach && predatesRebuild && ref.getSnapshot().status === 'success') {
-      page.slot.markRevalidating(ref.rootFetchedRevision())
+    if (!inFlightBeforeAttach && predatesRebuild && baselineRevision > 0) {
+      page.slot.markRevalidating(baselineRevision)
       // ref.subscribe() already starts an SWR fetch when staleTime expired; only call
       // ref.refetch() when the cached page was still within staleTime.
       if (!ref.rootHasRequestInFlight()) ref.refetch()

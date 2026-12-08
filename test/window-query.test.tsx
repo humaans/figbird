@@ -493,6 +493,7 @@ function createCursorWindowApp(
   let failAtError: Error | null = null
   let emptyPageAt: number | null = null
   const heldCursors = new Map<string | null, Promise<void>>()
+  let heldOwners: Promise<void> | null = null
   const calls: CursorCall[] = []
   const listeners = new Map<string, Set<(item: unknown) => void>>()
   const cursorService = {
@@ -534,8 +535,20 @@ function createCursorWindowApp(
       listeners.get(event)?.delete(listener)
     },
   }
+  const ownerService = {
+    async find(params: FeathersParams = {}) {
+      if (heldOwners) await heldOwners
+      const id = ((params.query ?? {}) as { id?: number | { $in?: number[] } }).id
+      const ids = typeof id === 'number' ? [id] : (id?.$in ?? [])
+      const data = ids.map(ownerId => ({ id: ownerId, name: `Owner ${ownerId}` }))
+      return { data, total: data.length, limit: data.length, skip: 0 }
+    },
+    on() {},
+    off() {},
+  }
   const feathers: FeathersClient = {
-    service: () => cursorService as unknown as FeathersService,
+    service: name =>
+      (name === 'owners' ? ownerService : cursorService) as unknown as FeathersService,
   }
   const adapter = new FeathersAdapter(feathers, {
     pagination: { items: cursorPagination() },
@@ -550,6 +563,16 @@ function createCursorWindowApp(
   })
   return {
     calls,
+    holdOwners() {
+      let release = () => {}
+      heldOwners = new Promise<void>(resolve => {
+        release = () => {
+          heldOwners = null
+          resolve()
+        }
+      })
+      return release
+    },
     figbird,
     failWith(error: Error | null) {
       failure = error
@@ -1608,7 +1631,12 @@ test('window query: cursor chain rebuild does not expose revalidating warm cache
       params: { query: { $sort: { rank: 1 } } },
       page: { limit: 3, after: 'cursor:1', includeTotal: false },
     },
-    { realtime: 'disabled', fetchPolicy: 'swr', server: true },
+    {
+      realtime: 'disabled',
+      fetchPolicy: 'swr',
+      gcOnUnsubscribe: true,
+      server: true,
+    } as QueryConfig<Item[], unknown> & QueryLifecycleConfig,
   )
   const unsubWarm = warmCursor1.subscribe(() => {}, { staleTime: Infinity })
   t.teardown(unsubWarm)
@@ -1639,6 +1667,62 @@ test('window query: cursor chain rebuild does not expose revalidating warm cache
     callsBeforeRebuild + 1,
     'warm cache revalidation during rebuild must issue a single fetch, not a duplicate follow-up',
   )
+  read.unsubscribe()
+})
+
+test('window query: cursor chain rebuild revalidates a warm root page whose relation is still cold', async t => {
+  // Every row has its own owner, so the page rebuilt at index 1 needs a relation
+  // query nothing has fetched yet.
+  const rows = makeRows(12).map(row => ({ ...row, ownerId: row.id }))
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+
+  const query = app.figbird.q.items.orderBy('rank', 'asc').related('owner')
+  app.setPageLimit(2)
+  const ref = app.figbird.window(query, { pageSize: 3, preloadPages: 0, maxPages: 4 })
+  const read = readSettledWindow(ref, { start: 0, end: 4 })
+  await read.promise
+  t.is(ref.getSnapshot({ start: 0, end: 4 }).data.get(2)?.id, 3)
+
+  // Warm cursor:1's root rows in the store without loading their owner, which no
+  // loaded page has needed so far.
+  app.replaceRows(rows.map(row => (row.id === 2 ? { ...row, ownerId: 50 } : row)))
+  app.setPageLimit(1)
+  const warmCursor1 = app.figbird.queryDesc(
+    {
+      serviceName: 'items',
+      method: 'find',
+      params: { query: { $sort: { rank: 1 } } },
+      page: { limit: 3, after: 'cursor:1', includeTotal: false },
+    },
+    {
+      realtime: 'disabled',
+      fetchPolicy: 'swr',
+      gcOnUnsubscribe: true,
+      server: true,
+    } as QueryConfig<Item[], unknown> & QueryLifecycleConfig,
+  )
+  t.teardown(warmCursor1.subscribe(() => {}, { staleTime: Infinity }))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(warmCursor1.getSnapshot()?.status, 'success')
+
+  // Rebuild the chain so page zero ends at cursor:1 while the owner fetch is held: the
+  // rebuilt page reads warm root rows but stays loading on its relation.
+  const callsBeforeRebuild = app.calls.filter(call => call.after === 'cursor:1').length
+  const releaseOwners = app.holdOwners()
+  const shifted = [{ id: 99, rank: 0, title: 'New top', ownerId: 99 }, ...rows]
+  app.replaceRows(shifted)
+  app.emit('created', shifted[0]!)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(ref.getSnapshot({ start: 0, end: 2 }).data.get(1), undefined)
+
+  releaseOwners()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const settled = ref.getSnapshot({ start: 0, end: 2 })
+  t.is(settled.status, 'success')
+  t.is(settled.data.get(1)?.id, 1, 'the pre-rebuild row at cursor:1 must not be served')
+  t.is(settled.data.get(1)?.owner?.name, 'Owner 1')
+  t.is(app.calls.filter(call => call.after === 'cursor:1').length, callsBeforeRebuild + 1)
   read.unsubscribe()
 })
 
