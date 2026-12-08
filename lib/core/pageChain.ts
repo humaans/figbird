@@ -67,7 +67,8 @@ export interface PageSlotSnapshot {
  *   refetch fails, enter `failed` and surface `revalidation-failed` instead of trusting
  *   stale cached rows.
  * - `failed`: revalidation failed; keep ignoring stale cached rows until a newer fetch
- *   starts or commits.
+ *   starts or commits. The slot is no longer `isPending` here, so on
+ *   `revalidation-failed` the caller must drop the page or mark it failed itself.
  * - `fresh`: responses belong to this chain.
  */
 export class PageChainSlot {

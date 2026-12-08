@@ -21,6 +21,7 @@ import type {
   QueryConfig,
   QueryDescriptor,
   QueryGraphRef,
+  QueryState,
   ServiceState,
 } from './queryTypes.js'
 import {
@@ -329,6 +330,12 @@ export class RelationalQueryRef<
   rootHasRequestInFlight(): boolean {
     if (this.#ast.kind === 'paginate') return false
     return this.#host.queryStore.hasRequestInFlight(this.#singleRootQueryRef().hash())
+  }
+
+  /** @internal The underlying single root query's own state, apart from its relations. */
+  rootState(): QueryState<unknown[], TMeta> | undefined {
+    if (this.#ast.kind === 'paginate') return undefined
+    return this.#singleRootQueryRef().getSnapshot()
   }
 
   /** @internal Revision of the underlying single root query's last committed fetch (0 before first). */

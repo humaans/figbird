@@ -1342,3 +1342,37 @@ test('cursor pagination: late commit of pre-refetch page does not bypass loadMor
     [99, 1, 2, 3],
   )
 })
+
+test('cursor pagination: loadMore trusts a page fetched after an earlier refetch of page 0', async t => {
+  const app = createCursorApp(makeRows(6), 2, { retry: false })
+  t.teardown(() => app.figbird.dispose())
+
+  const ref = app.figbird.query(
+    app.figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 2 }),
+  )
+  t.teardown(ref.subscribe(() => {}, { staleTime: Infinity }))
+  await settle()
+  ref.refetch()
+  await settle()
+
+  // Fetch cursor:2 after that refetch: it follows the current page 0, so it continues the chain.
+  const warmPage1 = app.figbird.queryDesc(
+    {
+      serviceName: 'items',
+      method: 'find',
+      params: { query: { $sort: { rank: 1 } } },
+      page: { limit: 2, after: 'cursor:2', includeTotal: false },
+    },
+    { realtime: 'disabled', fetchPolicy: 'swr', server: true },
+  )
+  t.teardown(warmPage1.subscribe(() => {}, { staleTime: Infinity }))
+  await settle()
+
+  ref.loadMore()
+  await settle()
+  t.deepEqual(
+    ref.getSnapshot().data?.map(item => item.id),
+    [1, 2, 3, 4],
+  )
+  t.is(app.calls.filter(call => call.query.$after === 'cursor:2').length, 1)
+})

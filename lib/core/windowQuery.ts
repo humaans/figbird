@@ -93,7 +93,7 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   lastUsed: number
   /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
-  /** Epoch-stamped freshness guard for stale cache hits and stale in-flight requests. */
+  /** Fetch-revision freshness guard for stale cache hits and stale in-flight requests. */
   slot: PageChainSlot
 }
 
@@ -169,14 +169,15 @@ export class WindowQueryRef<
   // shown until the rebuild settles. Pages the rebuild creates must not trust the
   // query cache, which still holds rows fetched along the old chain.
   #retired: Map<number, T> | null = null
-  // Tracks the lowest start index after which descendants were retired, along with
-  // the queryIds freshly validated at each start since that retirement. Because
-  // QueryStore stamps fetchedRevision at commit time, a pre-retirement in-flight
-  // request can commit later with a higher revision; tracking validated (start, queryId)
-  // pairs ensures unvalidated descendants always revalidate even after #retired clears.
-  #rebuildAfterStart: number | undefined
+  // Where the cursor chain last changed: pages after `start` whose root was fetched at or
+  // before `revision` (the store's fetch revision then) read the old chain and must be
+  // revalidated before the rebuilt chain trusts them.
+  #chainReset: { start: number; revision: number } | undefined
   #lastChainGeneration = 0
-  #validatedAfterRetire = new Map<number, string>()
+  // Root queries of retired pages that still had a request in flight. QueryStore stamps
+  // fetchedRevision at commit, so such a request lands with a revision newer than the
+  // reset even though it read the old chain; the next attach must revalidate it.
+  #retiredInFlight = new Set<string>()
   #snapshotCache = new Map<string, { version: number; state: WindowQueryState<T> }>()
   readonly #pagerView: PagerView
 
@@ -570,17 +571,22 @@ export class WindowQueryRef<
     ref.setDisplayName(this.#name ? `${this.#name} [${start}]` : undefined)
     const staleTime = this.#effectiveStaleTime()
     const rootQueryId = ref.rootQueryId()
-    const predatesRebuild =
-      this.#rebuildAfterStart !== undefined &&
-      start > this.#rebuildAfterStart &&
-      (rootQueryId === undefined || this.#validatedAfterRetire.get(start) !== rootQueryId)
-    // When rebuilding over retired pages, a request already in flight for this query
-    // predates the rebuilt chain; wait for it to settle, ignore it, then refetch.
-    const inFlightBeforeAttach = predatesRebuild && ref.rootHasRequestInFlight()
     // Read before subscribing: the root's cached rows are what the rebuilt chain can't
     // trust, even while a cold relation still keeps the page's own snapshot loading.
     const baselineRevision = ref.rootFetchedRevision()
-    const mustRevalidate = !inFlightBeforeAttach && predatesRebuild && baselineRevision > 0
+    const reset = this.#chainReset
+    const retiredInFlight = rootQueryId !== undefined && this.#retiredInFlight.delete(rootQueryId)
+    const cachedBeforeReset =
+      reset !== undefined &&
+      start > reset.start &&
+      baselineRevision > 0 &&
+      baselineRevision <= reset.revision
+    // A request a retirement left in flight read the old chain; wait for it to settle,
+    // ignore it, then refetch. Other in-flight requests are trusted, such as one this
+    // window started after the reset for a page it has since evicted.
+    const inFlightBeforeAttach = retiredInFlight && ref.rootHasRequestInFlight()
+    const mustRevalidate =
+      !inFlightBeforeAttach && (retiredInFlight || cachedBeforeReset) && baselineRevision > 0
     const slot = new PageChainSlot({
       inFlightBeforeAttach,
       mustRevalidate,
@@ -619,7 +625,9 @@ export class WindowQueryRef<
     const page = this.#pages.get(start)
     if (!page || (expectedPage && page !== expectedPage)) return
     const state = page.ref.getSnapshot()
-    const action = page.slot.observe(state, {
+    // Freshness is the root fetch's alone: a relation failing or loading says nothing
+    // about whether the page's rows belong to this chain.
+    const action = page.slot.observe(page.ref.rootState() ?? state, {
       currentRevision: page.ref.rootFetchedRevision(),
     })
     if (action.kind === 'refetch') {
@@ -631,14 +639,6 @@ export class WindowQueryRef<
       // stale cached rows when the refetch fails; surface the failure directly.
       if (state.status === 'success') page.failure = action.error
     } else if (action.kind === 'ready' && state.status === 'success') {
-      const rootQueryId = page.ref.rootQueryId()
-      if (
-        rootQueryId !== undefined &&
-        this.#rebuildAfterStart !== undefined &&
-        start > this.#rebuildAfterStart
-      ) {
-        this.#validatedAfterRetire.set(start, rootQueryId)
-      }
       const metadata = page.ref.rootMetadata()
       page.failure = undefined
       const effect = this.#pager.pageSucceeded(
@@ -654,10 +654,11 @@ export class WindowQueryRef<
       const nextGeneration = this.#pager.chainGeneration ?? 0
       if (nextGeneration !== this.#lastChainGeneration) {
         this.#lastChainGeneration = nextGeneration
-        this.#rebuildAfterStart =
-          this.#rebuildAfterStart === undefined ? start : Math.min(this.#rebuildAfterStart, start)
-        for (const validatedStart of Array.from(this.#validatedAfterRetire.keys())) {
-          if (validatedStart > start) this.#validatedAfterRetire.delete(validatedStart)
+        // An earlier reset further up still applies, so keep the lower start; the newer
+        // revision covers every page fetched before either reset.
+        this.#chainReset = {
+          start: Math.min(this.#chainReset?.start ?? start, start),
+          revision: this.#host.queryStore.fetchRevision,
         }
       }
       this.#applyPageSuccessEffect(start, effect)
@@ -697,6 +698,8 @@ export class WindowQueryRef<
     if (page && !page.failure && !page.slot.isPending && state?.status === 'success') {
       state.data.forEach((item, index) => retired.set(start + index, item))
     }
+    const inFlightQueryId = page?.ref.rootHasRequestInFlight() ? page.ref.rootQueryId() : undefined
+    if (inFlightQueryId !== undefined) this.#retiredInFlight.add(inFlightQueryId)
     this.#dropPage(start)
   }
 
@@ -900,9 +903,9 @@ export class WindowQueryRef<
     this.#pages.clear()
     this.#pager.reset()
     this.#retired = null
-    this.#rebuildAfterStart = undefined
+    this.#chainReset = undefined
     this.#lastChainGeneration = this.#pager.chainGeneration ?? 0
-    this.#validatedAfterRetire.clear()
+    this.#retiredInFlight.clear()
     this.#data = EMPTY_DATA
     this.#total = undefined
     this.#snapshotCache.clear()

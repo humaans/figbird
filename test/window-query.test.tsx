@@ -495,6 +495,7 @@ function createCursorWindowApp(
   let emptyPageAt: number | null = null
   const heldCursors = new Map<string | null, Promise<void>>()
   let heldOwners: Promise<void> | null = null
+  let ownerFailure: Error | null = null
   const calls: CursorCall[] = []
   const listeners = new Map<string, Set<(item: unknown) => void>>()
   const cursorService = {
@@ -539,6 +540,7 @@ function createCursorWindowApp(
   const ownerService = {
     async find(params: FeathersParams = {}) {
       if (heldOwners) await heldOwners
+      if (ownerFailure) throw ownerFailure
       const id = ((params.query ?? {}) as { id?: number | { $in?: number[] } }).id
       const ids = typeof id === 'number' ? [id] : (id?.$in ?? [])
       const data = ids.map(ownerId => ({ id: ownerId, name: `Owner ${ownerId}` }))
@@ -577,6 +579,9 @@ function createCursorWindowApp(
     figbird,
     failWith(error: Error | null) {
       failure = error
+    },
+    failOwners(error: Error | null) {
+      ownerFailure = error
     },
     failAt(index: number | null, error: Error | null) {
       failAtIndex = index
@@ -2231,4 +2236,89 @@ test('CursorChain: observing a terminal page with nothing after it does not bump
   )
   t.deepEqual(shrunk.retire, [4])
   t.is(chain.generation, 1)
+})
+
+test('window query: a page fetched after a cursor chain rebuild is trusted without a second fetch', async t => {
+  const rows = makeRows(8)
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  let unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 }, staleTime: Infinity })
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Shrink to page 0 and shift it, so the rebuilt chain retires page 2.
+  unsub()
+  unsub = ref.subscribe(() => {}, { range: { start: 0, end: 2 }, staleTime: Infinity })
+  const inserted: Item = { id: 99, rank: 0, title: 'New top', ownerId: 1 }
+  app.replaceRows([inserted, ...rows])
+  app.emit('created', inserted)
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Something else fetches cursor:2 on the rebuilt chain.
+  const fresh = app.figbird.queryDesc(
+    {
+      serviceName: 'items',
+      method: 'find',
+      params: { query: { $sort: { rank: 1 } } },
+      page: { limit: 2, after: 'cursor:2', includeTotal: false },
+    },
+    {
+      realtime: 'disabled',
+      fetchPolicy: 'swr',
+      gcOnUnsubscribe: true,
+      server: true,
+    } as QueryConfig<Item[], unknown> & QueryLifecycleConfig,
+  )
+  t.teardown(fresh.subscribe(() => {}, { staleTime: 0 }))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const cursor2Calls = app.calls.filter(call => call.after === 'cursor:2').length
+
+  unsub()
+  unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 }, staleTime: Infinity })
+  t.teardown(() => unsub())
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  const settled = ref.getSnapshot({ start: 0, end: 4 })
+  t.is(settled.status, 'success')
+  t.deepEqual(
+    [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
+    [99, 1, 2, 3],
+  )
+  t.is(app.calls.filter(call => call.after === 'cursor:2').length, cursor2Calls)
+})
+
+test('window query: a relation failing during cursor revalidation keeps the revalidated rows', async t => {
+  const rows = makeRows(8)
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc').related('owner'), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const range = { start: 0, end: 4 }
+  const read = readSettledWindow(ref, range, Infinity)
+  await read.promise
+  t.teardown(read.unsubscribe)
+
+  // Shift page 0 so page 2 revalidates its warm cursor:2 rows. The root refetch succeeds
+  // with the rebuilt rows; only the owners refetched alongside it fail.
+  app.failOwners(new Error('owners failed'))
+  const inserted: Item = { id: 99, rank: 0, title: 'New top', ownerId: 2 }
+  app.replaceRows([inserted, ...rows])
+  app.emit('created', inserted)
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  const settled = ref.getSnapshot(range)
+  t.is(settled.status, 'success')
+  t.deepEqual(
+    [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
+    [99, 1, 2, 3],
+  )
 })

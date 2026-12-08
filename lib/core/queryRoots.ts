@@ -209,8 +209,10 @@ export class PagedQueryRoot<
   #realtime: InspectedPagination['realtime']
 
   #pages: Array<PagedPage<TMeta>> = []
-  #page0Settled = false
-  #chainReset = false
+  // Follow-up page queries a chain reset dropped while their request was in flight.
+  // That request read the old chain but commits with a fresh fetchedRevision, so the
+  // next attach of the same query must revalidate it rather than trust the revision.
+  #droppedInFlight = new Set<string>()
   #staleTime = 0
   #isLoadingMore = false
   #loadMoreError: Error | null = null
@@ -306,13 +308,12 @@ export class PagedQueryRoot<
     const queryRef = this.#makePageRef(pageIndex, after)
     const previousPage = this.#pages.at(-1)
     // A retained follow-up page continues the chain only if it was fetched after the
-    // page it follows — and a sequential chain never trusts one after a reset: a
-    // late-committing pre-reset request carries a higher fetchedRevision too, so it
-    // could otherwise satisfy loadMore().
+    // page it follows, and not by a request a reset dropped mid-flight: that request
+    // commits late with a higher fetchedRevision and could otherwise satisfy loadMore().
+    const droppedInFlight = this.#droppedInFlight.delete(queryRef.details().queryId)
     const continuesChain =
       !previousPage ||
-      (queryRef.fetchedRevision() > previousPage.ref.fetchedRevision() &&
-        !(this.#sequential && this.#chainReset))
+      (!droppedInFlight && queryRef.fetchedRevision() > previousPage.ref.fetchedRevision())
     // A request already in flight for a follow-up cursor page was not started by this
     // chain (e.g. a rebuild reusing query ids or a dropped loadMore still in flight). An
     // offset page is addressed by position alone, so any response for it is that page.
@@ -348,12 +349,13 @@ export class PagedQueryRoot<
   }
 
   #onPageState(page: PagedPage<TMeta>, state: QueryState<unknown[], TMeta> | undefined): void {
-    if (this.#sequential && page.index === 0 && state?.isFetching) {
-      if (this.#pages.length > 1 || this.#reconcile.phase === 'failed') {
-        this.#beginReconcile()
-      } else if (this.#page0Settled) {
-        this.#chainReset = true
-      }
+    if (
+      this.#sequential &&
+      page.index === 0 &&
+      state?.isFetching &&
+      (this.#pages.length > 1 || this.#reconcile.phase === 'failed')
+    ) {
+      this.#beginReconcile()
     }
 
     if (!state) return
@@ -392,7 +394,6 @@ export class PagedQueryRoot<
     if (state.status !== 'success') return
 
     if (!terminalError) {
-      if (!state.isFetching && page.index === 0) this.#page0Settled = true
       if (page.onLoadMoreError && !state.isFetching) {
         page.onLoadMoreError = undefined
         this.#isLoadingMore = false
@@ -552,7 +553,6 @@ export class PagedQueryRoot<
 
   /** Manual refetch deliberately resets the cursor chain to page zero. */
   refetch(graph?: QueryGraphRef): void {
-    this.#chainReset = true
     this.#reconcile = { phase: 'idle' }
     this.#dropFollowupPages()
     const firstPage = this.#pages[0]
@@ -577,8 +577,7 @@ export class PagedQueryRoot<
   }
 
   teardown(): void {
-    this.#page0Settled = false
-    this.#chainReset = false
+    this.#droppedInFlight.clear()
     this.#cursorEventUnsub?.()
     this.#cursorEventUnsub = null
     this.#cursorInvalidationUnsub?.()
@@ -604,7 +603,6 @@ export class PagedQueryRoot<
     const targetPages = current.phase === 'idle' ? this.#pages.length : current.targetPages
     if (targetPages <= 1 && current.phase === 'idle') return
     const rows = current.phase === 'idle' ? this.#allPagesData() : current.rows
-    this.#chainReset = true
     this.#dropFollowupPages()
     const firstPage = this.#pages[0]
     if (firstPage) {
@@ -640,7 +638,6 @@ export class PagedQueryRoot<
   #abortReconcile(error: Error): void {
     const current = this.#reconcile
     if (current.phase !== 'running') return
-    this.#chainReset = true
     this.#reconcile = {
       phase: 'failed',
       targetPages: current.targetPages,
@@ -660,7 +657,11 @@ export class PagedQueryRoot<
 
   #dropFollowupPages(): void {
     for (let index = 1; index < this.#pages.length; index++) {
-      this.#pages[index]?.unsubscribe()
+      const page = this.#pages[index]!
+      if (this.#sequential && page.ref.hasRequestInFlight()) {
+        this.#droppedInFlight.add(page.ref.details().queryId)
+      }
+      page.unsubscribe()
     }
     this.#pages.length = Math.min(1, this.#pages.length)
   }
