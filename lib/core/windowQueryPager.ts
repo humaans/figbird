@@ -57,6 +57,7 @@ export interface WindowPagerConfig {
 }
 
 export interface WindowPager {
+  readonly chainGeneration?: number
   targetStarts(range: PagerRange, preloadPages: number, total: number | undefined): number[]
   requiredStarts(range: PagerRange, view: PagerView): number[]
   fetchingStarts(range: PagerRange, preloadPages: number, view: PagerView): number[]
@@ -192,6 +193,10 @@ export class CursorWindowPager implements WindowPager {
   constructor(config: WindowPagerConfig, cursorStability: 'ordering' | undefined) {
     this.#config = config
     this.#chain = new CursorChain(cursorStability)
+  }
+
+  get chainGeneration(): number {
+    return this.#chain.generation
   }
 
   targetStarts(range: PagerRange, preloadPages: number, total: number | undefined): number[] {

@@ -319,6 +319,12 @@ export class RelationalQueryRef<
     )
   }
 
+  /** @internal Cached QueryStore id for the underlying single root query. */
+  rootQueryId(): string | undefined {
+    if (this.#ast.kind === 'paginate') return undefined
+    return this.#singleRootQueryRef().hash()
+  }
+
   /** @internal True when the underlying single root query already has a request in flight. */
   rootHasRequestInFlight(): boolean {
     if (this.#ast.kind === 'paginate') return false

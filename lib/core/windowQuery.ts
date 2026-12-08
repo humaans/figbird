@@ -169,10 +169,14 @@ export class WindowQueryRef<
   // shown until the rebuild settles. Pages the rebuild creates must not trust the
   // query cache, which still holds rows fetched along the old chain.
   #retired: Map<number, T> | null = null
-  // Root fetch revision at the last chain retirement so descendant pages attached
-  // after #retired clears (e.g. after a failed retry or scroll-back) still revalidate
-  // cached or in-flight entries that predate the rebuilt chain.
-  #rebuildMinRevision: number | undefined
+  // Tracks the lowest start index after which descendants were retired, along with
+  // the queryIds freshly validated at each start since that retirement. Because
+  // QueryStore stamps fetchedRevision at commit time, a pre-retirement in-flight
+  // request can commit later with a higher revision; tracking validated (start, queryId)
+  // pairs ensures unvalidated descendants always revalidate even after #retired clears.
+  #rebuildAfterStart: number | undefined
+  #lastChainGeneration = 0
+  #validatedAfterRetire = new Map<number, string>()
   #snapshotCache = new Map<string, { version: number; state: WindowQueryState<T> }>()
   readonly #pagerView: PagerView
 
@@ -565,11 +569,11 @@ export class WindowQueryRef<
     )
     ref.setDisplayName(this.#name ? `${this.#name} [${start}]` : undefined)
     const staleTime = this.#effectiveStaleTime()
+    const rootQueryId = ref.rootQueryId()
     const predatesRebuild =
-      this.#retired !== null ||
-      (start > 0 &&
-        this.#rebuildMinRevision !== undefined &&
-        ref.rootFetchedRevision() <= this.#rebuildMinRevision)
+      this.#rebuildAfterStart !== undefined &&
+      start > this.#rebuildAfterStart &&
+      (rootQueryId === undefined || this.#validatedAfterRetire.get(start) !== rootQueryId)
     // When rebuilding over retired pages, a request already in flight for this query
     // predates the rebuilt chain; wait for it to settle, ignore it, then refetch.
     const inFlightBeforeAttach = predatesRebuild && ref.rootHasRequestInFlight()
@@ -620,6 +624,14 @@ export class WindowQueryRef<
       // stale cached rows when the refetch fails; surface the failure directly.
       if (state.status === 'success') page.failure = action.error
     } else if (action.kind === 'ready' && state.status === 'success') {
+      const rootQueryId = page.ref.rootQueryId()
+      if (
+        rootQueryId !== undefined &&
+        this.#rebuildAfterStart !== undefined &&
+        start > this.#rebuildAfterStart
+      ) {
+        this.#validatedAfterRetire.set(start, rootQueryId)
+      }
       const metadata = page.ref.rootMetadata()
       page.failure = undefined
       const effect = this.#pager.pageSucceeded(
@@ -632,6 +644,15 @@ export class WindowQueryRef<
         },
         this.#pagerView,
       )
+      const nextGeneration = this.#pager.chainGeneration ?? 0
+      if (nextGeneration !== this.#lastChainGeneration) {
+        this.#lastChainGeneration = nextGeneration
+        this.#rebuildAfterStart =
+          this.#rebuildAfterStart === undefined ? start : Math.min(this.#rebuildAfterStart, start)
+        for (const validatedStart of Array.from(this.#validatedAfterRetire.keys())) {
+          if (validatedStart > start) this.#validatedAfterRetire.delete(validatedStart)
+        }
+      }
       this.#applyPageSuccessEffect(start, effect)
     }
     this.#rebuildData()
@@ -645,8 +666,6 @@ export class WindowQueryRef<
 
   #applyPageSuccessEffect(start: number, effect: PagerSuccessEffect): void {
     if (effect.retire) {
-      this.#rebuildMinRevision =
-        this.#pages.get(start)?.ref.rootFetchedRevision() ?? this.#host.queryStore.fetchRevision
       for (const retiredStart of effect.retire) this.#retirePage(retiredStart)
       this.#pagerEpoch += 1
     }
@@ -874,7 +893,9 @@ export class WindowQueryRef<
     this.#pages.clear()
     this.#pager.reset()
     this.#retired = null
-    this.#rebuildMinRevision = undefined
+    this.#rebuildAfterStart = undefined
+    this.#lastChainGeneration = this.#pager.chainGeneration ?? 0
+    this.#validatedAfterRetire.clear()
     this.#data = EMPTY_DATA
     this.#total = undefined
     this.#snapshotCache.clear()

@@ -45,7 +45,7 @@ export function buildCursorPageDescriptor(
   }
 }
 
-export type PageSlotPhase = 'awaiting-stale-flight' | 'revalidating' | 'fresh'
+export type PageSlotPhase = 'awaiting-stale-flight' | 'revalidating' | 'failed' | 'fresh'
 
 export type PageSlotAction =
   | { kind: 'ignore' }
@@ -68,7 +68,10 @@ export interface PageSlotSnapshot {
  * - `awaiting-stale-flight`: an in-flight request predating this chain epoch must settle
  *   first; ignore its response, then trigger `refetch()` and enter `revalidating`.
  * - `revalidating`: hide stale cached rows until this epoch's refetch settles; if that
- *   refetch fails, surface `revalidation-failed` instead of trusting stale cached rows.
+ *   refetch fails, enter `failed` and surface `revalidation-failed` instead of trusting
+ *   stale cached rows.
+ * - `failed`: revalidation failed; keep ignoring stale cached rows until a newer fetch
+ *   starts or commits.
  * - `fresh`: responses belong to this chain epoch.
  */
 export class PageChainSlot {
@@ -105,7 +108,7 @@ export class PageChainSlot {
 
   /** True while cached rows or an in-flight request predate this chain epoch. */
   get isPending(): boolean {
-    return this.#phase !== 'fresh'
+    return this.#phase === 'awaiting-stale-flight' || this.#phase === 'revalidating'
   }
 
   /** Transition a slot to revalidating (e.g. when refetching stale cached rows or protocol errors). */
@@ -132,13 +135,31 @@ export class PageChainSlot {
       return { kind: 'refetch' }
     }
 
+    if (this.#phase === 'failed') {
+      if (state.isFetching) {
+        this.#phase = 'revalidating'
+        this.#sawFetch = true
+        return { kind: 'ignore' }
+      }
+      if (
+        !state.error &&
+        this.#baselineRevision !== undefined &&
+        options?.currentRevision !== undefined &&
+        options.currentRevision > this.#baselineRevision
+      ) {
+        this.#phase = 'fresh'
+        return { kind: 'ready' }
+      }
+      return { kind: 'ignore' }
+    }
+
     if (this.#phase === 'revalidating') {
       if (state.isFetching) {
         this.#sawFetch = true
         return { kind: 'ignore' }
       }
       if (state.error) {
-        this.#phase = 'fresh'
+        this.#phase = 'failed'
         return { kind: 'revalidation-failed', error: state.error }
       }
       if (
@@ -188,6 +209,7 @@ interface RootChainSignature {
  */
 export class CursorChain {
   readonly #cursorStability: 'ordering' | undefined
+  #generation = 0
   #cursorAt = new Map<number, PageCursor | undefined>([[0, undefined]])
   #terminalIndex: number | undefined
   #serverTotal: number | undefined
@@ -195,6 +217,11 @@ export class CursorChain {
 
   constructor(cursorStability: 'ordering' | undefined) {
     this.#cursorStability = cursorStability
+  }
+
+  /** Monotonic counter incremented whenever checkpoints after a page are invalidated. */
+  get generation(): number {
+    return this.#generation
   }
 
   get terminalIndex(): number | undefined {
@@ -240,6 +267,7 @@ export class CursorChain {
         this.#terminalIndex = this.#serverTotal
         if (this.#serverTotal === undefined) setTotal(undefined)
       }
+      this.#generation += 1
     }
 
     if (page.start === 0) {
@@ -321,6 +349,7 @@ export class CursorChain {
   }
 
   reset(): void {
+    this.#generation += 1
     this.#cursorAt = new Map([[0, undefined]])
     this.#terminalIndex = undefined
     this.#serverTotal = undefined

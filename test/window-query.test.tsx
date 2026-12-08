@@ -1697,7 +1697,7 @@ test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalida
   )
   t.is(slot.phase, 'revalidating')
 
-  // When the revalidation fails, surface revalidation-failed instead of trusting stale cache.
+  // When the revalidation fails, move to 'failed' so stale rows stay hidden on later notifications.
   const err = new Error('revalidation failed')
   t.deepEqual(
     slot.observe(
@@ -1709,23 +1709,51 @@ test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalida
       error: err,
     },
   )
-  t.is(slot.phase, 'fresh')
+  t.is(slot.phase, 'failed')
   t.false(slot.isPending)
 
+  // Subsequent notifications on the stale success payload must keep returning 'ignore'.
+  t.deepEqual(
+    slot.observe(
+      { status: 'success', isFetching: false, error: err },
+      { currentEpoch: 2, currentRevision: 5 },
+    ),
+    { kind: 'ignore' },
+  )
+  t.is(slot.phase, 'failed')
+
+  // Starting a retry fetch from 'failed' transitions back to 'revalidating'.
+  t.deepEqual(
+    slot.observe(
+      { status: 'success', isFetching: true, error: err },
+      { currentEpoch: 2, currentRevision: 5 },
+    ),
+    { kind: 'ignore' },
+  )
+  t.is(slot.phase, 'revalidating')
+  t.deepEqual(
+    slot.observe(
+      { status: 'success', isFetching: false, error: null },
+      { currentEpoch: 2, currentRevision: 6 },
+    ),
+    { kind: 'ready' },
+  )
+  t.is(slot.phase, 'fresh')
+
   // markRevalidating supports retrying a protocol/revalidation error once a newer fetch commits.
-  slot.markRevalidating(5)
+  slot.markRevalidating(6)
   t.is(slot.phase, 'revalidating')
   t.deepEqual(
     slot.observe(
       { status: 'success', isFetching: true, error: null },
-      { currentEpoch: 2, currentRevision: 5 },
+      { currentEpoch: 2, currentRevision: 6 },
     ),
     { kind: 'ignore' },
   )
   t.deepEqual(
     slot.observe(
       { status: 'success', isFetching: false, error: null },
-      { currentEpoch: 2, currentRevision: 6 },
+      { currentEpoch: 2, currentRevision: 7 },
     ),
     { kind: 'ready' },
   )
@@ -1831,6 +1859,105 @@ test('window query: cursor chain rebuild awaits and refetches a stale in-flight 
   await new Promise(resolve => setTimeout(resolve, 20))
   const settled = ref.getSnapshot({ start: 0, end: 4 })
   t.is(settled.status, 'success')
+  t.deepEqual(
+    [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
+    [99, 1, 2, 3],
+  )
+})
+
+test('window query: late commit of pre-retirement cursor page still revalidates after #retired clears', async t => {
+  let serverRows = makeRows(8)
+  const listeners = new Map<string, Set<(item: unknown) => void>>()
+  const holds = new Map<string | null, Array<{ promise: Promise<void>; release(): void }>>()
+  const calls: Array<string | null> = []
+
+  const holdNext = (after: string | null) => {
+    let release = () => {}
+    const promise = new Promise<void>(resolve => {
+      release = resolve
+    })
+    const queue = holds.get(after) ?? []
+    queue.push({ promise, release })
+    holds.set(after, queue)
+    return release
+  }
+
+  const cursorService = {
+    async find(params: FeathersParams = {}) {
+      const query = (params.query ?? {}) as Record<string, unknown>
+      const after = (query.$after as string | null) ?? null
+      const limit = query.$limit as number
+      calls.push(after)
+      const start = after ? Number(after.slice('cursor:'.length)) : 0
+      const snapshot = serverRows.slice(start, start + limit)
+      const total = serverRows.length
+      const end = start + snapshot.length
+      const hold = holds.get(after)?.shift()
+      if (hold) await hold.promise
+      return {
+        data: snapshot,
+        limit,
+        hasPreviousPage: start > 0,
+        hasNextPage: end < total,
+        startCursor: snapshot.length > 0 ? `cursor:${start}` : null,
+        endCursor: snapshot.length > 0 ? `cursor:${end}` : null,
+        ...(query.$total ? { total } : {}),
+      }
+    },
+    on(event: string, listener: (item: unknown) => void) {
+      const set = listeners.get(event) ?? new Set()
+      set.add(listener)
+      listeners.set(event, set)
+    },
+    off(event: string, listener: (item: unknown) => void) {
+      listeners.get(event)?.delete(listener)
+    },
+  }
+
+  const adapter = new FeathersAdapter(
+    { service: () => cursorService as unknown as FeathersService },
+    { pagination: { items: cursorPagination() } },
+  )
+  const figbird = new Figbird({
+    schema,
+    adapter,
+    retry: false,
+    eventBatchInterval: 0,
+    reconcileCooldown: 0,
+  })
+  t.teardown(() => figbird.dispose())
+
+  // Start cursor:2 while held in flight (captures stale [3, 4]).
+  const releaseStale = holdNext('cursor:2')
+  const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  let unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 }, staleTime: Infinity })
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Shrink viewport to page 0 only, then shift page 0 so page 2 is retired and #retired clears.
+  unsub()
+  unsub = ref.subscribe(() => {}, { range: { start: 0, end: 2 }, staleTime: Infinity })
+  const inserted: Item = { id: 99, rank: 0, title: 'New top', ownerId: 1 }
+  serverRows = [inserted, ...serverRows]
+  for (const listener of listeners.get('created') ?? []) listener(inserted)
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Now the pre-retirement cursor:2 commits with a HIGHER fetchedRevision than page 0!
+  releaseStale()
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Expand viewport back to [0, 4): page 2 must still revalidate instead of trusting [3, 4].
+  unsub()
+  unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 }, staleTime: Infinity })
+  t.teardown(() => unsub())
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  const settled = ref.getSnapshot({ start: 0, end: 4 })
+  t.is(settled.status, 'success')
+  t.is(calls.filter(after => after === 'cursor:2').length, 2)
   t.deepEqual(
     [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
     [99, 1, 2, 3],
