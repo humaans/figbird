@@ -69,6 +69,7 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
   queryStore: RelationalFilterInvalidationStore & {
     isObservabilityActive(): boolean
     hasRequestInFlight(queryId: string): boolean
+    getFetchedRevision(queryId: string): number
     readonly fetchRevision: number
     readonly boundaryFailures: BoundaryFailures
     /** The instance's value comparator, shared with every store-side sort. */
@@ -322,6 +323,13 @@ export class RelationalQueryRef<
     if (this.#ast.kind === 'paginate') return false
     const { desc, config } = this.#singleRootSpec()
     return this.#host.queryStore.hasRequestInFlight(createQueryId(desc, config))
+  }
+
+  /** @internal Revision of the underlying single root query's last committed fetch (0 before first). */
+  rootFetchedRevision(): number {
+    if (this.#ast.kind === 'paginate') return 0
+    const { desc, config } = this.#singleRootSpec()
+    return this.#host.queryStore.getFetchedRevision(createQueryId(desc, config))
   }
 
   /**
@@ -635,7 +643,6 @@ export class RelationalQueryRef<
     this.#beginGraphRun()
     this.#subscribeToRelationalFilterInvalidations()
 
-    const serviceName = resolveServicePath(this.#schema, this.#ast.service)
     const hasRelations = Object.keys(this.#ast.related).length > 0
     const onChange = () => this.#notifyListeners()
     const onRows = (rows: unknown[]) => {
@@ -644,20 +651,9 @@ export class RelationalQueryRef<
       // entities cause their relations to be fetched.
       if (hasRelations) this.#relations.sync(rows, this.#relationPlans)
     }
-    const matcherConfig = hasRelationalFilter(this.#schema, this.#ast)
-      ? {
-          matcher: this.#createRelationalMatcher(this.#ast),
-          matcherKey: `relfilter:${serviceName}:${hashObject(this.#ast.query)}`,
-        }
-      : {}
-    // `.server()`, or relational filters the client can't evaluate locally.
-    const rootReasons = rootServerReasons(
-      Boolean(this.#ast.server),
-      relationalFilterServerReasons(this.#schema, this.#ast),
-    )
-    const server = rootReasons.length > 0
 
     if (this.#ast.kind === 'paginate') {
+      const { serviceName, matcherConfig, rootReasons, server } = this.#rootQueryContext()
       const { pageSize, includeTotal } = this.#ast
       const pageSource = this.#host.adapter.pageSource?.(serviceName)
       const paginationPlan = planRootPagination(pageSource !== undefined, rootReasons)
@@ -759,10 +755,7 @@ export class RelationalQueryRef<
     this.#scheduleGraphRunCompletion(this.getSnapshot())
   }
 
-  #singleRootSpec(): {
-    desc: QueryDescriptor
-    config: QueryConfig<unknown, unknown> & QueryLifecycleConfig
-  } {
+  #rootQueryContext() {
     const serviceName = resolveServicePath(this.#schema, this.#ast.service)
     const matcherConfig = hasRelationalFilter(this.#schema, this.#ast)
       ? {
@@ -770,11 +763,20 @@ export class RelationalQueryRef<
           matcherKey: `relfilter:${serviceName}:${hashObject(this.#ast.query)}`,
         }
       : {}
+    // `.server()`, or relational filters the client can't evaluate locally.
     const rootReasons = rootServerReasons(
       Boolean(this.#ast.server),
       relationalFilterServerReasons(this.#schema, this.#ast),
     )
     const server = rootReasons.length > 0
+    return { serviceName, matcherConfig, rootReasons, server }
+  }
+
+  #singleRootSpec(): {
+    desc: QueryDescriptor
+    config: QueryConfig<unknown, unknown> & QueryLifecycleConfig
+  } {
+    const { serviceName, matcherConfig, server } = this.#rootQueryContext()
     const desc: QueryDescriptor = this.#rootOverride
       ? this.#rootOverride.descriptor
       : this.#ast.kind === 'get'

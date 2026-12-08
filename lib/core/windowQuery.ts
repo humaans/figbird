@@ -169,6 +169,10 @@ export class WindowQueryRef<
   // shown until the rebuild settles. Pages the rebuild creates must not trust the
   // query cache, which still holds rows fetched along the old chain.
   #retired: Map<number, T> | null = null
+  // Root fetch revision at the last chain retirement so descendant pages attached
+  // after #retired clears (e.g. after a failed retry or scroll-back) still revalidate
+  // cached or in-flight entries that predate the rebuilt chain.
+  #rebuildMinRevision: number | undefined
   #snapshotCache = new Map<string, { version: number; state: WindowQueryState<T> }>()
   readonly #pagerView: PagerView
 
@@ -342,7 +346,7 @@ export class WindowQueryRef<
       if (page.slot.phase === 'awaiting-stale-flight') continue
       if (page.failure) {
         page.failure = undefined
-        page.slot.markRevalidating()
+        page.slot.markRevalidating(page.ref.rootFetchedRevision())
       }
       page.ref.refetch()
     }
@@ -378,7 +382,7 @@ export class WindowQueryRef<
       if (state.status === 'error' || page.failure) {
         if (page.failure) {
           page.failure = undefined
-          page.slot.markRevalidating()
+          page.slot.markRevalidating(page.ref.rootFetchedRevision())
         }
         page.ref.refetch()
       }
@@ -561,10 +565,15 @@ export class WindowQueryRef<
     )
     ref.setDisplayName(this.#name ? `${this.#name} [${start}]` : undefined)
     const staleTime = this.#effectiveStaleTime()
+    const predatesRebuild =
+      this.#retired !== null ||
+      (start > 0 &&
+        this.#rebuildMinRevision !== undefined &&
+        ref.rootFetchedRevision() <= this.#rebuildMinRevision)
     // When rebuilding over retired pages, a request already in flight for this query
     // predates the rebuilt chain; wait for it to settle, ignore it, then refetch.
-    const inFlightBeforeAttach = this.#retired !== null && ref.rootHasRequestInFlight()
-    const slot = new PageChainSlot({ epoch: epochBefore, inFlightBeforeAttach })
+    const inFlightBeforeAttach = predatesRebuild && ref.rootHasRequestInFlight()
+    const slot = new PageChainSlot({ inFlightBeforeAttach })
     const page: WindowPage<T, S, TParams, TMeta, TQuery> = {
       start,
       ref,
@@ -578,9 +587,11 @@ export class WindowQueryRef<
     page.unsubscribe = ref.subscribe(() => this.#pageChanged(start, page), {
       staleTime,
     })
-    if (!inFlightBeforeAttach && this.#retired && ref.getSnapshot().status === 'success') {
-      page.slot.markRevalidating()
-      ref.refetch()
+    if (!inFlightBeforeAttach && predatesRebuild && ref.getSnapshot().status === 'success') {
+      page.slot.markRevalidating(ref.rootFetchedRevision())
+      // ref.subscribe() already starts an SWR fetch when staleTime expired; only call
+      // ref.refetch() when the cached page was still within staleTime.
+      if (!ref.rootHasRequestInFlight()) ref.refetch()
     }
     this.#pageChanged(start, page)
     if (this.#pagerEpoch !== epochBefore) return true
@@ -597,7 +608,9 @@ export class WindowQueryRef<
     const page = this.#pages.get(start)
     if (!page || (expectedPage && page !== expectedPage)) return
     const state = page.ref.getSnapshot()
-    const action = page.slot.observe(page.slot.epoch, state)
+    const action = page.slot.observe(state, {
+      currentRevision: page.ref.rootFetchedRevision(),
+    })
     if (action.kind === 'refetch') {
       page.ref.refetch()
       return
@@ -632,6 +645,8 @@ export class WindowQueryRef<
 
   #applyPageSuccessEffect(start: number, effect: PagerSuccessEffect): void {
     if (effect.retire) {
+      this.#rebuildMinRevision =
+        this.#pages.get(start)?.ref.rootFetchedRevision() ?? this.#host.queryStore.fetchRevision
       for (const retiredStart of effect.retire) this.#retirePage(retiredStart)
       this.#pagerEpoch += 1
     }
@@ -651,8 +666,9 @@ export class WindowQueryRef<
 
   #retirePage(start: number): void {
     const retired = (this.#retired ??= new Map())
-    const state = this.#pages.get(start)?.ref.getSnapshot()
-    if (state?.status === 'success') {
+    const page = this.#pages.get(start)
+    const state = page?.ref.getSnapshot()
+    if (page && !page.failure && !page.slot.isPending && state?.status === 'success') {
       state.data.forEach((item, index) => retired.set(start + index, item))
     }
     this.#dropPage(start)
@@ -710,7 +726,7 @@ export class WindowQueryRef<
       if (force && (page.failure || pageState.status === 'error')) {
         if (page.failure) {
           page.failure = undefined
-          page.slot.markRevalidating()
+          page.slot.markRevalidating(page.ref.rootFetchedRevision())
           clearedFailure = true
         }
         page.ref.refetch()
@@ -858,6 +874,7 @@ export class WindowQueryRef<
     this.#pages.clear()
     this.#pager.reset()
     this.#retired = null
+    this.#rebuildMinRevision = undefined
     this.#data = EMPTY_DATA
     this.#total = undefined
     this.#snapshotCache.clear()

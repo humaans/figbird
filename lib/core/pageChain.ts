@@ -74,21 +74,26 @@ export interface PageSlotSnapshot {
 export class PageChainSlot {
   readonly epoch: number
   #phase: PageSlotPhase
+  #sawFetch = false
+  #baselineRevision: number | undefined
 
   constructor({
-    epoch,
+    epoch = 0,
     inFlightBeforeAttach = false,
     mustRevalidate = false,
+    baselineRevision,
   }: {
-    epoch: number
+    epoch?: number
     inFlightBeforeAttach?: boolean
     mustRevalidate?: boolean
-  }) {
+    baselineRevision?: number
+  } = {}) {
     this.epoch = epoch
     if (inFlightBeforeAttach) {
       this.#phase = 'awaiting-stale-flight'
     } else if (mustRevalidate) {
       this.#phase = 'revalidating'
+      this.#baselineRevision = baselineRevision
     } else {
       this.#phase = 'fresh'
     }
@@ -104,24 +109,47 @@ export class PageChainSlot {
   }
 
   /** Transition a slot to revalidating (e.g. when refetching stale cached rows or protocol errors). */
-  markRevalidating(): void {
+  markRevalidating(baselineRevision?: number): void {
     this.#phase = 'revalidating'
+    this.#sawFetch = false
+    this.#baselineRevision = baselineRevision
   }
 
-  /** Observe the backing query's latest state against the chain's active epoch. */
-  observe(currentEpoch: number, state: PageSlotSnapshot): PageSlotAction {
-    if (this.epoch !== currentEpoch) return { kind: 'ignore' }
+  /** Observe the backing query's latest state against the chain's active epoch and fetch revision. */
+  observe(
+    state: PageSlotSnapshot,
+    options?: { currentEpoch?: number; currentRevision?: number },
+  ): PageSlotAction {
+    if (options?.currentEpoch !== undefined && this.epoch !== options.currentEpoch) {
+      return { kind: 'ignore' }
+    }
 
     if (this.#phase === 'awaiting-stale-flight') {
       if (state.isFetching) return { kind: 'ignore' }
       this.#phase = 'revalidating'
+      this.#sawFetch = false
+      this.#baselineRevision = options?.currentRevision
       return { kind: 'refetch' }
     }
 
     if (this.#phase === 'revalidating') {
-      if (state.isFetching) return { kind: 'ignore' }
+      if (state.isFetching) {
+        this.#sawFetch = true
+        return { kind: 'ignore' }
+      }
+      if (state.error) {
+        this.#phase = 'fresh'
+        return { kind: 'revalidation-failed', error: state.error }
+      }
+      if (
+        !this.#sawFetch ||
+        (this.#baselineRevision !== undefined &&
+          options?.currentRevision !== undefined &&
+          options.currentRevision <= this.#baselineRevision)
+      ) {
+        return { kind: 'ignore' }
+      }
       this.#phase = 'fresh'
-      if (state.error) return { kind: 'revalidation-failed', error: state.error }
       return { kind: 'ready' }
     }
 

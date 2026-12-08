@@ -318,6 +318,7 @@ export class PagedQueryRoot<
       epoch: this.#chainEpoch,
       inFlightBeforeAttach,
       mustRevalidate: needsRevalidation && isSettledSuccess,
+      baselineRevision: queryRef.fetchedRevision(),
     })
     const page: PagedPage<TMeta> = {
       index: pageIndex,
@@ -354,7 +355,10 @@ export class PagedQueryRoot<
     }
 
     if (!state) return
-    const action = page.slot.observe(this.#chainEpoch, state)
+    const action = page.slot.observe(state, {
+      currentEpoch: this.#chainEpoch,
+      currentRevision: page.ref.fetchedRevision(),
+    })
     if (action.kind === 'ignore') return
     if (action.kind === 'refetch') {
       page.ref.refetch()
@@ -373,6 +377,9 @@ export class PagedQueryRoot<
         const onError = page.onLoadMoreError
         page.onLoadMoreError = undefined
         onError(terminalError)
+        // Re-sync relation queries after popping a failed follow-up page whose
+        // cached rows may have already been exposed on attach.
+        this.#onRows(this.#allPagesData())
         return
       }
       if (this.#reconcile.phase === 'running') {
