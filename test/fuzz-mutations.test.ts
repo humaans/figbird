@@ -337,7 +337,7 @@ test('fuzz: optimistic mutations, queues, transactions, and out-of-order echoes 
 
       const steps = 28
       for (let step = 0; step < steps; step++) {
-        const action = rng.int(12)
+        const action = rng.int(13)
         const ids = knownIds()
 
         if (action === 0) {
@@ -378,9 +378,9 @@ test('fuzz: optimistic mutations, queues, transactions, and out-of-order echoes 
           trace.push(`queuePatch(${id})`)
           queue.m.notes.patch(id, { text: `q-${step}` }).catch(() => {})
         } else if (action === 5 && ids.length >= 2) {
-          // Atomic transaction across 2 distinct records
-          const a = ids[rng.int(ids.length)]!
-          const b = ids.find(id => id !== a)!
+          // Atomic transaction across 2 random distinct records
+          const a = rng.pick(ids)
+          const b = rng.pick(ids.filter(id => id !== a))
           trace.push(`tx(${a},${b})`)
           env.figbird
             .transaction(({ m }) => {
@@ -388,19 +388,31 @@ test('fuzz: optimistic mutations, queues, transactions, and out-of-order echoes 
               m.notes.patch(b, { text: `tx-${step}-b`, tag: rng.bool() ? 'x' : 'y' })
             })
             .catch(() => {})
-        } else if (action <= 8 && env.pendingRpcs.length > 0) {
+        } else if (action === 6 && ids.length > 0) {
+          // Optimistic full-record update
+          const id = rng.pick(ids)
+          const next: Note = {
+            id,
+            text: `u-${step}`,
+            rank: rng.int(12),
+            tag: rng.bool() ? 'x' : 'y',
+            updatedAt: 5,
+          }
+          trace.push(`update(${id})`)
+          env.figbird.m.notes.update(id, next).catch(() => {})
+        } else if (action <= 9 && env.pendingRpcs.length > 0) {
           // Complete a random pending RPC (with 25% server failure rate)
           const idx = rng.int(env.pendingRpcs.length)
           const rpc = env.pendingRpcs.splice(idx, 1)[0]!
           const fail = rng.bool(0.25)
           trace.push(`rpc:${rpc.label}:${fail ? 'fail' : 'ok'}`)
           rpc.complete(fail)
-        } else if (action === 9 && env.pendingEchoes.length > 0) {
+        } else if (action === 10 && env.pendingEchoes.length > 0) {
           // Deliver the next FIFO realtime echo from the server socket
           const echo = env.pendingEchoes.shift()!
           trace.push(echo.label)
           echo.fire()
-        } else if (action === 10 && env.server.size > 0) {
+        } else if (action === 11 && env.server.size > 0) {
           // Emit a stale older realtime echo (must be ignored)
           const id = rng.pick([...env.server.keys()])
           trace.push(`staleEcho(${id})`)

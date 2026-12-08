@@ -27,6 +27,7 @@ const schema = createSchema({
 interface PendingRequest {
   label: string
   resolve(): void
+  reject(error: Error): void
 }
 
 type Mode = 'offset' | 'cursor-opaque' | 'cursor-ordering'
@@ -118,10 +119,11 @@ function createFuzzPaginationEnv(
         label = `${mode}(after=${after ?? 'null'},limit=${limit})`
       }
 
-      return new Promise(resolve => {
+      return new Promise((resolve, reject) => {
         pending.push({
           label,
           resolve: () => resolve(response),
+          reject,
         })
       })
     },
@@ -272,11 +274,16 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
       for (let step = 0; step < steps; step++) {
         const action = rng.int(10)
         if (action <= 2 && env.pending.length > 0) {
-          // Resolve a random in-flight request (tests out-of-order settlement!)
+          // Settle a random in-flight request (out-of-order, with occasional transient failures)
           const idx = rng.int(env.pending.length)
           const req = env.pending.splice(idx, 1)[0]!
-          trace.push(`resolve(${req.label})`)
-          req.resolve()
+          if (rng.bool(0.2)) {
+            trace.push(`reject(${req.label})`)
+            req.reject(new Error(`transient-${step}`))
+          } else {
+            trace.push(`resolve(${req.label})`)
+            req.resolve()
+          }
         } else if (action <= 5) {
           trace.push(env.mutateServer(rng, nextIdRef))
         } else if (action === 6) {
@@ -297,6 +304,22 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
       }
 
       await env.drainAll()
+      // Recover from any transient failure injected during the fuzz run:
+      // loadMore() retries failed prefix rebuilds; refetch() recovers cold/background errors.
+      for (let recover = 0; recover < 3; recover++) {
+        const current = ref.getSnapshot()
+        if (current.status === 'error' || current.error !== null) {
+          trace.push('recover:refetch()')
+          ref.refetch()
+          await env.drainAll()
+        } else if (current.pagination?.loadMoreError) {
+          trace.push('recover:loadMore()')
+          ref.loadMore()
+          await env.drainAll()
+        } else {
+          break
+        }
+      }
 
       const snap = ref.getSnapshot()
       const ctx = trace.join(' -> ')
@@ -387,8 +410,13 @@ test('fuzz: window() converges to exact visible server slice across offset and c
         if (action <= 2 && env.pending.length > 0) {
           const idx = rng.int(env.pending.length)
           const req = env.pending.splice(idx, 1)[0]!
-          trace.push(`resolve(${req.label})`)
-          req.resolve()
+          if (rng.bool(0.2)) {
+            trace.push(`reject(${req.label})`)
+            req.reject(new Error(`transient-${step}`))
+          } else {
+            trace.push(`resolve(${req.label})`)
+            req.resolve()
+          }
         } else if (action <= 5) {
           trace.push(env.mutateServer(rng, nextIdRef))
         } else if (action <= 7) {
@@ -410,6 +438,17 @@ test('fuzz: window() converges to exact visible server slice across offset and c
       }
 
       await env.drainAll()
+      // Recover from any transient page or revalidation failure injected during the fuzz run.
+      for (let recover = 0; recover < 3; recover++) {
+        const current = ref.getSnapshot(range)
+        if (current.status === 'error' || current.error !== null) {
+          trace.push('recover:refetch()')
+          ref.refetch()
+          await env.drainAll()
+        } else {
+          break
+        }
+      }
 
       const snap = ref.getSnapshot(range)
       const ctx = trace.join(' -> ')
