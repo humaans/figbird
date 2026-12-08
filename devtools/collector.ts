@@ -793,25 +793,55 @@ class FigbirdCollector implements Collector {
         )
         if (capturedEvent.kind === 'read:error' && capturedEvent.queryId !== undefined) {
           if (!this.#queries.has(capturedEvent.queryId)) this.#refreshQueries()
-          const record = this.#queries.get(capturedEvent.queryId)
-          if (record) {
-            const capturedErrorDetails = this.#captureValue(errorDetails(capturedEvent.error))
-            record.metrics.lastError = {
-              message: errorMessage(capturedEvent.error),
+          let record = this.#queries.get(capturedEvent.queryId)
+          if (!record) {
+            const placeholder: CapturedQueryState = {
+              queryId: capturedEvent.queryId,
+              generation: 1,
+              serviceName: capturedEvent.serviceName,
+              method: capturedEvent.method,
+              custom: true,
+              query: undefined,
+              classification: 'custom',
+              classificationReasons: [{ code: 'custom-method' }],
+              realtimeStrategy: 'manual',
+              status: 'error',
+              isFetching: false,
+              itemCount: 0,
+              fetchedAt: undefined,
+              subscriberCount: 0,
+            }
+            record = makePlaceholderQueryRecord(
+              placeholder,
+              this.#realtimeByService.get(capturedEvent.serviceName) ?? 0,
               at,
-              generation: record.lastKnown.generation,
-              ...(capturedErrorDetails === undefined
-                ? {}
-                : { details: retainedValue(capturedErrorDetails) }),
-            }
-            if (capturedErrorDetails !== undefined) {
-              this.#retainQueryError(
-                capturedEvent.queryId,
-                record.metrics,
-                capturedErrorDetails,
-                at,
-              )
-            }
+              false,
+              this.#spanLimit,
+            )
+            this.#queries.set(capturedEvent.queryId, record)
+          }
+          record.lastObservedAt = at
+          if (record.lastKnown.status === 'loading') {
+            record.lastKnown = { ...record.lastKnown, status: 'error', isFetching: false }
+          }
+          record.metrics.fetchCount += 1
+          record.metrics.errorCount += 1
+          record.metrics.totalDurationMs += capturedEvent.durationMs
+          record.metrics.lastDurationMs = capturedEvent.durationMs
+          const capturedErrorDetails = this.#captureValue(errorDetails(capturedEvent.error))
+          record.metrics.lastError = {
+            message: errorMessage(capturedEvent.error),
+            at,
+            generation: record.lastKnown.generation,
+            ...(capturedErrorDetails === undefined
+              ? {}
+              : { details: retainedValue(capturedErrorDetails) }),
+          }
+          if (capturedErrorDetails !== undefined) {
+            this.#retainQueryError(capturedEvent.queryId, record.metrics, capturedErrorDetails, at)
+          } else {
+            this.#payloads.release(this.#queryErrorPayloadHandles.get(capturedEvent.queryId))
+            this.#queryErrorPayloadHandles.delete(capturedEvent.queryId)
           }
         }
         break

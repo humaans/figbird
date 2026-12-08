@@ -351,7 +351,7 @@ export class CustomQueryRef<T> {
               void this.#attempt(0, 'follow-up')
               return
             }
-            this.#finish(this.#errorState(error), false)
+            this.#finish(this.#errorState(error))
             return
           }
           void this.#attempt(next, 'retry')
@@ -369,10 +369,10 @@ export class CustomQueryRef<T> {
       : { status: 'error', data: null, error, isFetching: false }
   }
 
-  #finish(nextState: RelationalQueryState<T>, allowFollowup = true): void {
+  #finish(nextState: RelationalQueryState<T>): void {
     this.#state = nextState
     this.#pending = false
-    if (allowFollowup && this.#refetchRequested) {
+    if (this.#refetchRequested) {
       this.#refetchRequested = false
       this.#start('follow-up')
       return
