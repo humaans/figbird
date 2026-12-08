@@ -15,7 +15,7 @@ import {
   type QueryGraphRef,
   type ServiceState,
 } from './queryTypes.js'
-import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
+import { computeRetryDelay } from './retryDelay.js'
 import { findInsertIndex } from './windowDecision.js'
 import { isCompleteSetQuery } from './windowMaintenance.js'
 
@@ -65,18 +65,6 @@ export function normalizeRetry(retry: number | false): number | false {
   if (retry === Infinity) return Infinity
   if (retry === false || !Number.isFinite(retry) || retry <= 0) return false
   return Math.floor(retry)
-}
-
-export function computeRetryDelay(
-  configured: RetryDelay | undefined,
-  attempt: number,
-  error: Error,
-): number {
-  if (configured === undefined) return defaultRetryDelay(attempt)
-  return resolveRetryDelay(
-    () => (typeof configured === 'function' ? configured(attempt, error) : configured),
-    defaultRetryDelay(attempt),
-  )
 }
 
 export function appendQueryFetchStat(

@@ -4,9 +4,9 @@ import type { Clock, ClockTimer } from './clock.js'
 import { normalizeError } from './errors.js'
 import type { FetchReason } from './events.js'
 import type { InspectedQuery } from './figbird.js'
+import { computeRetryDelay } from './retryDelay.js'
 import {
   appendQueryFetchStat,
-  computeRetryDelay,
   normalizeRetry,
   type QueryFetchStats,
   type RetryDelay,
