@@ -21,7 +21,6 @@ type ColdRead<T> = PendingRead<T> | SettledRead<T>
 interface FailedReadRetry<T> {
   value: T
   armed: boolean
-  generation: number
 }
 
 /**
@@ -196,7 +195,9 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
       handleHeld()
       return
     }
+    const generation = this.#generation
     queueMicrotask(() => {
+      if (generation !== this.#generation) return
       if (!options.stillFailed()) return
       if (this.owned) handleHeld()
       else options.onUnowned()
@@ -205,12 +206,10 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
 
   /** Armed after this pass so the render that just threw does not consume its own retry. */
   armFailedReadRetry(key: string, value: TRead): void {
-    const prev = this.#failedReadRetries.get(key)
-    const generation = (prev?.generation ?? 0) + 1
-    this.#failedReadRetries.set(key, { value, armed: false, generation })
+    const entry: FailedReadRetry<TRead> = { value, armed: false }
+    this.#failedReadRetries.set(key, entry)
     queueMicrotask(() => {
-      const current = this.#failedReadRetries.get(key)
-      if (current && current.generation === generation) current.armed = true
+      if (this.#failedReadRetries.get(key) === entry) entry.armed = true
     })
   }
 

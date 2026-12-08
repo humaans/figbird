@@ -71,7 +71,7 @@ export class RefRegistry<TRef extends ManagedRef> {
         onEvict: () => {
           if (this.#refs.get(key) === ref) this.#refs.delete(key)
         },
-        onIdle: () => this.trim(ref),
+        onIdle: () => this.trim(ref && this.isCurrent(key, ref) ? ref : undefined),
         onLeaseExpired: () => this.trim(undefined),
       })
       this.#refs.set(key, ref)
