@@ -1107,3 +1107,36 @@ test('cursor paginate: loadMore waits for a first page refetch instead of contin
   await settle()
   t.deepEqual(ids(), [2, 3, 4, 5])
 })
+
+test('cursor paginate: loadMore hides cached rows older than predecessor until revalidation settles', async t => {
+  const initialRows = makeRows(6).map(row => ({ ...row, title: `Item ${row.id}` }))
+  const { figbird, replaceRows, holdNextCursor } = createCursorApp(initialRows)
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  const titles = () => (ref.getSnapshot().data ?? []).map(item => item.title)
+
+  await settle()
+  ref.loadMore()
+  await settle()
+  t.deepEqual(titles(), ['Item 1', 'Item 2', 'Item 3', 'Item 4', 'Item 5', 'Item 6'])
+
+  // Refetch resets to page 0 (advancing page 0's fetchedRevision past cached page 1).
+  replaceRows(initialRows.map(row => (row.id === 5 ? { ...row, title: 'Renamed' } : row)))
+  ref.refetch()
+  await settle()
+  t.deepEqual(titles(), ['Item 1', 'Item 2', 'Item 3'])
+
+  // Calling loadMore() hits cached page 1 (older than page 0): stale ['Item 4', 'Item 5', 'Item 6']
+  // must stay hidden while revalidation is in flight.
+  const release = holdNextCursor('cursor:3')
+  ref.loadMore()
+  await settle()
+  t.true(ref.getSnapshot().pagination?.isLoadingMore)
+  t.deepEqual(titles(), ['Item 1', 'Item 2', 'Item 3'])
+
+  release()
+  await settle()
+  t.false(ref.getSnapshot().pagination?.isLoadingMore)
+  t.deepEqual(titles(), ['Item 1', 'Item 2', 'Item 3', 'Item 4', 'Renamed', 'Item 6'])
+})

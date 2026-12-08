@@ -1963,3 +1963,66 @@ test('window query: late commit of pre-retirement cursor page still revalidates 
     [99, 1, 2, 3],
   )
 })
+
+test('window query: second subscriber joining after failed cursor revalidation never exposes stale rows', async t => {
+  const rows = makeRows(8)
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const range = { start: 0, end: 4 }
+  const first = readSettledWindow(ref, range, Infinity)
+  await first.promise
+  t.deepEqual(
+    [0, 1, 2, 3].map(index => ref.getSnapshot(range).data.get(index)?.id),
+    [1, 2, 3, 4],
+  )
+
+  // Shift page 0 and fail page 2's revalidation so page 2 holds stale cached rows [3, 4] behind page.failure.
+  app.failAt(2, new Error('revalidation failed'))
+  const inserted: Item = { id: 99, rank: 0, title: 'New top', ownerId: 1 }
+  app.replaceRows([inserted, ...rows])
+  app.emit('created', inserted)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(ref.getSnapshot(range).status, 'error')
+
+  // A second subscriber joins with staleTime: 0 while page 2 is held/failing: stale [99, 1, 3, 4]
+  // must NEVER appear as a successful snapshot.
+  const releaseRetry = app.holdNextCursor('cursor:2')
+  app.failAt(null, null)
+  const observed: Array<{ status: string; ids: Array<number | undefined> }> = []
+  const unsubSecond = ref.subscribe(
+    state => {
+      observed.push({
+        status: state.status,
+        ids: [0, 1, 2, 3].map(index => state.data.get(index)?.id),
+      })
+    },
+    { range, staleTime: 0 },
+  )
+  t.teardown(unsubSecond)
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  const duringRetry = ref.getSnapshot(range)
+  t.not(duringRetry.status, 'success')
+  t.is(duringRetry.data.get(2), undefined)
+  for (const snap of observed) {
+    if (snap.status === 'success') {
+      t.notDeepEqual(snap.ids, [99, 1, 3, 4], 'stale pre-rebuild rows must never leak as success')
+    }
+  }
+
+  releaseRetry()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const recovered = ref.getSnapshot(range)
+  t.is(recovered.status, 'success')
+  t.deepEqual(
+    [0, 1, 2, 3].map(index => recovered.data.get(index)?.id),
+    [99, 1, 2, 3],
+  )
+  first.unsubscribe()
+})
