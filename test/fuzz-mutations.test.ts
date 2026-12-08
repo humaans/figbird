@@ -38,6 +38,7 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
   const listeners = new Map<string, Set<(item: unknown) => void>>()
   const pendingRpcs: PendingRpc[] = []
   const pendingEchoes: Array<{ label: string; fire(): void }> = []
+  let stagedTxEchoes: Array<{ event: string; item: Note; label: string }> | null = null
   let rev = 10
 
   const emit = (event: string, item: Note) => {
@@ -51,6 +52,12 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
     rng: ReturnType<typeof createRng>,
   ) => {
     const copy = { ...item }
+    // Buffer echoes during an atomic transaction so a mid-transaction rollback never
+    // leaks realtime events for operations the server undid.
+    if (stagedTxEchoes !== null) {
+      stagedTxEchoes.push({ event, item: copy, label })
+      return
+    }
     // Keep server socket events FIFO ordered (never delivering an older patch after a
     // newer remove on the same socket), while still racing before or after RPC acks.
     if (pendingEchoes.length === 0 && rng.bool(0.35)) {
@@ -228,7 +235,8 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
           }
           // Snapshot server state for atomic rollback on mid-tx error.
           const backup = new Map([...server.entries()].map(([k, v]) => [k, { ...v }]))
-          const echoCountBefore = pendingEchoes.length
+          const revBefore = rev
+          stagedTxEchoes = []
           try {
             const results: unknown[] = []
             for (const op of operations) {
@@ -242,11 +250,17 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
                 results.push(applyRemove(Number(op.args[0]), rng))
               }
             }
+            const committedEchoes = stagedTxEchoes
+            stagedTxEchoes = null
+            for (const echo of committedEchoes) {
+              enqueueEcho(echo.event, echo.item, echo.label, rng)
+            }
             resolve(results)
           } catch (error) {
+            stagedTxEchoes = null
+            rev = revBefore
             server.clear()
             for (const [k, v] of backup) server.set(k, v)
-            pendingEchoes.length = echoCountBefore
             reject(error)
           }
         },
