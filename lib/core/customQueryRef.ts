@@ -120,11 +120,7 @@ export class CustomQueryRef<T> {
             // A render is suspended on this read; hand it over so settling keeps the lease.
             if (this.#lifetime.awaited) {
               this.#lifetime.handoffToAwaitingRender(() =>
-                this.#lifetime.handleLeaseExpired(
-                  () => !this.#pending && this.#state.status === 'error',
-                  () => this.#host.onAbandoned(),
-                  () => this.#host.onLeaseExpired(),
-                ),
+                this.#handleLeaseExpired(() => this.#host.onLeaseExpired()),
               )
             }
             return false
@@ -176,7 +172,8 @@ export class CustomQueryRef<T> {
 
   /** @internal Restart a cold failure only when its Suspense consumer retries. */
   retryColdStart(): boolean {
-    if (this.#state.status !== 'error' || !this.#lifetime.consumeFailedReadRetry()) return false
+    if (this.#state.status !== 'error' || !this.#lifetime.consumeFailedReadRetry('root'))
+      return false
     this.refetch()
     return true
   }
@@ -200,13 +197,16 @@ export class CustomQueryRef<T> {
 
   /** @internal */
   retainRenderRead(onExpire: () => void): void {
-    this.#lifetime.retainRenderRead(() =>
-      this.#lifetime.handleLeaseExpired(
-        () => !this.#pending && this.#state.status === 'error',
-        () => this.#host.onAbandoned(),
-        onExpire,
-      ),
-    )
+    this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
+  }
+
+  /** Abandon an unowned failed read when its render lease expires; otherwise defer to `fallback`. */
+  #handleLeaseExpired(fallback: () => void): void {
+    if (!this.#lifetime.owned && !this.#pending && this.#state.status === 'error') {
+      this.#host.onAbandoned()
+    } else {
+      fallback()
+    }
   }
 
   /** @internal */

@@ -1,5 +1,5 @@
 import test from 'ava'
-import { RefRegistry, type ManagedRef } from '../lib/core/abandonedReads.js'
+import { RefRegistry, type ManagedRef } from '../lib/core/refRegistry.js'
 import { QueryLifetime } from '../lib/core/queryLifetime.js'
 import { BoundaryFailures } from '../lib/core/renderReadLease.js'
 import { TestClock } from './clock.js'

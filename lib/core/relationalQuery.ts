@@ -856,7 +856,7 @@ export class RelationalQueryRef<
    * eviction, a retry interns a fresh ref and cold-starts.
    */
   retryColdStart(): boolean {
-    if (this.getSnapshot().status !== 'error' || !this.#lifetime.consumeFailedReadRetry())
+    if (this.getSnapshot().status !== 'error' || !this.#lifetime.consumeFailedReadRetry('root'))
       return false
     this.refetch()
     return true
@@ -899,12 +899,10 @@ export class RelationalQueryRef<
     this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
   }
 
+  /** Drop an unowned failed read when its render lease expires; otherwise defer to `fallback`. */
   #handleLeaseExpired(fallback: () => void): void {
-    this.#lifetime.handleLeaseExpired(
-      () => this.getSnapshot().status === 'error',
-      () => this.#cleanup(),
-      fallback,
-    )
+    if (!this.#lifetime.owned && this.getSnapshot().status === 'error') this.#cleanup()
+    else fallback()
   }
 
   canEvictAbandonedRead(): boolean {

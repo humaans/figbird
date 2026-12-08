@@ -117,16 +117,6 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
     this.#renderRead.settled(failed)
   }
 
-  /** Drop an unowned failed read when its render lease expires; otherwise defer to caller. */
-  handleLeaseExpired(
-    shouldAbandon: () => boolean,
-    abandon: () => void,
-    fallback: () => void,
-  ): void {
-    if (!this.owned && shouldAbandon()) abandon()
-    else fallback()
-  }
-
   read(key: string, value: TRead, start: () => void): Promise<void> {
     const existing = this.#reads.get(key)
     if (existing) {

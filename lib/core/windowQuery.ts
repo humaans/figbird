@@ -414,13 +414,13 @@ export class WindowQueryRef<
 
   /** @internal Protect uncommitted reads before budget-driven eviction. */
   retainRenderRead(onExpire: () => void): void {
-    this.#lifetime.retainRenderRead(() =>
-      this.#lifetime.handleLeaseExpired(
-        () => this.#hasOnlyFailedColdReads(),
-        () => this.#cleanup(),
-        onExpire,
-      ),
-    )
+    this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
+  }
+
+  /** Drop unowned failed reads when their render lease expires; otherwise defer to `fallback`. */
+  #handleLeaseExpired(fallback: () => void): void {
+    if (!this.#lifetime.owned && this.#hasOnlyFailedColdReads()) this.#cleanup()
+    else fallback()
   }
 
   /** @internal Evicts an abandoned render-phase read under Figbird cache pressure. */
@@ -821,11 +821,7 @@ export class WindowQueryRef<
         if (this.#lifetime.hasPendingReads) {
           this.#hasUnclaimedColdRead = true
           this.#lifetime.handoffToAwaitingRender(() =>
-            this.#lifetime.handleLeaseExpired(
-              () => this.#hasOnlyFailedColdReads(),
-              () => this.#cleanup(),
-              () => this.#onLeaseExpired?.(),
-            ),
+            this.#handleLeaseExpired(() => this.#onLeaseExpired?.()),
           )
           return false
         }

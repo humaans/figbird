@@ -119,14 +119,6 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
     }
   }
 
-  override consumeFailedReadRetry(): boolean {
-    return super.consumeFailedReadRetry('root')
-  }
-
-  override clearFailedReadRetry(): void {
-    super.clearFailedReadRetry('root')
-  }
-
   suspensePromise(start: () => void): Promise<void> {
     if (this.reads.get('root')?.status === 'settled') return Promise.resolve()
     return this.read('root', null, start)

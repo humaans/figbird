@@ -2,7 +2,7 @@ import { CustomQuery } from './customQuery.js'
 import { CustomQueryRef } from './customQueryRef.js'
 import { QueryRetention } from './queryRetention.js'
 import { RENDER_READ_LEASE_MS } from './renderReadLease.js'
-import { RefRegistry } from './abandonedReads.js'
+import { RefRegistry } from './refRegistry.js'
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { explainQuery } from './relationPlan.js'
 import {
@@ -554,7 +554,7 @@ export class Figbird<
 
   #customQuery(builder: CustomQuery<S, unknown>): CustomQueryRef<unknown> {
     const key = builder.hash()
-    return this.#customQueryCache.getOrCreate(key, ({ onIdle, onLeaseExpired }) => {
+    return this.#customQueryCache.getOrCreate(key, ({ onIdle: trimRegistry, onLeaseExpired }) => {
       const serviceName = resolveServicePath(this.schema, builder.serviceName)
       const ref: CustomQueryRef<unknown> = new CustomQueryRef(
         key,
@@ -579,7 +579,7 @@ export class Figbird<
           onIdle: () => {
             if (this.#customQueryCache.isCurrent(key, ref)) this.#customRetention.retain(key)
           },
-          onSettled: onIdle,
+          onSettled: trimRegistry,
           onLeaseExpired,
           onAbandoned: () => {
             if (!this.#customQueryCache.deleteIfCurrent(key, ref)) return
