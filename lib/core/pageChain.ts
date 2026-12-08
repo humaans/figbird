@@ -3,7 +3,7 @@ import type { PageContinuation } from '../adapters/queryPage.js'
 import type { QueryDescriptor } from './queryTypes.js'
 import { sameValue } from './valueEquality.js'
 
-export const EMPTY_CURSOR_PAGE_ERROR = 'Native window page reported hasMore without returning rows'
+const EMPTY_CURSOR_PAGE_ERROR = 'Native window page reported hasMore without returning rows'
 
 /** Build a canonical offset-paginated query descriptor shared by `.paginate()` and `useWindowQuery()`. */
 export function buildOffsetPageDescriptor(
@@ -54,7 +54,6 @@ export type PageSlotAction =
   | { kind: 'ready' }
 
 export interface PageSlotSnapshot {
-  status: 'idle' | 'loading' | 'success' | 'error'
   isFetching: boolean
   error: Error | null
 }
@@ -253,11 +252,18 @@ export class CursorChain {
       total = next
     }
     const resetAfter = (start: number) => {
+      let invalidated = start === 0
       for (const existingStart of existingStarts) {
-        if (existingStart > start) retire.push(existingStart)
+        if (existingStart > start) {
+          retire.push(existingStart)
+          invalidated = true
+        }
       }
       for (const checkpoint of Array.from(this.#cursorAt.keys())) {
-        if (checkpoint > start) this.#cursorAt.delete(checkpoint)
+        if (checkpoint > start) {
+          this.#cursorAt.delete(checkpoint)
+          invalidated = true
+        }
       }
       if (start === 0) {
         this.#serverTotal = undefined
@@ -267,7 +273,7 @@ export class CursorChain {
         this.#terminalIndex = this.#serverTotal
         if (this.#serverTotal === undefined) setTotal(undefined)
       }
-      this.#generation += 1
+      if (invalidated) this.#generation += 1
     }
 
     if (page.start === 0) {

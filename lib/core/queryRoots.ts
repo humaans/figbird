@@ -210,6 +210,9 @@ export class PagedQueryRoot<
 
   #pages: Array<PagedPage<TMeta>> = []
   #chainEpoch = 1
+  #page0Settled = false
+  #chainReset = false
+  #validatedAfterReset = new Map<number, string>()
   #staleTime = 0
   #isLoadingMore = false
   #loadMoreError: Error | null = null
@@ -305,9 +308,15 @@ export class PagedQueryRoot<
     const queryRef = this.#makePageRef(pageIndex, after)
     const previousPage = this.#pages.at(-1)
     // A retained follow-up page continues the chain only if it was fetched after the
-    // page it follows; an older copy predates whatever refetched its predecessor.
+    // page it follows — and, for a sequential chain after a reset, only if this root
+    // validated that exact query id after the reset (so a late-committing pre-reset
+    // request with a higher fetchedRevision cannot satisfy loadMore()).
     const continuesChain =
-      !previousPage || queryRef.fetchedRevision() > previousPage.ref.fetchedRevision()
+      !previousPage ||
+      (queryRef.fetchedRevision() > previousPage.ref.fetchedRevision() &&
+        (!this.#sequential ||
+          !this.#chainReset ||
+          this.#validatedAfterReset.get(pageIndex) === queryRef.details().queryId))
     // A request already in flight for a follow-up page was not started by this chain
     // epoch (e.g. a rebuild reusing query ids or a dropped loadMore still in flight).
     const inFlightBeforeAttach = previousPage !== undefined && queryRef.hasRequestInFlight()
@@ -316,7 +325,7 @@ export class PagedQueryRoot<
     const slot = new PageChainSlot({
       epoch: this.#chainEpoch,
       inFlightBeforeAttach,
-      mustRevalidate: needsRevalidation && isSettledSuccess,
+      mustRevalidate: this.#sequential && needsRevalidation && isSettledSuccess,
       baselineRevision: queryRef.fetchedRevision(),
     })
     const page: PagedPage<TMeta> = {
@@ -342,13 +351,13 @@ export class PagedQueryRoot<
   }
 
   #onPageState(page: PagedPage<TMeta>, state: QueryState<unknown[], TMeta> | undefined): void {
-    if (
-      this.#sequential &&
-      page.index === 0 &&
-      state?.isFetching &&
-      (this.#pages.length > 1 || this.#reconcile.phase === 'failed')
-    ) {
-      this.#beginReconcile()
+    if (this.#sequential && page.index === 0 && state?.isFetching) {
+      if (this.#pages.length > 1 || this.#reconcile.phase === 'failed') {
+        this.#beginReconcile()
+      } else if (this.#page0Settled) {
+        this.#chainReset = true
+        this.#validatedAfterReset.clear()
+      }
     }
 
     if (!state) return
@@ -388,6 +397,13 @@ export class PagedQueryRoot<
     if (state.status !== 'success') return
 
     if (!terminalError) {
+      if (!state.isFetching) {
+        if (page.index === 0) {
+          this.#page0Settled = true
+        } else {
+          this.#validatedAfterReset.set(page.index, page.ref.details().queryId)
+        }
+      }
       if (page.onLoadMoreError && !state.isFetching) {
         page.onLoadMoreError = undefined
         this.#isLoadingMore = false
@@ -548,6 +564,8 @@ export class PagedQueryRoot<
   /** Manual refetch deliberately resets the cursor chain to page zero. */
   refetch(graph?: QueryGraphRef): void {
     this.#chainEpoch += 1
+    this.#chainReset = true
+    this.#validatedAfterReset.clear()
     this.#reconcile = { phase: 'idle' }
     this.#dropFollowupPages()
     const firstPage = this.#pages[0]
@@ -573,6 +591,9 @@ export class PagedQueryRoot<
 
   teardown(): void {
     this.#chainEpoch += 1
+    this.#page0Settled = false
+    this.#chainReset = false
+    this.#validatedAfterReset.clear()
     this.#cursorEventUnsub?.()
     this.#cursorEventUnsub = null
     this.#cursorInvalidationUnsub?.()
@@ -599,6 +620,8 @@ export class PagedQueryRoot<
     if (targetPages <= 1 && current.phase === 'idle') return
     const rows = current.phase === 'idle' ? this.#allPagesData() : current.rows
     this.#chainEpoch += 1
+    this.#chainReset = true
+    this.#validatedAfterReset.clear()
     this.#dropFollowupPages()
     const firstPage = this.#pages[0]
     if (firstPage) {
@@ -635,6 +658,8 @@ export class PagedQueryRoot<
     const current = this.#reconcile
     if (current.phase !== 'running') return
     this.#chainEpoch += 1
+    this.#chainReset = true
+    this.#validatedAfterReset.clear()
     this.#reconcile = {
       phase: 'failed',
       targetPages: current.targetPages,

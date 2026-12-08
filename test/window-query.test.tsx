@@ -14,7 +14,9 @@ import {
   type WindowQueryState,
   type WindowRange,
 } from '../lib/index.js'
-import { PageChainSlot } from '../lib/core/pageChain.js'
+import { CursorChain, PageChainSlot } from '../lib/core/pageChain.js'
+import type { QueryLifecycleConfig } from '../lib/core/queryIdentity.js'
+import type { QueryConfig } from '../lib/core/queryTypes.js'
 import { RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease.js'
 import {
   CursorWindowPager,
@@ -1646,24 +1648,19 @@ test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalida
   t.true(slot.isPending)
 
   // Stale epoch callbacks are structurally ignored.
-  t.deepEqual(
-    slot.observe({ status: 'success', isFetching: false, error: null }, { currentEpoch: 3 }),
-    { kind: 'ignore' },
-  )
+  t.deepEqual(slot.observe({ isFetching: false, error: null }, { currentEpoch: 3 }), {
+    kind: 'ignore',
+  })
   t.is(slot.phase, 'awaiting-stale-flight')
 
   // While the pre-existing request is still fetching, ignore updates.
-  t.deepEqual(
-    slot.observe({ status: 'loading', isFetching: true, error: null }, { currentEpoch: 2 }),
-    { kind: 'ignore' },
-  )
+  t.deepEqual(slot.observe({ isFetching: true, error: null }, { currentEpoch: 2 }), {
+    kind: 'ignore',
+  })
 
   // Once the stale in-flight request settles, ask caller to refetch and enter revalidating.
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: false, error: null },
-      { currentEpoch: 2, currentRevision: 5 },
-    ),
+    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 5 }),
     { kind: 'refetch' },
   )
   t.is(slot.phase, 'revalidating')
@@ -1671,28 +1668,19 @@ test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalida
 
   // Settled stale state before the refetch even starts must not mark the slot fresh.
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: false, error: null },
-      { currentEpoch: 2, currentRevision: 5 },
-    ),
+    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 5 }),
     { kind: 'ignore' },
   )
 
   // Ignore updates while the epoch's own refetch is in flight.
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: true, error: null },
-      { currentEpoch: 2, currentRevision: 5 },
-    ),
+    slot.observe({ isFetching: true, error: null }, { currentEpoch: 2, currentRevision: 5 }),
     { kind: 'ignore' },
   )
 
   // A discarded fetch (isFetching=false without advancing revision) stays revalidating.
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: false, error: null },
-      { currentEpoch: 2, currentRevision: 5 },
-    ),
+    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 5 }),
     { kind: 'ignore' },
   )
   t.is(slot.phase, 'revalidating')
@@ -1700,10 +1688,7 @@ test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalida
   // When the revalidation fails, move to 'failed' so stale rows stay hidden on later notifications.
   const err = new Error('revalidation failed')
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: false, error: err },
-      { currentEpoch: 2, currentRevision: 5 },
-    ),
+    slot.observe({ isFetching: false, error: err }, { currentEpoch: 2, currentRevision: 5 }),
     {
       kind: 'revalidation-failed',
       error: err,
@@ -1714,28 +1699,19 @@ test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalida
 
   // Subsequent notifications on the stale success payload must keep returning 'ignore'.
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: false, error: err },
-      { currentEpoch: 2, currentRevision: 5 },
-    ),
+    slot.observe({ isFetching: false, error: err }, { currentEpoch: 2, currentRevision: 5 }),
     { kind: 'ignore' },
   )
   t.is(slot.phase, 'failed')
 
   // Starting a retry fetch from 'failed' transitions back to 'revalidating'.
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: true, error: err },
-      { currentEpoch: 2, currentRevision: 5 },
-    ),
+    slot.observe({ isFetching: true, error: err }, { currentEpoch: 2, currentRevision: 5 }),
     { kind: 'ignore' },
   )
   t.is(slot.phase, 'revalidating')
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: false, error: null },
-      { currentEpoch: 2, currentRevision: 6 },
-    ),
+    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 6 }),
     { kind: 'ready' },
   )
   t.is(slot.phase, 'fresh')
@@ -1744,17 +1720,11 @@ test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalida
   slot.markRevalidating(6)
   t.is(slot.phase, 'revalidating')
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: true, error: null },
-      { currentEpoch: 2, currentRevision: 6 },
-    ),
+    slot.observe({ isFetching: true, error: null }, { currentEpoch: 2, currentRevision: 6 }),
     { kind: 'ignore' },
   )
   t.deepEqual(
-    slot.observe(
-      { status: 'success', isFetching: false, error: null },
-      { currentEpoch: 2, currentRevision: 7 },
-    ),
+    slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 7 }),
     { kind: 'ready' },
   )
   t.is(slot.phase, 'fresh')
@@ -1927,7 +1897,9 @@ test('window query: late commit of pre-retirement cursor page still revalidates 
   })
   t.teardown(() => figbird.dispose())
 
-  // Start cursor:2 while held in flight (captures stale [3, 4]).
+  // Start cursor:2 while held in flight (captures stale [3, 4]) and keep its QueryStore entry
+  // pinned across the viewport shrink so it actually commits [3, 4] instead of being vacuumed
+  // by gcOnUnsubscribe.
   const releaseStale = holdNext('cursor:2')
   const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
     pageSize: 2,
@@ -1936,6 +1908,24 @@ test('window query: late commit of pre-retirement cursor page still revalidates 
   })
   let unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 }, staleTime: Infinity })
   await new Promise(resolve => setTimeout(resolve, 20))
+
+  const pinConfig: QueryConfig<Item[], Record<string, unknown>> & QueryLifecycleConfig = {
+    realtime: 'disabled',
+    fetchPolicy: 'swr',
+    gcOnUnsubscribe: true,
+    server: true,
+  }
+  const pinCursor2 = figbird.queryDesc(
+    {
+      serviceName: 'items',
+      method: 'find',
+      params: { query: { $sort: { rank: 1 } } },
+      page: { limit: 2, after: 'cursor:2', includeTotal: false },
+    },
+    pinConfig,
+  )
+  const unsubPin = pinCursor2.subscribe(() => {}, { staleTime: Infinity })
+  t.teardown(() => unsubPin())
 
   // Shrink viewport to page 0 only, then shift page 0 so page 2 is retired and #retired clears.
   unsub()
@@ -1948,6 +1938,11 @@ test('window query: late commit of pre-retirement cursor page still revalidates 
   // Now the pre-retirement cursor:2 commits with a HIGHER fetchedRevision than page 0!
   releaseStale()
   await new Promise(resolve => setTimeout(resolve, 20))
+  t.deepEqual(
+    (pinCursor2.getSnapshot()?.data as Item[] | undefined)?.map(item => item.id),
+    [3, 4],
+    'pre-retirement cursor:2 must have actually committed stale rows to the shared QueryStore entry',
+  )
 
   // Expand viewport back to [0, 4): page 2 must still revalidate instead of trusting [3, 4].
   unsub()
@@ -1961,6 +1956,10 @@ test('window query: late commit of pre-retirement cursor page still revalidates 
   t.deepEqual(
     [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
     [99, 1, 2, 3],
+  )
+  t.deepEqual(
+    (pinCursor2.getSnapshot()?.data as Item[] | undefined)?.map(item => item.id),
+    [2, 3],
   )
 })
 
@@ -2103,4 +2102,58 @@ test('window query: warm cursor rebuild issues one fetch at staleTime 0, hides p
     [97, 98, 99, 1],
   )
   first.unsubscribe()
+})
+
+test('CursorChain: observing a terminal page with nothing after it does not bump generation', t => {
+  const chain = new CursorChain('ordering')
+  chain.recordPage(
+    {
+      start: 0,
+      rowCount: 2,
+      ids: [1, 2],
+      continuation: { kind: 'cursor', cursor: 'cursor:2' },
+      total: undefined,
+    },
+    [0],
+  )
+  t.is(chain.generation, 0)
+
+  // Terminal page with no pages or checkpoints past start=2 must leave generation unchanged.
+  const noRetire = chain.recordPage(
+    {
+      start: 2,
+      rowCount: 1,
+      ids: [3],
+      continuation: { kind: 'done' },
+      total: undefined,
+    },
+    [0, 2],
+  )
+  t.is(noRetire.retire, undefined)
+  t.is(chain.generation, 0)
+
+  // Now extend past page 2, then truncate at page 2: retiring page 4 must bump generation.
+  chain.recordPage(
+    {
+      start: 2,
+      rowCount: 2,
+      ids: [3, 4],
+      continuation: { kind: 'cursor', cursor: 'cursor:4' },
+      total: undefined,
+    },
+    [0, 2],
+  )
+  t.is(chain.generation, 0)
+  const shrunk = chain.recordPage(
+    {
+      start: 2,
+      rowCount: 1,
+      ids: [3],
+      continuation: { kind: 'done' },
+      total: undefined,
+    },
+    [0, 2, 4],
+  )
+  t.deepEqual(shrunk.retire, [4])
+  t.is(chain.generation, 1)
 })

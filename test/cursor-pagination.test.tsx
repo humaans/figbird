@@ -1293,3 +1293,52 @@ test('cursor paginate: failed loadMore revalidation on a warm page hides stale e
     [1, 2, 3, 4],
   )
 })
+
+test('cursor pagination: late commit of pre-refetch page does not bypass loadMore revalidation under staleTime Infinity', async t => {
+  const rows = makeRows(6)
+  const app = createCursorApp(rows, 2, { retry: false })
+  t.teardown(() => app.figbird.dispose())
+
+  const ref = app.figbird.query(
+    app.figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 2 }),
+  )
+  t.teardown(ref.subscribe(() => {}, { staleTime: Infinity }))
+  await settle()
+  t.deepEqual(
+    ref.getSnapshot().data?.map(item => item.id),
+    [1, 2],
+  )
+
+  // Start page 1 (cursor:2) and hold its stale [3, 4] response in flight.
+  const releaseStale = app.holdNextCursor('cursor:2')
+  ref.loadMore()
+  await settle()
+
+  // Insert a row at the front and manually refetch: page 0 drops page 1 and settles on [99, 1]
+  // (still with endCursor 'cursor:2'), before the pre-refetch cursor:2 commits.
+  app.replaceRows([{ id: 99, rank: 0, title: 'Top' }, ...rows])
+  ref.refetch()
+  await settle()
+  t.deepEqual(
+    ref.getSnapshot().data?.map(item => item.id),
+    [99, 1],
+  )
+
+  // Now the pre-refetch cursor:2 commits [3, 4] with a higher fetchedRevision than page 0.
+  releaseStale()
+  await settle()
+
+  // Next loadMore() must still revalidate cursor:2 instead of trusting the late pre-refetch rows.
+  ref.loadMore()
+  await settle()
+
+  t.is(
+    app.calls.filter(call => call.query.$after === 'cursor:2').length,
+    2,
+    'loadMore() must refetch cursor:2 instead of trusting a pre-refetch late commit',
+  )
+  t.deepEqual(
+    ref.getSnapshot().data?.map(item => item.id),
+    [99, 1, 2, 3],
+  )
+})
