@@ -3,76 +3,12 @@
  * These types enable type-safe service definitions and query inference
  */
 
-import type { QueryBuilder } from './queryBuilder.js'
-
-// Custom query declarations
-declare const methodType: unique symbol
-const queryMarker = Symbol('figbird.query')
-
-type QueryMethod = (...args: never[]) => unknown
-
-/** A runtime read declaration carrying the server method's argument and result types. */
-export interface QueryDeclaration<F extends QueryMethod = QueryMethod> {
-  readonly [queryMarker]: true
-  readonly [methodType]?: F
-}
-
-export function query<F extends QueryMethod = never>(
-  ...args: [F] extends [never]
-    ? [missingTypeArgument: 'Pass the query signature: query<(...) => Promise<...>>()']
-    : []
-): QueryDeclaration<F> {
-  void args
-  return { [queryMarker]: true }
-}
-
-export type QueryDeclarations = Record<string, QueryDeclaration>
-type DeclaredQueries<Q extends QueryDeclarations> = {
-  [K in keyof Q]: Q[K] extends QueryDeclaration<infer F> ? F : never
-}
-
-function isQueryDeclaration(value: unknown): value is QueryDeclaration {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    queryMarker in value &&
-    value[queryMarker] === true
-  )
-}
-
-// Reserved query builder member names
-// The type check makes adding a builder member require updating its runtime reservation.
-const queryBuilderMembers = {
-  hash: true,
-  toAST: true,
-  where: true,
-  orderBy: true,
-  limit: true,
-  skip: true,
-  server: true,
-  snapshot: true,
-  get: true,
-  paginate: true,
-  all: true,
-  related: true,
-} satisfies Record<keyof QueryBuilder<Schema> & string, true>
-
-/** Names a custom query cannot take, because the builder proxy resolves them first. */
-type ReservedQueryName =
-  | keyof typeof queryBuilderMembers
-  // oxlint-disable-next-line @typescript-eslint/no-wrapper-object-types -- the members every object inherits
-  | (keyof Object & string)
-  | 'then'
-  | 'toJSON'
-
-function isQueryBuilderMember(name: string): boolean {
-  return (
-    Object.hasOwn(queryBuilderMembers, name) ||
-    name in Object.prototype ||
-    name === 'then' ||
-    name === 'toJSON'
-  )
-}
+import {
+  isQueryDeclaration,
+  type QueryDeclarations,
+  type DeclaredQueries,
+} from './queryDeclaration.js'
+import { isQueryBuilderMember, type ReservedQueryName } from './queryBuilderMembers.js'
 
 // Unique symbol for phantom types - keeps internal typing machinery hidden
 declare const $phantom: unique symbol
