@@ -14,6 +14,7 @@ import {
   type WindowQueryState,
   type WindowRange,
 } from '../lib/index.js'
+import { PageChainSlot } from '../lib/core/pageChain.js'
 import { RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease.js'
 import {
   CursorWindowPager,
@@ -1631,4 +1632,155 @@ test('window query: cursor chain rebuild does not expose revalidating warm cache
   t.is(settled.data.get(0)?.id, 99)
   t.is(settled.data.get(1)?.id, 1)
   read.unsubscribe()
+})
+
+test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalidating -> fresh', t => {
+  const slot = new PageChainSlot({ epoch: 2, inFlightBeforeAttach: true })
+  t.is(slot.phase, 'awaiting-stale-flight')
+  t.true(slot.isPending)
+
+  // Stale epoch callbacks are structurally ignored.
+  t.deepEqual(slot.observe(3, { status: 'success', isFetching: false, error: null }), {
+    kind: 'ignore',
+  })
+  t.is(slot.phase, 'awaiting-stale-flight')
+
+  // While the pre-existing request is still fetching, ignore updates.
+  t.deepEqual(slot.observe(2, { status: 'loading', isFetching: true, error: null }), {
+    kind: 'ignore',
+  })
+
+  // Once the stale in-flight request settles, ask caller to refetch and enter revalidating.
+  t.deepEqual(slot.observe(2, { status: 'success', isFetching: false, error: null }), {
+    kind: 'refetch',
+  })
+  t.is(slot.phase, 'revalidating')
+  t.true(slot.isPending)
+
+  // Ignore updates while the epoch's own refetch is in flight.
+  t.deepEqual(slot.observe(2, { status: 'success', isFetching: true, error: null }), {
+    kind: 'ignore',
+  })
+
+  // When the revalidation fails, surface revalidation-failed instead of trusting stale cache.
+  const err = new Error('revalidation failed')
+  t.deepEqual(slot.observe(2, { status: 'success', isFetching: false, error: err }), {
+    kind: 'revalidation-failed',
+    error: err,
+  })
+  t.is(slot.phase, 'fresh')
+  t.false(slot.isPending)
+
+  // markRevalidating supports retrying a protocol/revalidation error.
+  slot.markRevalidating()
+  t.is(slot.phase, 'revalidating')
+  t.deepEqual(slot.observe(2, { status: 'success', isFetching: false, error: null }), {
+    kind: 'ready',
+  })
+  t.is(slot.phase, 'fresh')
+})
+
+test('window query: cursor chain rebuild awaits and refetches a stale in-flight page instead of trusting its response', async t => {
+  let serverRows = makeRows(8)
+  const listeners = new Map<string, Set<(item: unknown) => void>>()
+  const holds = new Map<string | null, Array<{ promise: Promise<void>; release(): void }>>()
+  const calls: Array<string | null> = []
+
+  const holdNext = (after: string | null) => {
+    let release = () => {}
+    const promise = new Promise<void>(resolve => {
+      release = resolve
+    })
+    const queue = holds.get(after) ?? []
+    queue.push({ promise, release })
+    holds.set(after, queue)
+    return release
+  }
+
+  const cursorService = {
+    async find(params: FeathersParams = {}) {
+      const query = (params.query ?? {}) as Record<string, unknown>
+      const after = (query.$after as string | null) ?? null
+      const limit = query.$limit as number
+      calls.push(after)
+      // Capture rows BEFORE awaiting the hold, modeling a server response read before a write.
+      const start = after ? Number(after.slice('cursor:'.length)) : 0
+      const snapshot = serverRows.slice(start, start + limit)
+      const total = serverRows.length
+      const end = start + snapshot.length
+      const hold = holds.get(after)?.shift()
+      if (hold) await hold.promise
+      return {
+        data: snapshot,
+        limit,
+        hasPreviousPage: start > 0,
+        hasNextPage: end < total,
+        startCursor: snapshot.length > 0 ? `cursor:${start}` : null,
+        endCursor: snapshot.length > 0 ? `cursor:${end}` : null,
+        ...(query.$total ? { total } : {}),
+      }
+    },
+    on(event: string, listener: (item: unknown) => void) {
+      const set = listeners.get(event) ?? new Set()
+      set.add(listener)
+      listeners.set(event, set)
+    },
+    off(event: string, listener: (item: unknown) => void) {
+      listeners.get(event)?.delete(listener)
+    },
+  }
+
+  const adapter = new FeathersAdapter(
+    { service: () => cursorService as unknown as FeathersService },
+    { pagination: { items: cursorPagination() } },
+  )
+  const figbird = new Figbird({
+    schema,
+    adapter,
+    retry: false,
+    eventBatchInterval: 0,
+    reconcileCooldown: 0,
+  })
+  t.teardown(() => figbird.dispose())
+
+  // Hold the first request for cursor:2 so it is still in flight when page 0 shifts.
+  const releaseStale = holdNext('cursor:2')
+  const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 } })
+  t.teardown(unsub)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(calls.filter(after => after === 'cursor:2').length, 1)
+
+  // Insert a row at the front while stale cursor:2 ([3, 4]) is still in flight.
+  // Page 0 refetches to [99, 1], retiring page 2 and re-attaching cursor:2 while still in flight.
+  const inserted: Item = { id: 99, rank: 0, title: 'New top', ownerId: 1 }
+  serverRows = [inserted, ...serverRows]
+  for (const listener of listeners.get('created') ?? []) listener(inserted)
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Hold the fresh cursor:2 refetch and release the stale one: stale [3, 4] must NOT be exposed.
+  const releaseFresh = holdNext('cursor:2')
+  releaseStale()
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  t.is(
+    calls.filter(after => after === 'cursor:2').length,
+    2,
+    'rebuilt window page must refetch cursor:2 instead of accepting the stale in-flight response',
+  )
+  t.is(ref.getSnapshot({ start: 0, end: 4 }).status, 'loading')
+  t.is(ref.getSnapshot({ start: 0, end: 4 }).data.get(2), undefined)
+
+  releaseFresh()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const settled = ref.getSnapshot({ start: 0, end: 4 })
+  t.is(settled.status, 'success')
+  t.deepEqual(
+    [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
+    [99, 1, 2, 3],
+  )
 })

@@ -1,8 +1,7 @@
-import type { PageCursor } from '../adapters/adapter.js'
 import type { PageContinuation } from '../adapters/queryPage.js'
+import { buildCursorPageDescriptor, buildOffsetPageDescriptor, CursorChain } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
 import type { RelationalRootOverride } from './relationalQuery.js'
-import { sameValue } from './valueEquality.js'
 
 export interface PagerRange {
   start: number
@@ -138,17 +137,7 @@ export class OffsetWindowPager implements WindowPager {
   rootOverride(start: number): RelationalRootOverride {
     const { ast, serviceName } = this.#config
     return {
-      descriptor: {
-        serviceName,
-        method: 'find',
-        params: {
-          query: {
-            ...ast.query,
-            $limit: this.#pageSize,
-            $skip: start,
-          },
-        },
-      },
+      descriptor: buildOffsetPageDescriptor(serviceName, ast.query, this.#pageSize, start),
       config: {
         realtime: ast.snapshot ? 'disabled' : 'merge',
         fetchPolicy: 'swr',
@@ -198,18 +187,11 @@ export class OffsetWindowPager implements WindowPager {
 
 export class CursorWindowPager implements WindowPager {
   #config: WindowPagerConfig
-  #cursorAt = new Map<number, PageCursor | undefined>([[0, undefined]])
-  #cursorStability: 'ordering' | undefined
-  #terminalIndex: number | undefined
-  #serverTotal: number | undefined
-  #rootChain:
-    | (Pick<PagerPageSuccess, 'rowCount' | 'continuation' | 'total'> &
-        Partial<Pick<PagerPageSuccess, 'ids'>>)
-    | undefined
+  #chain: CursorChain
 
   constructor(config: WindowPagerConfig, cursorStability: 'ordering' | undefined) {
     this.#config = config
-    this.#cursorStability = cursorStability
+    this.#chain = new CursorChain(cursorStability)
   }
 
   targetStarts(range: PagerRange, preloadPages: number, total: number | undefined): number[] {
@@ -225,7 +207,7 @@ export class CursorWindowPager implements WindowPager {
   }
 
   rangeReady(range: PagerRange, view: PagerView): boolean {
-    const knownEnd = Math.min(range.end, this.#terminalIndex ?? view.total ?? range.end)
+    const knownEnd = Math.min(range.end, this.#chain.terminalIndex ?? view.total ?? range.end)
     let index = range.start
     while (index < knownEnd) {
       const page = this.#pageCovering(index, view)
@@ -247,7 +229,7 @@ export class CursorWindowPager implements WindowPager {
       // refetched rather than skipped when only the trailing page is still cached.
       let index = target
       while (index <= lastIndex) {
-        if (this.#terminalIndex !== undefined && index >= this.#terminalIndex) break
+        if (this.#chain.terminalIndex !== undefined && index >= this.#chain.terminalIndex) break
         const covering = this.#pageCovering(index, view)
         if (covering) {
           touch.add(covering.start)
@@ -280,7 +262,7 @@ export class CursorWindowPager implements WindowPager {
         }
       }
       const lastIndex = Math.min(target + this.#config.pageSize - 1, (view.total ?? Infinity) - 1)
-      const nearest = this.#nearestCheckpoint(lastIndex)
+      const nearest = this.#chain.nearestCheckpoint(lastIndex)
       if (view.page(nearest)) starts.add(nearest)
     }
     return starts
@@ -291,19 +273,15 @@ export class CursorWindowPager implements WindowPager {
   }
 
   rootOverride(start: number): RelationalRootOverride {
-    const cursor = this.#cursorAt.get(start)
     const { ast, pageSize, serviceName } = this.#config
     return {
-      descriptor: {
+      descriptor: buildCursorPageDescriptor(
         serviceName,
-        method: 'find',
-        params: { query: ast.query },
-        page: {
-          limit: pageSize,
-          ...(cursor !== undefined ? { after: cursor } : {}),
-          includeTotal: start === 0,
-        },
-      },
+        ast.query,
+        pageSize,
+        this.#chain.cursorAt(start),
+        start === 0,
+      ),
       config: {
         realtime: start === 0 && !ast.snapshot ? 'refetch' : 'disabled',
         fetchPolicy: 'swr',
@@ -314,135 +292,28 @@ export class CursorWindowPager implements WindowPager {
   }
 
   pageSucceeded(page: PagerPageSuccess, view: PagerView): PagerSuccessEffect {
-    let updateTotal = false
-    let total: number | undefined
-    const retire: number[] = []
-    const setTotal = (next: number | undefined) => {
-      updateTotal = true
-      total = next
-    }
-    const resetAfter = (start: number) => {
-      for (const existing of view.pages()) {
-        if (existing.start > start) retire.push(existing.start)
-      }
-      for (const checkpoint of Array.from(this.#cursorAt.keys())) {
-        if (checkpoint > start) this.#cursorAt.delete(checkpoint)
-      }
-      if (start === 0) {
-        this.#serverTotal = undefined
-        this.#terminalIndex = undefined
-        setTotal(undefined)
-      } else if (this.#terminalIndex !== undefined && this.#terminalIndex > start) {
-        this.#terminalIndex = this.#serverTotal
-        if (this.#serverTotal === undefined) setTotal(undefined)
-      }
-    }
-
-    if (page.start === 0) {
-      // Later pages hang off page zero's end cursor, and their absolute starts off
-      // its row count and the total; a value-only change to its rows keeps them.
-      // Only an `ordering` cursor promises to stay valid while those hold. Any other
-      // cursor is opaque — a position-encoded one repeats when a row moves out of
-      // page zero — so its row ids must match too.
-      const chain = {
-        rowCount: page.rowCount,
-        continuation: page.continuation,
-        total: page.total,
-        ...(this.#cursorStability === 'ordering' ? {} : { ids: page.ids }),
-      }
-      if (this.#rootChain !== undefined && !sameValue(this.#rootChain, chain)) {
-        resetAfter(0)
-      }
-      this.#rootChain = chain
-    }
-    if (page.total !== undefined) {
-      this.#serverTotal = page.total
-      setTotal(page.total)
-      this.#terminalIndex = page.total
-    }
-    if (page.continuation.kind === 'done') {
-      if (page.start > 0) resetAfter(page.start)
-      this.#terminalIndex = page.start + page.rowCount
-      if (this.#serverTotal === undefined) {
-        setTotal(this.#terminalIndex)
-      }
-      return {
-        ...(updateTotal ? { updateTotal: true, total } : {}),
-        ...(retire.length > 0 ? { retire } : {}),
-      }
-    }
-    if (page.rowCount === 0) {
-      return {
-        ...(updateTotal ? { updateTotal: true, total } : {}),
-        ...(retire.length > 0 ? { retire } : {}),
-        fail: new Error('Native window page reported hasMore without returning rows'),
-      }
-    }
-    if (page.continuation.kind === 'cursor') {
-      const nextStart = page.start + page.rowCount
-      // If this page previously terminated the list (no server total), growing into a
-      // cursor lifts the stale terminal cap so paging can continue past it.
-      if (
-        this.#terminalIndex !== undefined &&
-        this.#serverTotal === undefined &&
-        nextStart >= this.#terminalIndex
-      ) {
-        this.#terminalIndex = undefined
-        setTotal(undefined)
-      }
-      if (page.start > 0) {
-        let nextCheckpoint: number | undefined
-        for (const checkpoint of this.#cursorAt.keys()) {
-          if (
-            checkpoint > page.start &&
-            (nextCheckpoint === undefined || checkpoint < nextCheckpoint)
-          ) {
-            nextCheckpoint = checkpoint
-          }
-        }
-        if (
-          nextCheckpoint !== undefined &&
-          (nextCheckpoint !== nextStart ||
-            !sameValue(this.#cursorAt.get(nextCheckpoint), page.continuation.cursor))
-        ) {
-          resetAfter(page.start)
-        }
-      }
-      this.#cursorAt.set(nextStart, page.continuation.cursor)
-    }
-    return {
-      ...(updateTotal ? { updateTotal: true, total } : {}),
-      ...(retire.length > 0 ? { retire } : {}),
-    }
+    return this.#chain.recordPage(
+      page,
+      Array.from(view.pages(), existing => existing.start),
+    )
   }
 
   reset(): void {
-    this.#cursorAt = new Map([[0, undefined]])
-    this.#terminalIndex = undefined
-    this.#serverTotal = undefined
-    this.#rootChain = undefined
+    this.#chain.reset()
   }
 
   #planPath(target: number, view: PagerView, ensure: Set<number>, touch: Set<number>): void {
-    if (this.#terminalIndex !== undefined && target >= this.#terminalIndex) return
+    if (this.#chain.terminalIndex !== undefined && target >= this.#chain.terminalIndex) return
     const covering = this.#pageCovering(target, view)
     if (covering) {
       touch.add(covering.start)
       return
     }
-    if (this.#cursorAt.has(target)) {
+    if (this.#chain.hasCheckpoint(target)) {
       ensure.add(target)
       return
     }
-    ensure.add(this.#nearestCheckpoint(target))
-  }
-
-  #nearestCheckpoint(index: number): number {
-    let nearest = 0
-    for (const checkpoint of this.#cursorAt.keys()) {
-      if (checkpoint <= index && checkpoint > nearest) nearest = checkpoint
-    }
-    return nearest
+    ensure.add(this.#chain.nearestCheckpoint(target))
   }
 
   #pageCovering(index: number, view: PagerView): PagerPage | undefined {
@@ -456,7 +327,7 @@ export class CursorWindowPager implements WindowPager {
 
   #pagesForRange(range: PagerRange, view: PagerView): PagerPage[] {
     const pages = new Set<PagerPage>()
-    const knownEnd = Math.min(range.end, this.#terminalIndex ?? view.total ?? range.end)
+    const knownEnd = Math.min(range.end, this.#chain.terminalIndex ?? view.total ?? range.end)
     let index = range.start
     while (index < knownEnd) {
       const covering = this.#pageCovering(index, view)
@@ -466,11 +337,11 @@ export class CursorWindowPager implements WindowPager {
         index = covering.start + covering.rowCount
         continue
       }
-      const page = view.page(this.#nearestCheckpoint(index))
+      const page = view.page(this.#chain.nearestCheckpoint(index))
       if (page) pages.add(page)
       break
     }
-    if (pages.size === 0 && (this.#terminalIndex === 0 || view.total === 0)) {
+    if (pages.size === 0 && (this.#chain.terminalIndex === 0 || view.total === 0)) {
       const root = view.page(0)
       if (root) pages.add(root)
     }

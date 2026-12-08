@@ -1,3 +1,4 @@
+import { PageChainSlot } from './pageChain.js'
 import { QueryLifetime } from './queryLifetime.js'
 import { hashObject } from './hash.js'
 import type { QueryAST } from './queryBuilder.js'
@@ -90,10 +91,10 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   unsubscribe: () => void
   staleTime: number
   lastUsed: number
-  /** Set when the page loaded but broke the pagination protocol. */
+  /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
-  /** Served from a cache entry the rebuilt chain can't trust; refetching. */
-  revalidating: boolean
+  /** Epoch-stamped freshness guard for stale cache hits and stale in-flight requests. */
+  slot: PageChainSlot
 }
 
 interface WindowQueryOptions {
@@ -287,7 +288,8 @@ export class WindowQueryRef<
     let backgroundError: Error | null = null
     for (const page of required) {
       const state = page.ref.getSnapshot()
-      if (state.isFetching) isFetching = true
+      if (page.slot.isPending || state.isFetching) isFetching = true
+      if (page.slot.isPending) continue
       if (state.status === 'error') coldError ??= state.error
       if (state.status === 'success') {
         coldError ??= page.failure ?? null
@@ -299,7 +301,8 @@ export class WindowQueryRef<
       this.#config.preloadPages,
       this.#pagerView,
     )) {
-      if (this.#pages.get(start)?.ref.getSnapshot().isFetching) isFetching = true
+      const page = this.#pages.get(start)
+      if (page && (page.slot.isPending || page.ref.getSnapshot().isFetching)) isFetching = true
     }
 
     let state: WindowQueryState<T>
@@ -336,9 +339,10 @@ export class WindowQueryRef<
     this.#lifetime.clearFailedReadRetry()
     this.#lifetime.clearUnthrownFailure()
     for (const page of this.#pages.values()) {
+      if (page.slot.phase === 'awaiting-stale-flight') continue
       if (page.failure) {
         page.failure = undefined
-        page.revalidating = true
+        page.slot.markRevalidating()
       }
       page.ref.refetch()
     }
@@ -374,7 +378,7 @@ export class WindowQueryRef<
       if (state.status === 'error' || page.failure) {
         if (page.failure) {
           page.failure = undefined
-          page.revalidating = true
+          page.slot.markRevalidating()
         }
         page.ref.refetch()
       }
@@ -557,6 +561,10 @@ export class WindowQueryRef<
     )
     ref.setDisplayName(this.#name ? `${this.#name} [${start}]` : undefined)
     const staleTime = this.#effectiveStaleTime()
+    // When rebuilding over retired pages, a request already in flight for this query
+    // predates the rebuilt chain; wait for it to settle, ignore it, then refetch.
+    const inFlightBeforeAttach = this.#retired !== null && ref.rootHasRequestInFlight()
+    const slot = new PageChainSlot({ epoch: epochBefore, inFlightBeforeAttach })
     const page: WindowPage<T, S, TParams, TMeta, TQuery> = {
       start,
       ref,
@@ -564,54 +572,54 @@ export class WindowQueryRef<
       staleTime,
       lastUsed: ++this.#clock,
       failure: undefined,
-      revalidating: false,
+      slot,
     }
     this.#pages.set(start, page)
-    page.unsubscribe = ref.subscribe(() => this.#pageChanged(start), {
+    page.unsubscribe = ref.subscribe(() => this.#pageChanged(start, page), {
       staleTime,
     })
-    if (this.#retired && ref.getSnapshot().status === 'success') {
-      page.revalidating = true
+    if (!inFlightBeforeAttach && this.#retired && ref.getSnapshot().status === 'success') {
+      page.slot.markRevalidating()
       ref.refetch()
     }
-    this.#pageChanged(start)
+    this.#pageChanged(start, page)
     if (this.#pagerEpoch !== epochBefore) return true
     const current = this.#pages.get(start)
     return (
       current === page &&
-      !page.revalidating &&
+      !page.slot.isPending &&
       page.failure === undefined &&
       page.ref.getSnapshot().status === 'success'
     )
   }
 
-  #pageChanged(start: number): void {
+  #pageChanged(start: number, expectedPage?: WindowPage<T, S, TParams, TMeta, TQuery>): void {
     const page = this.#pages.get(start)
-    if (!page) return
+    if (!page || (expectedPage && page !== expectedPage)) return
     const state = page.ref.getSnapshot()
-    const wasRevalidating = page.revalidating
-    if (!state.isFetching) page.revalidating = false
-    // A revalidating page's cached rows must not advance the chain or re-trigger protocol checks.
-    if (state.status === 'success' && !page.revalidating) {
-      if (state.error && wasRevalidating) {
-        // Both chain-rebuild revalidations and protocol-error retries cannot trust
-        // stale cached rows when the refetch fails; surface the failure directly.
-        page.failure = state.error
-      } else {
-        const metadata = page.ref.rootMetadata()
-        page.failure = undefined
-        const effect = this.#pager.pageSucceeded(
-          {
-            start,
-            rowCount: state.data.length,
-            ids: state.data.map(item => this.#host.adapter.getId(item)),
-            continuation: metadata.continuation,
-            total: metadata.total,
-          },
-          this.#pagerView,
-        )
-        this.#applyPageSuccessEffect(start, effect)
-      }
+    const action = page.slot.observe(page.slot.epoch, state)
+    if (action.kind === 'refetch') {
+      page.ref.refetch()
+      return
+    }
+    if (action.kind === 'revalidation-failed') {
+      // Both chain-rebuild revalidations and protocol-error retries cannot trust
+      // stale cached rows when the refetch fails; surface the failure directly.
+      if (state.status === 'success') page.failure = action.error
+    } else if (action.kind === 'ready' && state.status === 'success') {
+      const metadata = page.ref.rootMetadata()
+      page.failure = undefined
+      const effect = this.#pager.pageSucceeded(
+        {
+          start,
+          rowCount: state.data.length,
+          ids: state.data.map(item => this.#host.adapter.getId(item)),
+          continuation: metadata.continuation,
+          total: metadata.total,
+        },
+        this.#pagerView,
+      )
+      this.#applyPageSuccessEffect(start, effect)
     }
     this.#rebuildData()
     this.#version += 1
@@ -657,7 +665,7 @@ export class WindowQueryRef<
     }
     const pages = Array.from(this.#pages.values()).sort((a, b) => a.start - b.start)
     for (const page of pages) {
-      if (page.failure || page.revalidating) continue
+      if (page.failure || page.slot.isPending) continue
       const state = page.ref.getSnapshot()
       if (state.status !== 'success') continue
       state.data.forEach((item, index) => data.set(page.start + index, item))
@@ -702,13 +710,13 @@ export class WindowQueryRef<
       if (force && (page.failure || pageState.status === 'error')) {
         if (page.failure) {
           page.failure = undefined
-          page.revalidating = true
+          page.slot.markRevalidating()
           clearedFailure = true
         }
         page.ref.refetch()
         refetchedError = true
       }
-      const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start), {
+      const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start, page), {
         staleTime,
         ...(fetchedAfter === undefined ? {} : { fetchedAfter }),
       })
@@ -729,9 +737,9 @@ export class WindowQueryRef<
     const state = page.ref.getSnapshot()
     return {
       start,
-      status: page.revalidating ? 'loading' : page.failure ? 'error' : state.status,
+      status: page.slot.isPending ? 'loading' : page.failure ? 'error' : state.status,
       rowCount:
-        state.status === 'success' && !page.revalidating && !page.failure ? state.data.length : 0,
+        state.status === 'success' && !page.slot.isPending && !page.failure ? state.data.length : 0,
     }
   }
 
@@ -746,7 +754,7 @@ export class WindowQueryRef<
 
   #anyPageFetching(): boolean {
     for (const page of this.#pages.values()) {
-      if (page.ref.getSnapshot().isFetching) return true
+      if (page.slot.isPending || page.ref.getSnapshot().isFetching) return true
     }
     return false
   }

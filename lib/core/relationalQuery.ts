@@ -10,10 +10,11 @@ import {
 import { hashObject } from './hash.js'
 import type { MatcherContext, PageSource } from '../adapters/adapter.js'
 import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMaintenance.js'
+import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
 import { planRootPagination, rootAllPages, rootServerReasons } from './queryClassification.js'
 import type { QueryRef } from './queryRef.js'
-import type { QueryLifecycleConfig } from './queryIdentity.js'
+import { createQueryId, type QueryLifecycleConfig } from './queryIdentity.js'
 import type {
   MatchResult,
   ProcessedCacheEvent,
@@ -67,6 +68,7 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
   clock: Clock
   queryStore: RelationalFilterInvalidationStore & {
     isObservabilityActive(): boolean
+    hasRequestInFlight(queryId: string): boolean
     readonly fetchRevision: number
     readonly boundaryFailures: BoundaryFailures
     /** The instance's value comparator, shared with every store-side sort. */
@@ -313,6 +315,13 @@ export class RelationalQueryRef<
         total: undefined,
       }
     )
+  }
+
+  /** @internal True when the underlying single root query already has a request in flight. */
+  rootHasRequestInFlight(): boolean {
+    if (this.#ast.kind === 'paginate') return false
+    const { desc, config } = this.#singleRootSpec()
+    return this.#host.queryStore.hasRequestInFlight(createQueryId(desc, config))
   }
 
   /**
@@ -703,27 +712,19 @@ export class RelationalQueryRef<
         makePageRef: (pageIndex, after) =>
           this.#query(
             sequential
-              ? {
+              ? buildCursorPageDescriptor(
                   serviceName,
-                  method: 'find',
-                  params: { query: this.#ast.query },
-                  page: {
-                    limit: pageSize,
-                    ...(after !== undefined ? { after } : {}),
-                    includeTotal: includeTotal && pageIndex === 0,
-                  },
-                }
-              : {
+                  this.#ast.query,
+                  pageSize,
+                  after,
+                  includeTotal && pageIndex === 0,
+                )
+              : buildOffsetPageDescriptor(
                   serviceName,
-                  method: 'find',
-                  params: {
-                    query: {
-                      ...this.#ast.query,
-                      $limit: pageSize,
-                      $skip: typeof after === 'number' ? after : pageIndex * pageSize,
-                    },
-                  },
-                },
+                  this.#ast.query,
+                  pageSize,
+                  typeof after === 'number' ? after : pageIndex * pageSize,
+                ),
             {
               realtime: sequential
                 ? cursorRealtime
@@ -746,7 +747,35 @@ export class RelationalQueryRef<
       return
     }
 
-    const rootDesc: QueryDescriptor = this.#rootOverride
+    const { desc: rootDesc, config: rootConfig } = this.#singleRootSpec()
+    const rootGraph = this.#graph('(root)')
+    this.#root = new SingleQueryRoot<TMeta>({
+      queryRef: this.#query(rootDesc, rootConfig),
+      onRows,
+      onChange,
+      staleTime: this.#staleTime,
+      ...(rootGraph ? { graph: rootGraph } : {}),
+    })
+    this.#scheduleGraphRunCompletion(this.getSnapshot())
+  }
+
+  #singleRootSpec(): {
+    desc: QueryDescriptor
+    config: QueryConfig<unknown, unknown> & QueryLifecycleConfig
+  } {
+    const serviceName = resolveServicePath(this.#schema, this.#ast.service)
+    const matcherConfig = hasRelationalFilter(this.#schema, this.#ast)
+      ? {
+          matcher: this.#createRelationalMatcher(this.#ast),
+          matcherKey: `relfilter:${serviceName}:${hashObject(this.#ast.query)}`,
+        }
+      : {}
+    const rootReasons = rootServerReasons(
+      Boolean(this.#ast.server),
+      relationalFilterServerReasons(this.#schema, this.#ast),
+    )
+    const server = rootReasons.length > 0
+    const desc: QueryDescriptor = this.#rootOverride
       ? this.#rootOverride.descriptor
       : this.#ast.kind === 'get'
         ? {
@@ -760,25 +789,17 @@ export class RelationalQueryRef<
               : {}),
           }
         : { serviceName, method: 'find', params: { query: this.#ast.query } }
-
-    const rootGraph = this.#graph('(root)')
-    this.#root = new SingleQueryRoot<TMeta>({
-      queryRef: this.#query(rootDesc, {
-        realtime: this.#realtimeMode,
-        fetchPolicy: 'swr',
-        // .all() fetches every page (rootAllPages — shared with explain()); when
-        // unfiltered, success marks the service fully materialized.
-        ...(rootAllPages(this.#ast.kind) ? { allPages: true } : {}),
-        ...(this.#ast.kind !== 'get' ? matcherConfig : {}),
-        ...(server ? { server: true } : {}),
-        ...this.#rootOverride?.config,
-      }),
-      onRows,
-      onChange,
-      staleTime: this.#staleTime,
-      ...(rootGraph ? { graph: rootGraph } : {}),
-    })
-    this.#scheduleGraphRunCompletion(this.getSnapshot())
+    const config: QueryConfig<unknown, unknown> & QueryLifecycleConfig = {
+      realtime: this.#realtimeMode,
+      fetchPolicy: 'swr',
+      // .all() fetches every page (rootAllPages — shared with explain()); when
+      // unfiltered, success marks the service fully materialized.
+      ...(rootAllPages(this.#ast.kind) ? { allPages: true } : {}),
+      ...(this.#ast.kind !== 'get' ? matcherConfig : {}),
+      ...(server ? { server: true } : {}),
+      ...this.#rootOverride?.config,
+    }
+    return { desc, config }
   }
 
   #subscribeToRelationalFilterInvalidations(): void {
