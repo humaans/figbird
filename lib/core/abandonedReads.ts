@@ -64,6 +64,10 @@ export class RefRegistry<TRef extends ManagedRef> {
       this.#refs.set(key, ref)
     } else {
       ref = create({
+        // Evict only if the registry still points at THIS ref. An already-replaced ref
+        // cleaning up (e.g. StrictMode's unsubscribe/resubscribe cycle) must not delete
+        // its successor's entry: every render would then intern a fresh ref whose
+        // subscription tears down the previous one, an unsubscribe/re-intern loop.
         onEvict: () => {
           if (this.#refs.get(key) === ref) this.#refs.delete(key)
         },
