@@ -14,7 +14,7 @@ import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChai
 import type { QueryAST } from './queryBuilder.js'
 import { planRootPagination, rootAllPages, rootServerReasons } from './queryClassification.js'
 import type { QueryRef } from './queryRef.js'
-import { createQueryId, type QueryLifecycleConfig } from './queryIdentity.js'
+import type { QueryLifecycleConfig } from './queryIdentity.js'
 import type {
   MatchResult,
   ProcessedCacheEvent,
@@ -221,6 +221,7 @@ export class RelationalQueryRef<
   #onEvict: (() => void) | null = null
   #name: string | undefined
   #rootOverride: RelationalRootOverride | null
+  #singleRootRef: QueryRef<unknown[], unknown, TMeta> | null = null
   #relationPlans: RelationPlan[]
 
   constructor(
@@ -321,15 +322,13 @@ export class RelationalQueryRef<
   /** @internal True when the underlying single root query already has a request in flight. */
   rootHasRequestInFlight(): boolean {
     if (this.#ast.kind === 'paginate') return false
-    const { desc, config } = this.#singleRootSpec()
-    return this.#host.queryStore.hasRequestInFlight(createQueryId(desc, config))
+    return this.#host.queryStore.hasRequestInFlight(this.#singleRootQueryRef().hash())
   }
 
   /** @internal Revision of the underlying single root query's last committed fetch (0 before first). */
   rootFetchedRevision(): number {
     if (this.#ast.kind === 'paginate') return 0
-    const { desc, config } = this.#singleRootSpec()
-    return this.#host.queryStore.getFetchedRevision(createQueryId(desc, config))
+    return this.#host.queryStore.getFetchedRevision(this.#singleRootQueryRef().hash())
   }
 
   /**
@@ -743,10 +742,9 @@ export class RelationalQueryRef<
       return
     }
 
-    const { desc: rootDesc, config: rootConfig } = this.#singleRootSpec()
     const rootGraph = this.#graph('(root)')
     this.#root = new SingleQueryRoot<TMeta>({
-      queryRef: this.#query(rootDesc, rootConfig),
+      queryRef: this.#singleRootQueryRef(),
       onRows,
       onChange,
       staleTime: this.#staleTime,
@@ -772,10 +770,8 @@ export class RelationalQueryRef<
     return { serviceName, matcherConfig, rootReasons, server }
   }
 
-  #singleRootSpec(): {
-    desc: QueryDescriptor
-    config: QueryConfig<unknown, unknown> & QueryLifecycleConfig
-  } {
+  #singleRootQueryRef(): QueryRef<unknown[], unknown, TMeta> {
+    if (this.#singleRootRef) return this.#singleRootRef
     const { serviceName, matcherConfig, server } = this.#rootQueryContext()
     const desc: QueryDescriptor = this.#rootOverride
       ? this.#rootOverride.descriptor
@@ -801,7 +797,8 @@ export class RelationalQueryRef<
       ...(server ? { server: true } : {}),
       ...this.#rootOverride?.config,
     }
-    return { desc, config }
+    this.#singleRootRef = this.#query(desc, config)
+    return this.#singleRootRef
   }
 
   #subscribeToRelationalFilterInvalidations(): void {
