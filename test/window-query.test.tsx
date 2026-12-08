@@ -1750,11 +1750,19 @@ test('page chain slot: epoch guard transitions awaiting-stale-flight -> revalida
   t.is(slot.phase, 'revalidating')
   t.true(slot.isPending)
 
-  // Settled stale state before the refetch even starts must not mark the slot fresh.
+  // Settled stale state (success or prior error) before the refetch starts must be ignored.
   t.deepEqual(
     slot.observe({ isFetching: false, error: null }, { currentEpoch: 2, currentRevision: 5 }),
     { kind: 'ignore' },
   )
+  t.deepEqual(
+    slot.observe(
+      { isFetching: false, error: new Error('prior stale error') },
+      { currentEpoch: 2, currentRevision: 5 },
+    ),
+    { kind: 'ignore' },
+  )
+  t.is(slot.phase, 'revalidating')
 
   // Ignore updates while the epoch's own refetch is in flight.
   t.deepEqual(

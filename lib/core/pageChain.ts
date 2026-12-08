@@ -157,15 +157,15 @@ export class PageChainSlot {
         this.#sawFetch = true
         return { kind: 'ignore' }
       }
+      if (!this.#sawFetch) return { kind: 'ignore' }
       if (state.error) {
         this.#phase = 'failed'
         return { kind: 'revalidation-failed', error: state.error }
       }
       if (
-        !this.#sawFetch ||
-        (this.#baselineRevision !== undefined &&
-          options?.currentRevision !== undefined &&
-          options.currentRevision <= this.#baselineRevision)
+        this.#baselineRevision !== undefined &&
+        options?.currentRevision !== undefined &&
+        options.currentRevision <= this.#baselineRevision
       ) {
         return { kind: 'ignore' }
       }
