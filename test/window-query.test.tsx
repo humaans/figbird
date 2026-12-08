@@ -2026,3 +2026,81 @@ test('window query: second subscriber joining after failed cursor revalidation n
   )
   first.unsubscribe()
 })
+
+test('window query: warm cursor rebuild issues one fetch at staleTime 0, hides pending errors, and never retires failed rows', async t => {
+  const rows = makeRows(8)
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const range = { start: 0, end: 4 }
+  // staleTime: 0 means re-attaching a warm cursor:2 during rebuild starts an SWR fetch inside
+  // ref.subscribe(); #ensurePage must NOT queue a duplicate follow-up ref.refetch().
+  const first = readSettledWindow(ref, range, 0)
+  await first.promise
+  const callsBeforeShift = app.calls.filter(call => call.after === 'cursor:2').length
+  t.is(callsBeforeShift, 1)
+
+  // Shift page 0 so cursor:2 is retired and immediately re-ensured from warm QueryStore cache.
+  const inserted1: Item = { id: 99, rank: 0, title: 'Top 1', ownerId: 1 }
+  app.replaceRows([inserted1, ...rows])
+  app.emit('created', inserted1)
+  await new Promise(resolve => setTimeout(resolve, 25))
+  t.is(
+    app.calls.filter(call => call.after === 'cursor:2').length,
+    callsBeforeShift + 1,
+    'warm cache revalidation at staleTime 0 must issue one fetch, not a duplicate follow-up',
+  )
+  t.deepEqual(
+    [0, 1, 2, 3].map(index => ref.getSnapshot(range).data.get(index)?.id),
+    [99, 1, 2, 3],
+  )
+
+  // Now fail page 2's revalidation on shift #2, then shift page 0 a third time while holding
+  // cursor:2: #retirePage(2) must NOT copy page 2's failed stale rows into #retired, and
+  // while retrying, getSnapshot must hide the old error behind loading.
+  app.failAt(2, new Error('revalidation boom'))
+  const inserted2: Item = { id: 98, rank: -1, title: 'Top 2', ownerId: 1 }
+  app.replaceRows([inserted2, inserted1, ...rows])
+  app.emit('created', inserted2)
+  await new Promise(resolve => setTimeout(resolve, 25))
+  t.is(ref.getSnapshot(range).status, 'error')
+
+  // Retry via refetch() while holding cursor:2: pending slot must hide stale error.
+  app.failAt(null, null)
+  const releaseRetry = app.holdNextCursor('cursor:2')
+  ref.refetch()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const whileRetrying = ref.getSnapshot(range)
+  t.is(whileRetrying.status, 'loading')
+  t.is(whileRetrying.error, null)
+
+  // While page 2 is still pending/revalidating, shift page 0 again: #retirePage must NOT
+  // copy hidden pre-rebuild rows into #retired.
+  const inserted3: Item = { id: 97, rank: -2, title: 'Top 3', ownerId: 1 }
+  app.replaceRows([inserted3, inserted2, inserted1, ...rows])
+  app.emit('created', inserted3)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(ref.getSnapshot(range).status, 'loading')
+  t.is(ref.getSnapshot(range).data.get(2), undefined)
+
+  // Calling refetch() while page 2 is awaiting-stale-flight must not queue an extra follow-up.
+  const callsBeforeManualRefetch = app.calls.filter(call => call.after === 'cursor:2').length
+  ref.refetch()
+  releaseRetry()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  t.is(
+    app.calls.filter(call => call.after === 'cursor:2').length,
+    callsBeforeManualRefetch + 1,
+    'manual refetch during awaiting-stale-flight must not queue a duplicate follow-up',
+  )
+  t.deepEqual(
+    [0, 1, 2, 3].map(index => ref.getSnapshot(range).data.get(index)?.id),
+    [97, 98, 99, 1],
+  )
+  first.unsubscribe()
+})

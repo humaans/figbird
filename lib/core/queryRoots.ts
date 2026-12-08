@@ -182,7 +182,6 @@ type SequentialReconcileState =
   | { phase: 'idle' }
   | {
       phase: 'running'
-      stage: 'root-fetching' | 'advancing'
       targetPages: number
       rows: unknown[]
     }
@@ -347,9 +346,7 @@ export class PagedQueryRoot<
       this.#sequential &&
       page.index === 0 &&
       state?.isFetching &&
-      (this.#pages.length > 1 ||
-        this.#reconcile.phase === 'failed' ||
-        (this.#reconcile.phase === 'running' && this.#reconcile.stage === 'advancing'))
+      (this.#pages.length > 1 || this.#reconcile.phase === 'failed')
     ) {
       this.#beginReconcile()
     }
@@ -609,7 +606,6 @@ export class PagedQueryRoot<
     }
     this.#reconcile = {
       phase: 'running',
-      stage: 'root-fetching',
       targetPages,
       rows,
     }
@@ -625,9 +621,6 @@ export class PagedQueryRoot<
 
     const continuation = this.#pages[pageIndex]!.ref.getPage().continuation
     if (pageIndex + 1 < current.targetPages && continuation.kind === 'cursor') {
-      if (current.stage === 'root-fetching') {
-        this.#reconcile = { ...current, stage: 'advancing' }
-      }
       this.#setupPage(pageIndex + 1, undefined, continuation.cursor)
       return
     }
