@@ -319,16 +319,9 @@ export class CustomQueryRef<T> {
   async #attempt(attempt: number, reason: FetchReason): Promise<void> {
     const startedAt = this.#host.clock.now()
     const fetchId = this.#host.nextFetchId()
+    let data: T
     try {
-      const data = await this.#host.fetch()
-      if (this.#disposed) return
-      this.#recordStat(fetchId, startedAt, true, reason)
-      this.#fetchedAt = this.#host.clock.now()
-      const stableData =
-        this.#state.status === 'success' && sameValue(this.#state.data, data)
-          ? this.#state.data
-          : data
-      this.#finish({ status: 'success', data: stableData, error: null, isFetching: false })
+      data = await this.#host.fetch()
     } catch (value) {
       if (this.#disposed) return
       this.#recordStat(fetchId, startedAt, false, reason)
@@ -360,7 +353,16 @@ export class CustomQueryRef<T> {
         return
       }
       this.#finish(this.#errorState(error))
+      return
     }
+    if (this.#disposed) return
+    this.#recordStat(fetchId, startedAt, true, reason)
+    this.#fetchedAt = this.#host.clock.now()
+    const stableData =
+      this.#state.status === 'success' && sameValue(this.#state.data, data)
+        ? this.#state.data
+        : data
+    this.#finish({ status: 'success', data: stableData, error: null, isFetching: false })
   }
 
   #errorState(error: Error): RelationalQueryState<T> {

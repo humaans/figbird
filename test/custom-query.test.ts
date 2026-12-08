@@ -831,3 +831,23 @@ test('custom q: releaseColdStart followed by synchronous subscribe/unsubscribe r
   )
   t.deepEqual(ref.getSnapshot().data, { id: 1, status: 'v1' })
 })
+
+test('custom q: retry Infinity retries indefinitely until success', async t => {
+  const { adapter, figbird: base } = app()
+  base.dispose()
+  const figbird = new Figbird({ schema, adapter, retry: Infinity, retryDelay: 0 })
+  t.teardown(() => figbird.dispose())
+  let attempts = 0
+  adapter.call = async () => {
+    attempts += 1
+    if (attempts < 5) throw new Error(`transient-${attempts}`)
+    return { id: 1, status: 'ok' }
+  }
+
+  const ref = figbird.query(figbird.q.jobs.getCheck({ id: 14 }))
+  const unsub = ref.subscribe(() => {})
+  t.teardown(unsub)
+  await waitFor(() => ref.getSnapshot().status === 'success', 'retry Infinity should recover')
+  t.is(attempts, 5)
+  t.deepEqual(ref.getSnapshot().data, { id: 1, status: 'ok' })
+})

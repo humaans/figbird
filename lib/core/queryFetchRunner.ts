@@ -62,6 +62,7 @@ type FetchAttemptOutcome =
   | { kind: 'failed'; error: Error }
 
 export function normalizeRetry(retry: number | false): number | false {
+  if (retry === Infinity) return Infinity
   if (retry === false || !Number.isFinite(retry) || retry <= 0) return false
   return Math.floor(retry)
 }
