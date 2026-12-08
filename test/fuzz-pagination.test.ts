@@ -27,7 +27,6 @@ const schema = createSchema({
 interface PendingRequest {
   label: string
   resolve(): void
-  reject(error: Error): void
 }
 
 type Mode = 'offset' | 'cursor-opaque' | 'cursor-ordering'
@@ -119,11 +118,10 @@ function createFuzzPaginationEnv(
         label = `${mode}(after=${after ?? 'null'},limit=${limit})`
       }
 
-      return new Promise((resolve, reject) => {
+      return new Promise(resolve => {
         pending.push({
           label,
           resolve: () => resolve(response),
-          reject,
         })
       })
     },
@@ -302,6 +300,7 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
 
       const snap = ref.getSnapshot()
       const ctx = trace.join(' -> ')
+      t.is(env.pending.length, 0, `pending fetches did not drain: ${ctx}`)
       t.is(snap.status, 'success', `status should settle to success: ${ctx}`)
       t.false(snap.isFetching, `isFetching should settle false: ${ctx}`)
       t.is(snap.error, null, `error should be null: ${ctx}`)
@@ -311,6 +310,9 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
       const ids = snap.data.map(item => item.id)
       // Zero duplicate IDs
       t.is(new Set(ids).size, ids.length, `no duplicate rows: ${ctx}`)
+      if (truth.length > 0) {
+        t.true(ids.length > 0, `loaded prefix must not collapse to empty: ${ctx}`)
+      }
       // Loaded data must equal exact prefix of sorted server truth
       const expectedPrefix = truth.slice(0, ids.length)
       t.deepEqual(
@@ -411,6 +413,7 @@ test('fuzz: window() converges to exact visible server slice across offset and c
 
       const snap = ref.getSnapshot(range)
       const ctx = trace.join(' -> ')
+      t.is(env.pending.length, 0, `pending window fetches did not drain: ${ctx}`)
       t.is(snap.status, 'success', `window status should settle to success: ${ctx}`)
       t.false(snap.isFetching, `window isFetching should settle false: ${ctx}`)
       t.is(snap.error, null, `window error should be null: ${ctx}`)
@@ -427,6 +430,9 @@ test('fuzz: window() converges to exact visible server slice across offset and c
           { id: expected.id, rank: expected.rank, title: expected.title, active: expected.active },
           `row[${idx}] mismatch: ${ctx}`,
         )
+      }
+      for (let idx = visibleEnd; idx < range.end; idx++) {
+        t.is(snap.data.get(idx), undefined, `stale tail row[${idx}] past truth.length: ${ctx}`)
       }
       if (!omitTotal || range.end >= truth.length) {
         t.is(snap.total, truth.length, `window total mismatch: ${ctx}`)

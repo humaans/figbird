@@ -189,7 +189,8 @@ test.serial(
               const ref = env.figbird.query(getRelational())
               ref.prepareRead(staleTime)
               if (ref.getSnapshot().status === 'error') {
-                if (!ref.retryColdStart()) ref.releaseColdStart(true)
+                if (ref.retryColdStart()) ref.suspensePromise().catch(() => {})
+                else ref.releaseColdStart(true)
                 trace.push('coldErrorRetryOrRelease')
               } else {
                 ref.suspensePromise().catch(() => {})
@@ -198,7 +199,8 @@ test.serial(
             } else if (kind === 'custom') {
               const ref = env.figbird.query(getCustom())
               if (ref.getSnapshot().status === 'error') {
-                if (!ref.retryColdStart()) ref.releaseColdStart(true)
+                if (ref.retryColdStart()) ref.suspensePromise().catch(() => {})
+                else ref.releaseColdStart(true)
                 trace.push('coldErrorRetryOrRelease')
               } else {
                 ref.suspensePromise().catch(() => {})
@@ -207,8 +209,10 @@ test.serial(
             } else {
               const ref = getWindowRef()
               const range = rng.pick(ranges)
+              ref.prepareRead(range, staleTime)
               if (ref.getSnapshot(range).status === 'error') {
-                if (!ref.retryColdStart(range)) ref.releaseColdStart(range)
+                if (ref.retryColdStart(range)) ref.suspensePromise(range, staleTime).catch(() => {})
+                else ref.releaseColdStart(range)
                 trace.push(`winColdError(${range.start})`)
               } else {
                 ref.suspensePromise(range, staleTime).catch(() => {})
@@ -256,6 +260,7 @@ test.serial(
         }
 
         const ctx = trace.join(' -> ')
+        t.is(env.pending.length, 0, `pending lifecycle calls did not drain: ${ctx}`)
         // No failed cold reads may remain trapped after their render lease expires.
         for (const inspected of env.figbird.inspect()) {
           t.not(inspected.status, 'error', `no trapped error query after lease expiry: ${ctx}`)

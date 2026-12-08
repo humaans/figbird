@@ -434,6 +434,8 @@ test('fuzz: optimistic mutations, queues, transactions, and out-of-order echoes 
       await env.clock.advance(50)
 
       const ctx = trace.join(' -> ')
+      t.is(env.pendingRpcs.length, 0, `pending RPCs did not drain: ${ctx}`)
+      t.is(env.pendingEchoes.length, 0, `pending echoes did not drain: ${ctx}`)
       t.is(env.figbird.mutating.getSnapshot().length, 0, `mutating count leaked: ${ctx}`)
 
       const serverSorted = [...env.server.values()].sort((a, b) => a.rank - b.rank || a.id - b.id)
@@ -450,11 +452,8 @@ test('fuzz: optimistic mutations, queues, transactions, and out-of-order echoes 
         `filtered mismatch: ${ctx}`,
       )
       t.deepEqual(strip(topRef.getSnapshot().data), strip(serverTop), `top(3) mismatch: ${ctx}`)
-      // Verify total on windowed query via QueryStore metadata
-      const topState = env.figbird
-        .inspect()
-        .find(q => q.serviceName === 'notes' && q.query?.$limit === 3)
-      t.is(topState?.status, 'success', `top(3) status mismatch: ${ctx}`)
+      // Verify total on windowed query via rootMetadata()
+      t.is(topRef.rootMetadata().total, serverSorted.length, `top(3) total mismatch: ${ctx}`)
     } finally {
       queue.detach()
       for (const unsub of unsubs) unsub()
