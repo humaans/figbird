@@ -249,9 +249,15 @@ function createFuzzPaginationEnv(
 }
 
 test('fuzz: .paginate() converges to exact server prefix across offset, opaque cursor, and ordering cursor', async t => {
+  const seeds = fuzzSeeds(1, 36)
+  if (seeds.length === 0) {
+    t.pass()
+    return
+  }
   const modes: Mode[] = ['offset', 'cursor-opaque', 'cursor-ordering']
   let verifiedLoadMoreGrowth = 0
-  for (const seed of fuzzSeeds(1, 36)) {
+  let verifiedRebuildDepth = 0
+  for (const seed of seeds) {
     const rng = createRng(seed)
     const mode = modes[(seed - 1) % modes.length]!
     const filtered = rng.bool(0.5)
@@ -405,6 +411,39 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
             verifiedLoadMoreGrowth += 1
           }
         }
+        // Pin rebuild depth: when 2+ pages are loaded, a reconnect reconcile must keep
+        // every loaded page instead of collapsing back to page 0 (e.g. targetPages = 1).
+        const loadedBeforeReconnect = ref.getSnapshot().data?.length ?? 0
+        if (loadedBeforeReconnect > pageSize) {
+          trace.push('verify:reconnectDepth()')
+          env.reconnect()
+          await env.drainAll()
+          const afterReconnect = ref.getSnapshot()
+          t.is(afterReconnect.status, 'success', `reconnect status mismatch: ${ctx}`)
+          if (afterReconnect.status === 'success') {
+            t.is(
+              afterReconnect.data.length,
+              loadedBeforeReconnect,
+              `reconnect reconcile must preserve all loaded pages: ${ctx}`,
+            )
+            t.deepEqual(
+              afterReconnect.data.map(r => ({
+                id: r.id,
+                rank: r.rank,
+                title: r.title,
+                active: r.active,
+              })),
+              truth.slice(0, loadedBeforeReconnect).map(r => ({
+                id: r.id,
+                rank: r.rank,
+                title: r.title,
+                active: r.active,
+              })),
+              `rebuilt prefix after reconnect must match server truth: ${ctx}`,
+            )
+            verifiedRebuildDepth += 1
+          }
+        }
         unsub()
       })
     } finally {
@@ -416,12 +455,21 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
       verifiedLoadMoreGrowth >= 10,
       `expected loadMore growth oracle to run across multi-page seeds (got ${verifiedLoadMoreGrowth})`,
     )
+    t.true(
+      verifiedRebuildDepth >= 10,
+      `expected reconnect depth oracle to run across multi-page seeds (got ${verifiedRebuildDepth})`,
+    )
   }
 })
 
 test('fuzz: window() converges to exact visible server slice across offset and cursor scrolls', async t => {
+  const seeds = fuzzSeeds(101, 130)
+  if (seeds.length === 0) {
+    t.pass()
+    return
+  }
   const modes: Mode[] = ['offset', 'cursor-opaque', 'cursor-ordering']
-  for (const seed of fuzzSeeds(101, 130)) {
+  for (const seed of seeds) {
     const rng = createRng(seed)
     const mode = modes[(seed - 101) % modes.length]!
     const filtered = rng.bool(0.4)

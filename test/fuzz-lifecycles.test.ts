@@ -111,10 +111,15 @@ test.serial(
     process.on('unhandledRejection', onUnhandled)
     t.teardown(() => process.off('unhandledRejection', onUnhandled))
 
+    const seeds = fuzzSeeds(301, 330)
+    if (seeds.length === 0) {
+      t.pass()
+      return
+    }
     const refKinds = ['relational', 'custom', 'window'] as const
     const retryOracleHits = { relational: 0, custom: 0, window: 0 }
 
-    for (const seed of fuzzSeeds(301, 330)) {
+    for (const seed of seeds) {
       const rng = createRng(seed)
       const kind = refKinds[(seed - 301) % refKinds.length]!
       const gcTime = rng.bool(0.5) ? 0 : 200

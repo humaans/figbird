@@ -31,12 +31,14 @@ export function createRng(seed: number): SeededRng {
   }
 }
 
-/** Return `[start..end]`, or a single seed when `FUZZ_SEED=<int>` is set for quick replay. */
+/** Return `[start..end]`, or `[seed]` if `FUZZ_SEED=<int>` falls inside `[start..end]`. */
 export function fuzzSeeds(start: number, end: number): number[] {
   const raw = process.env.FUZZ_SEED
   if (raw !== undefined && raw.trim() !== '') {
     const parsed = Number(raw)
-    if (Number.isInteger(parsed)) return [parsed]
+    if (Number.isInteger(parsed)) {
+      return parsed >= start && parsed <= end ? [parsed] : []
+    }
   }
   return Array.from({ length: end - start + 1 }, (_, i) => start + i)
 }
