@@ -851,3 +851,46 @@ test('custom q: retry Infinity retries indefinitely until success', async t => {
   t.is(attempts, 5)
   t.deepEqual(ref.getSnapshot().data, { id: 1, status: 'ok' })
 })
+
+test('retry: Infinity works on entity queries and NaN retryDelay falls back to default backoff', async t => {
+  const clock = new TestClock()
+  const { adapter, feathers, figbird: base } = app()
+  base.dispose()
+  let attempts = 0
+  feathers.service('api/jobs').find = async () => {
+    attempts += 1
+    if (attempts < 5) throw new Error(`entity-transient-${attempts}`)
+    return { data: [{ id: 1, status: 'ok' }], total: 1, limit: 10, skip: 0 }
+  }
+
+  const figbird = new Figbird({
+    schema,
+    adapter,
+    clock,
+    retry: Infinity,
+    retryDelay: () => Number.NaN,
+  })
+  t.teardown(() => figbird.dispose())
+
+  const ref = figbird.query(figbird.q.jobs.all())
+  const unsub = ref.subscribe(() => {})
+  t.teardown(unsub)
+
+  // First attempt fails; NaN delay must fall back to defaultRetryDelay (1000ms), NOT 0ms.
+  await Promise.resolve()
+  await Promise.resolve()
+  t.is(attempts, 1)
+  await clock.advance(500)
+  t.is(attempts, 1, 'NaN retryDelay must fall back to exponential backoff rather than 0ms')
+
+  // Advancing past 1s + 2s + 4s + 8s retries past the default retry limit of 3 and succeeds on attempt 5.
+  await clock.advance(600)
+  t.is(attempts, 2)
+  await clock.advance(2_100)
+  t.is(attempts, 3)
+  await clock.advance(4_100)
+  t.is(attempts, 4)
+  await clock.advance(8_100)
+  t.is(attempts, 5)
+  t.is(ref.getSnapshot().status, 'success')
+})

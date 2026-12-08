@@ -1975,3 +1975,72 @@ it('custom queries record fetchHistory and surface read:error details in DevTool
   t.false(record?.fetchHistory?.[1]?.ok)
   t.is(record?.lastError?.message, 'custom check exploded')
 })
+
+it('remote collector retains event-only custom read:error and does not double-count queried errors', t => {
+  const remote = createRemoteCollector()
+  const now = Date.now()
+
+  // 1) Event-only frame before frame.queries arrives creates a placeholder custom error record.
+  remote.ingest({
+    events: [
+      {
+        kind: 'read:error',
+        readId: 1,
+        queryId: 'cq/event-only',
+        serviceName: 'jobs',
+        method: 'getCheck',
+        durationMs: 12,
+        error: new Error('event-only failure'),
+        timestamp: now,
+      },
+    ],
+  })
+  const eventOnly = remote.getSnapshot().queries.find(q => q.queryId === 'cq/event-only')
+  t.truthy(eventOnly)
+  t.is(eventOnly?.status, 'error')
+  t.is(eventOnly?.fetchCount, 1)
+  t.is(eventOnly?.errorCount, 1)
+  t.is(eventOnly?.lastError?.message, 'event-only failure')
+
+  // 2) Frame carrying both frame.queries (already counting the error) and read:error must not double-count.
+  remote.ingest({
+    queries: [
+      {
+        queryId: 'cq/already-counted',
+        generation: 1,
+        serviceName: 'jobs',
+        method: 'getCheck',
+        custom: true,
+        query: { args: [2] },
+        classification: 'custom',
+        classificationReasons: [{ code: 'custom-method' }],
+        realtimeStrategy: 'manual',
+        status: 'error',
+        isFetching: false,
+        itemCount: 0,
+        fetchedAt: undefined,
+        subscriberCount: 1,
+        fetchCount: 1,
+        errorCount: 1,
+        lastDurationMs: 15,
+        totalDurationMs: 15,
+      },
+    ],
+    events: [
+      {
+        kind: 'read:error',
+        readId: 2,
+        queryId: 'cq/already-counted',
+        serviceName: 'jobs',
+        method: 'getCheck',
+        durationMs: 15,
+        error: new Error('already counted'),
+        timestamp: now + 1,
+      },
+    ],
+  })
+  const counted = remote.getSnapshot().queries.find(q => q.queryId === 'cq/already-counted')
+  t.is(counted?.fetchCount, 1)
+  t.is(counted?.errorCount, 1)
+  t.is(counted?.lastError?.message, 'already counted')
+})

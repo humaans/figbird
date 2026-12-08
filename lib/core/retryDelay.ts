@@ -8,7 +8,7 @@ export function defaultRetryDelay(attempt: number): number {
 export function resolveRetryDelay(resolve: () => number, fallback: number): number {
   try {
     const value = resolve()
-    return Number.isFinite(value) ? Math.max(0, value) : 0
+    return Number.isFinite(value) ? Math.max(0, value) : fallback
   } catch {
     return fallback
   }
