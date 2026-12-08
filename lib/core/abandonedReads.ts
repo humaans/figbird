@@ -1,8 +1,11 @@
-export interface ManagedRef {
+export interface AbandonedRead {
   readonly coldReadGroup?: object
   retainRenderRead?(onExpire: () => void): void
   canEvictAbandonedRead(): boolean
   evictAbandonedRead(): boolean
+}
+
+export interface ManagedRef extends AbandonedRead {
   dispose(): void
 }
 
@@ -10,13 +13,6 @@ export interface RefLifecycleCallbacks {
   onEvict: () => void
   onIdle: () => void
   onLeaseExpired: () => void
-}
-
-interface AbandonedRead {
-  readonly coldReadGroup?: object
-  retainRenderRead?(onExpire: () => void): void
-  canEvictAbandonedRead(): boolean
-  evictAbandonedRead(): boolean
 }
 
 /** Parallel Suspense reads retain and evict together so large reads can commit. */
