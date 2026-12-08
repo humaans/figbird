@@ -299,11 +299,7 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
 }
 
 test('fuzz: optimistic mutations, queues, transactions, and out-of-order echoes converge to server truth', async t => {
-  const seeds = fuzzSeeds(201, 228)
-  if (seeds.length === 0) {
-    t.pass()
-    return
-  }
+  const seeds = fuzzSeeds(t, 201, 228)
   let totalAtomicRollbacks = 0
   for (const seed of seeds) {
     const rng = createRng(seed)

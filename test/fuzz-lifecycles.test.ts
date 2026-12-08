@@ -111,11 +111,7 @@ test.serial(
     process.on('unhandledRejection', onUnhandled)
     t.teardown(() => process.off('unhandledRejection', onUnhandled))
 
-    const seeds = fuzzSeeds(301, 330)
-    if (seeds.length === 0) {
-      t.pass()
-      return
-    }
+    const seeds = fuzzSeeds(t, 301, 330)
     const refKinds = ['relational', 'custom', 'window'] as const
     const retryOracleHits = { relational: 0, custom: 0, window: 0 }
 
@@ -141,6 +137,31 @@ test.serial(
           preloadPages: 0,
           maxPages: 3,
         })
+      // The same Suspense cold-read surface for every ref kind, so the ErrorBoundary oracle is written once.
+      const coldReadHandle = () => {
+        if (kind === 'window') {
+          const ref = getWindowRef()
+          const range = { start: 0, end: 4 }
+          return {
+            subscribe: () => ref.subscribe(() => {}, { range }),
+            status: () => ref.getSnapshot(range).status,
+            releaseColdStart: () => ref.releaseColdStart(range),
+            retryColdStart: () => ref.retryColdStart(range),
+            suspensePromise: () => ref.suspensePromise(range),
+          }
+        }
+        const ref =
+          kind === 'relational'
+            ? env.figbird.query(getRelational())
+            : env.figbird.query(getCustom())
+        return {
+          subscribe: () => ref.subscribe(() => {}),
+          status: () => ref.getSnapshot().status,
+          releaseColdStart: () => ref.releaseColdStart(true),
+          retryColdStart: () => ref.retryColdStart(),
+          suspensePromise: () => ref.suspensePromise(),
+        }
+      }
 
       try {
         await withFuzzTrace(trace, async () => {
@@ -192,33 +213,16 @@ test.serial(
               trace.push(`prefetch(${finiteStale})`)
             } else if (action === 5) {
               // Simulate Suspense cold read (+ optional observed release or retry)
-              if (kind === 'relational') {
-                const ref = env.figbird.query(getRelational())
-                ref.prepareRead(staleTime)
+              if (kind !== 'window') {
+                const relational = kind === 'relational' ? env.figbird.query(getRelational()) : null
+                relational?.prepareRead(staleTime)
+                const ref = relational ?? env.figbird.query(getCustom())
                 if (ref.getSnapshot().status === 'error') {
                   const pendingBefore = env.pending.length
                   if (ref.retryColdStart()) {
                     t.true(
                       env.pending.length > pendingBefore,
-                      `relational retryColdStart must start a fetch: ${trace.join(' -> ')}`,
-                    )
-                    ref.suspensePromise().catch(() => {})
-                  } else {
-                    ref.releaseColdStart(true)
-                  }
-                  trace.push('coldErrorRetryOrRelease')
-                } else {
-                  ref.suspensePromise().catch(() => {})
-                  trace.push('suspensePromise')
-                }
-              } else if (kind === 'custom') {
-                const ref = env.figbird.query(getCustom())
-                if (ref.getSnapshot().status === 'error') {
-                  const pendingBefore = env.pending.length
-                  if (ref.retryColdStart()) {
-                    t.true(
-                      env.pending.length > pendingBefore,
-                      `custom retryColdStart must start a fetch: ${trace.join(' -> ')}`,
+                      `${kind} retryColdStart must start a fetch: ${trace.join(' -> ')}`,
                     )
                     ref.suspensePromise().catch(() => {})
                   } else {
@@ -300,86 +304,31 @@ test.serial(
           // ErrorBoundary retry + recovery invariant: fail a held cold read, verify
           // releaseColdStart arms retryColdStart, retry restarts the fetch, and unmounting
           // past gcTime leaves zero active relational refs and zero store/custom queries.
-          if (kind === 'relational') {
-            const fresh = env.figbird.query(getRelational())
-            const unsub = fresh.subscribe(() => {})
+          const fresh = coldReadHandle()
+          const unsub = fresh.subscribe()
+          await flushTasks()
+          while (env.pending.length > 0) {
+            env.pending.shift()!.reject(new Error('oracle-cold-fail'))
             await flushTasks()
-            while (env.pending.length > 0) {
-              env.pending.shift()!.reject(new Error('oracle-cold-fail'))
-              await flushTasks()
-            }
-            if (fresh.getSnapshot().status === 'error') {
-              fresh.releaseColdStart(true)
-              await flushTasks()
-              const pendingBefore = env.pending.length
-              t.true(fresh.retryColdStart(), `relational retryColdStart must arm and fire: ${ctx}`)
-              t.true(
-                env.pending.length > pendingBefore,
-                `relational retryColdStart must start a fetch: ${ctx}`,
-              )
-              fresh.suspensePromise().catch(() => {})
-              while (env.pending.length > 0) {
-                env.pending.shift()!.resolve()
-                await flushTasks()
-              }
-              retryOracleHits.relational += 1
-            }
-            t.is(fresh.getSnapshot().status, 'success', `relational must recover cleanly: ${ctx}`)
-            unsub()
-          } else if (kind === 'custom') {
-            const fresh = env.figbird.query(getCustom())
-            const unsub = fresh.subscribe(() => {})
-            await flushTasks()
-            while (env.pending.length > 0) {
-              env.pending.shift()!.reject(new Error('oracle-cold-fail'))
-              await flushTasks()
-            }
-            if (fresh.getSnapshot().status === 'error') {
-              fresh.releaseColdStart(true)
-              await flushTasks()
-              const pendingBefore = env.pending.length
-              t.true(fresh.retryColdStart(), `custom retryColdStart must arm and fire: ${ctx}`)
-              t.true(
-                env.pending.length > pendingBefore,
-                `custom retryColdStart must start a fetch: ${ctx}`,
-              )
-              fresh.suspensePromise().catch(() => {})
-              while (env.pending.length > 0) {
-                env.pending.shift()!.resolve()
-                await flushTasks()
-              }
-              retryOracleHits.custom += 1
-            }
-            t.is(fresh.getSnapshot().status, 'success', `custom must recover cleanly: ${ctx}`)
-            unsub()
-          } else {
-            const fresh = getWindowRef()
-            const range = { start: 0, end: 4 }
-            const unsub = fresh.subscribe(() => {}, { range })
-            await flushTasks()
-            while (env.pending.length > 0) {
-              env.pending.shift()!.reject(new Error('oracle-cold-fail'))
-              await flushTasks()
-            }
-            if (fresh.getSnapshot(range).status === 'error') {
-              fresh.releaseColdStart(range)
-              await flushTasks()
-              const pendingBefore = env.pending.length
-              t.true(fresh.retryColdStart(range), `window retryColdStart must arm and fire: ${ctx}`)
-              t.true(
-                env.pending.length > pendingBefore,
-                `window retryColdStart must start a fetch: ${ctx}`,
-              )
-              fresh.suspensePromise(range).catch(() => {})
-              while (env.pending.length > 0) {
-                env.pending.shift()!.resolve()
-                await flushTasks()
-              }
-              retryOracleHits.window += 1
-            }
-            t.is(fresh.getSnapshot(range).status, 'success', `window must recover cleanly: ${ctx}`)
-            unsub()
           }
+          if (fresh.status() === 'error') {
+            fresh.releaseColdStart()
+            await flushTasks()
+            const pendingBefore = env.pending.length
+            t.true(fresh.retryColdStart(), `${kind} retryColdStart must arm and fire: ${ctx}`)
+            t.true(
+              env.pending.length > pendingBefore,
+              `${kind} retryColdStart must start a fetch: ${ctx}`,
+            )
+            fresh.suspensePromise().catch(() => {})
+            while (env.pending.length > 0) {
+              env.pending.shift()!.resolve()
+              await flushTasks()
+            }
+            retryOracleHits[kind] += 1
+          }
+          t.is(fresh.status(), 'success', `${kind} must recover cleanly: ${ctx}`)
+          unsub()
           await env.clock.advance(gcTime + 50)
           t.is(env.figbird.inspectRelational().length, 0, `no leaked relational refs: ${ctx}`)
           t.is(

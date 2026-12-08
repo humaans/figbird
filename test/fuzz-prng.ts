@@ -2,6 +2,8 @@
  * Deterministic PRNG (Mulberry32) for permanent seeded model-based fuzz tests.
  * Every seed reproduces the exact same action sequence and failure trace.
  */
+import type { ExecutionContext } from 'ava'
+
 export interface SeededRng {
   readonly seed: number
   /** Uniform float in [0, 1). */
@@ -42,11 +44,18 @@ export function requestedFuzzSeed(): number | undefined {
   return seed
 }
 
-/** Return `[start..end]`, or `[seed]` if `FUZZ_SEED=<int>` falls inside `[start..end]`. */
-export function fuzzSeeds(start: number, end: number): number[] {
+/**
+ * Return `[start..end]`, or `[seed]` if `FUZZ_SEED=<int>` falls inside `[start..end]`.
+ * A `FUZZ_SEED` outside the range is logged and the test passes without running a seed,
+ * so replaying one test's seed skips the others visibly rather than silently.
+ */
+export function fuzzSeeds(t: ExecutionContext, start: number, end: number): number[] {
   const seed = requestedFuzzSeed()
-  if (seed !== undefined) return seed >= start && seed <= end ? [seed] : []
-  return Array.from({ length: end - start + 1 }, (_, i) => start + i)
+  if (seed === undefined) return Array.from({ length: end - start + 1 }, (_, i) => start + i)
+  if (seed >= start && seed <= end) return [seed]
+  t.log(`FUZZ_SEED=${seed} is outside this test's seeds ${start}..${end}; skipped`)
+  t.pass()
+  return []
 }
 
 /** Annotate any uncaught failure inside a fuzz seed with its seed and action trace. */

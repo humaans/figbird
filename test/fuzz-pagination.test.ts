@@ -10,7 +10,13 @@ import {
   type FeathersService,
 } from '../lib/index.js'
 import { flushTasks, TestClock } from './clock.js'
-import { createRng, fuzzSeeds, requestedFuzzSeed, withFuzzTrace } from './fuzz-prng.js'
+import {
+  createRng,
+  fuzzSeeds,
+  requestedFuzzSeed,
+  withFuzzTrace,
+  type SeededRng,
+} from './fuzz-prng.js'
 
 interface Item {
   id: number
@@ -19,6 +25,14 @@ interface Item {
   active: boolean
   updatedAt: number
 }
+
+/** The fields the oracles compare against server truth. */
+const visible = (row: Item) => ({
+  id: row.id,
+  rank: row.rank,
+  title: row.title,
+  active: row.active,
+})
 
 const schema = createSchema({
   services: { items: service<{ item: Item }>() },
@@ -245,15 +259,23 @@ function createFuzzPaginationEnv(
     for (const listener of reconnectListeners) listener()
   }
 
-  return { figbird, clock, pending, sortedTruth, mutateServer, drainAll, reconnect }
+  /** Settle a random in-flight request out of order; one in five fails transiently. */
+  const settleRandomPending = (rng: SeededRng, trace: string[], step: number) => {
+    const req = pending.splice(rng.int(pending.length), 1)[0]!
+    if (rng.bool(0.2)) {
+      trace.push(`reject(${req.label})`)
+      req.reject(new Error(`transient-${step}`))
+    } else {
+      trace.push(`resolve(${req.label})`)
+      req.resolve()
+    }
+  }
+
+  return { figbird, pending, sortedTruth, mutateServer, drainAll, reconnect, settleRandomPending }
 }
 
 test('fuzz: .paginate() converges to exact server prefix across offset, opaque cursor, and ordering cursor', async t => {
-  const seeds = fuzzSeeds(1, 36)
-  if (seeds.length === 0) {
-    t.pass()
-    return
-  }
+  const seeds = fuzzSeeds(t, 1, 36)
   const modes: Mode[] = ['offset', 'cursor-opaque', 'cursor-ordering']
   let verifiedLoadMoreGrowth = 0
   let verifiedRebuildDepth = 0
@@ -273,7 +295,9 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
     }))
     const nextIdRef = { current: initialCount + 1 }
     const env = createFuzzPaginationEnv(mode, initialRows, { filtered, balanceCreates: true })
-    const trace: string[] = [`seed=${seed} mode=${mode} filtered=${filtered} pageSize=${pageSize}`]
+    const trace: string[] = [
+      `seed=${seed} mode=${mode} filtered=${filtered} includeTotal=${includeTotal} pageSize=${pageSize}`,
+    ]
 
     try {
       await withFuzzTrace(trace, async () => {
@@ -289,16 +313,7 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
         for (let step = 0; step < steps; step++) {
           const action = rng.int(10)
           if (action <= 2 && env.pending.length > 0) {
-            // Settle a random in-flight request (out-of-order, with occasional transient failures)
-            const idx = rng.int(env.pending.length)
-            const req = env.pending.splice(idx, 1)[0]!
-            if (rng.bool(0.2)) {
-              trace.push(`reject(${req.label})`)
-              req.reject(new Error(`transient-${step}`))
-            } else {
-              trace.push(`resolve(${req.label})`)
-              req.resolve()
-            }
+            env.settleRandomPending(rng, trace, step)
           } else if (action <= 5) {
             trace.push(env.mutateServer(rng, nextIdRef))
           } else if (action === 6) {
@@ -357,8 +372,8 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
         // Loaded data must equal exact prefix of sorted server truth
         const expectedPrefix = truth.slice(0, ids.length)
         t.deepEqual(
-          snap.data.map(r => ({ id: r.id, rank: r.rank, title: r.title, active: r.active })),
-          expectedPrefix.map(r => ({ id: r.id, rank: r.rank, title: r.title, active: r.active })),
+          snap.data.map(visible),
+          expectedPrefix.map(visible),
           `prefix must match server truth: ${ctx}`,
         )
         // hasMore and total must match server truth (offset pagination only learns
@@ -395,18 +410,8 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
               `loadMore must advance prefix by next page: ${ctx}`,
             )
             t.deepEqual(
-              afterMore.data.map(r => ({
-                id: r.id,
-                rank: r.rank,
-                title: r.title,
-                active: r.active,
-              })),
-              truth.slice(0, expectedNextLen).map(r => ({
-                id: r.id,
-                rank: r.rank,
-                title: r.title,
-                active: r.active,
-              })),
+              afterMore.data.map(visible),
+              truth.slice(0, expectedNextLen).map(visible),
               `loadMore prefix must match server truth: ${ctx}`,
             )
             verifiedLoadMoreGrowth += 1
@@ -429,18 +434,8 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
               `reconnect reconcile must preserve all loaded pages: ${ctx}`,
             )
             t.deepEqual(
-              afterReconnect.data.map(r => ({
-                id: r.id,
-                rank: r.rank,
-                title: r.title,
-                active: r.active,
-              })),
-              truth.slice(0, loadedBeforeReconnect).map(r => ({
-                id: r.id,
-                rank: r.rank,
-                title: r.title,
-                active: r.active,
-              })),
+              afterReconnect.data.map(visible),
+              truth.slice(0, loadedBeforeReconnect).map(visible),
               `rebuilt prefix after reconnect must match server truth: ${ctx}`,
             )
             verifiedRebuildDepth += 1
@@ -465,11 +460,7 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
 })
 
 test('fuzz: window() converges to exact visible server slice across offset and cursor scrolls', async t => {
-  const seeds = fuzzSeeds(101, 130)
-  if (seeds.length === 0) {
-    t.pass()
-    return
-  }
+  const seeds = fuzzSeeds(t, 101, 130)
   const modes: Mode[] = ['offset', 'cursor-opaque', 'cursor-ordering']
   for (const seed of seeds) {
     const rng = createRng(seed)
@@ -487,14 +478,17 @@ test('fuzz: window() converges to exact visible server slice across offset and c
       updatedAt: 1,
     }))
     const nextIdRef = { current: initialCount + 1 }
+    const gcTime = rng.bool(0.5) ? 0 : 60_000
     const env = createFuzzPaginationEnv(mode, initialRows, {
       filtered,
       omitTotal,
       ...(pageCap === undefined ? {} : { pageCap }),
-      gcTime: rng.bool(0.5) ? 0 : 60_000,
+      gcTime,
     })
+    const preloadPages = rng.pick([0, 1])
+    const maxPages = rng.pick([3, 4])
     const trace: string[] = [
-      `seed=${seed} mode=${mode} filtered=${filtered} omitTotal=${omitTotal} pageSize=${pageSize} pageCap=${pageCap ?? 'none'}`,
+      `seed=${seed} mode=${mode} filtered=${filtered} omitTotal=${omitTotal} pageSize=${pageSize} pageCap=${pageCap ?? 'none'} preloadPages=${preloadPages} maxPages=${maxPages} gcTime=${gcTime}`,
     ]
 
     try {
@@ -502,36 +496,30 @@ test('fuzz: window() converges to exact visible server slice across offset and c
         const base = filtered ? env.figbird.q.items.where({ active: true }) : env.figbird.q.items
         const ref = env.figbird.window(base.orderBy('rank', 'asc').orderBy('id', 'asc'), {
           pageSize,
-          preloadPages: rng.pick([0, 1]),
-          maxPages: rng.pick([3, 4]),
+          preloadPages,
+          maxPages,
         })
 
         let range = { start: 0, end: pageSize }
         let unsub = ref.subscribe(() => {}, { range })
+        const scrollTo = (start: number, label: string) => {
+          range = { start, end: start + pageSize }
+          trace.push(`${label}(${range.start}..${range.end})`)
+          unsub()
+          unsub = ref.subscribe(() => {}, { range })
+        }
 
         const steps = 24
         for (let step = 0; step < steps; step++) {
           const action = rng.int(10)
           if (action <= 2 && env.pending.length > 0) {
-            const idx = rng.int(env.pending.length)
-            const req = env.pending.splice(idx, 1)[0]!
-            if (rng.bool(0.2)) {
-              trace.push(`reject(${req.label})`)
-              req.reject(new Error(`transient-${step}`))
-            } else {
-              trace.push(`resolve(${req.label})`)
-              req.resolve()
-            }
+            env.settleRandomPending(rng, trace, step)
           } else if (action <= 5) {
             trace.push(env.mutateServer(rng, nextIdRef))
           } else if (action <= 7) {
-            // Synchronous range scroll
+            // Synchronous range scroll, sometimes past the end of the data
             const maxStart = Math.max(0, env.sortedTruth().length - 1)
-            const start = rng.int(maxStart + 3)
-            range = { start, end: start + pageSize }
-            trace.push(`scroll(${range.start}..${range.end})`)
-            unsub()
-            unsub = ref.subscribe(() => {}, { range })
+            scrollTo(rng.int(maxStart + 3), 'scroll')
           } else if (action === 8) {
             trace.push('refetch()')
             ref.refetch()
@@ -555,36 +543,44 @@ test('fuzz: window() converges to exact visible server slice across offset and c
           }
         }
 
-        const snap = ref.getSnapshot(range)
-        const ctx = trace.join(' -> ')
-        t.is(env.pending.length, 0, `pending window fetches did not drain: ${ctx}`)
-        t.is(snap.status, 'success', `window status should settle to success: ${ctx}`)
-        t.false(snap.isFetching, `window isFetching should settle false: ${ctx}`)
-        t.is(snap.error, null, `window error should be null: ${ctx}`)
+        /** Assert the current range against server truth; returns how many rows it compared. */
+        const verifyRange = (): number => {
+          const snap = ref.getSnapshot(range)
+          const ctx = trace.join(' -> ')
+          t.is(env.pending.length, 0, `pending window fetches did not drain: ${ctx}`)
+          t.is(snap.status, 'success', `window status should settle to success: ${ctx}`)
+          t.false(snap.isFetching, `window isFetching should settle false: ${ctx}`)
+          t.is(snap.error, null, `window error should be null: ${ctx}`)
 
-        const truth = env.sortedTruth()
-        const visibleEnd = Math.min(range.end, truth.length)
-        for (let idx = range.start; idx < visibleEnd; idx++) {
-          const actual = snap.data.get(idx)
-          const expected = truth[idx]!
-          t.deepEqual(
-            actual
-              ? { id: actual.id, rank: actual.rank, title: actual.title, active: actual.active }
-              : undefined,
-            {
-              id: expected.id,
-              rank: expected.rank,
-              title: expected.title,
-              active: expected.active,
-            },
-            `row[${idx}] mismatch: ${ctx}`,
+          const truth = env.sortedTruth()
+          const visibleEnd = Math.min(range.end, truth.length)
+          for (let idx = range.start; idx < visibleEnd; idx++) {
+            const actual = snap.data.get(idx)
+            t.deepEqual(
+              actual && visible(actual),
+              visible(truth[idx]!),
+              `row[${idx}] mismatch: ${ctx}`,
+            )
+          }
+          for (let idx = visibleEnd; idx < range.end; idx++) {
+            t.is(snap.data.get(idx), undefined, `stale tail row[${idx}] past truth.length: ${ctx}`)
+          }
+          if (!omitTotal || range.end >= truth.length) {
+            t.is(snap.total, truth.length, `window total mismatch: ${ctx}`)
+          }
+          return Math.max(0, visibleEnd - range.start)
+        }
+
+        const truthLength = env.sortedTruth().length
+        if (verifyRange() === 0 && truthLength > 0) {
+          // The fuzz run left the range past the data (an overshooting scroll, or rows
+          // deleted since): also check the last rows, so every seed compares real data.
+          scrollTo(Math.max(0, truthLength - pageSize), 'verify:scroll')
+          await env.drainAll()
+          t.true(
+            verifyRange() > 0,
+            `window must show rows after scrolling back: ${trace.join(' -> ')}`,
           )
-        }
-        for (let idx = visibleEnd; idx < range.end; idx++) {
-          t.is(snap.data.get(idx), undefined, `stale tail row[${idx}] past truth.length: ${ctx}`)
-        }
-        if (!omitTotal || range.end >= truth.length) {
-          t.is(snap.total, truth.length, `window total mismatch: ${ctx}`)
         }
         unsub()
       })
