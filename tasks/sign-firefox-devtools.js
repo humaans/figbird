@@ -6,10 +6,34 @@ const build = new URL('../extensions/build/', import.meta.url)
 const api = 'https://addons.mozilla.org/api/v5/addons/'
 
 try {
-  await sign()
+  if (process.argv.includes('--check')) await check()
+  else await sign()
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error))
   process.exitCode = 1
+}
+
+async function check() {
+  const manifest = JSON.parse(
+    await readFile(new URL('../extensions/manifests/firefox.json', import.meta.url), 'utf8'),
+  )
+  await request(`addon/${encodeURIComponent(manifest.browser_specific_settings.gecko.id)}/`)
+  // Mozilla refuses every upload, for example until new agreement terms are accepted. An upload
+  // without a file is rejected for the missing file only when the account may upload.
+  const upload = new FormData()
+  upload.set('channel', 'unlisted')
+  const response = await fetch(`${api}upload/`, {
+    method: 'POST',
+    body: upload,
+    headers: { Authorization: authorization(), Accept: 'application/json' },
+    signal: AbortSignal.timeout(120_000),
+  })
+  if (response.status !== 400) {
+    throw new Error(
+      `Mozilla will not accept uploads: HTTP ${response.status}: ${await response.text()}`,
+    )
+  }
+  console.log('Mozilla accepts Firefox uploads from this account')
 }
 
 async function sign() {
@@ -28,6 +52,7 @@ async function sign() {
     const source = await archive('figbird-devtools-source.zip')
     console.log(`Uploading Firefox ${manifest.version} to Mozilla`)
     const { uuid } = await request('upload/', { method: 'POST', body: upload })
+    console.log('Waiting for Mozilla validation')
     await poll(`upload/${encodeURIComponent(uuid)}/`, 'validation', result => {
       if (!result.processed) return false
       if (!result.valid) {
@@ -49,12 +74,19 @@ async function sign() {
   if (!version.source) {
     throw new Error('This Mozilla version has no source archive; upload it in the Developer Hub')
   }
-  const approved = await poll(detailPath, 'approval', result => {
-    if (result.file?.status === 'disabled' || result.is_disabled) {
-      throw new Error('Mozilla disabled this version; check the Developer Hub')
-    }
-    return result.file?.status === 'public'
-  })
+  // Mozilla usually signs within minutes but sometimes holds a version for manual review.
+  console.log('Waiting up to 3 days for Mozilla approval; if interrupted, rerun to keep waiting')
+  const approved = await poll(
+    detailPath,
+    'approval',
+    result => {
+      if (result.file?.status === 'disabled' || result.is_disabled) {
+        throw new Error('Mozilla disabled this version; check the Developer Hub')
+      }
+      return result.file?.status === 'public'
+    },
+    { timeout: 3 * 24 * 3_600_000, interval: 60_000 },
+  )
   const downloadUrl = new URL(approved.file.url)
   if (downloadUrl.protocol !== 'https:') throw new Error('Expected an HTTPS download URL')
   const response = await fetch(downloadUrl, {
@@ -75,13 +107,18 @@ async function archive(name) {
   return new File([await readFile(new URL(name, build))], name, { type: 'application/zip' })
 }
 
-async function poll(path, stage, complete) {
-  console.log(`Waiting for Mozilla ${stage}`)
-  const deadline = Date.now() + 900_000
+async function poll(path, stage, complete, { timeout = 900_000, interval = 5_000 } = {}) {
+  const deadline = Date.now() + timeout
   while (Date.now() < deadline) {
-    const result = await request(path)
-    if (complete(result)) return result
-    await delay(5_000)
+    let result
+    try {
+      result = await request(path)
+    } catch (error) {
+      if (!(error instanceof TypeError) && error?.name !== 'TimeoutError') throw error
+      console.log(`Mozilla is unreachable (${error.message}); still waiting for ${stage}`)
+    }
+    if (result && complete(result)) return result
+    await delay(interval)
   }
   throw new Error(`Mozilla ${stage} timed out. Check the Developer Hub, then rerun this command.`)
 }

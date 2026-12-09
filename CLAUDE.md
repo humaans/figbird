@@ -18,6 +18,13 @@ npm run build     # Build to dist/
 ```
 
 Run a single test file:
+
 ```bash
 npx ava test/figbird-instance.test.ts
 ```
+
+## Releasing the browser devtools
+
+Run `make release-devtools` from a clean `master` that matches `origin/master` (details in
+`extensions/RELEASING.md`). It can wait days for Mozilla approval, so run it in the background and
+report what it prints. If it stops, fix what it reports and run it again: it resumes where it left off.

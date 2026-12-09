@@ -7,19 +7,19 @@ const keychainAccount = 'humaans'
 
 const issuer = readKeychainPassword('figbird-amo-jwt-issuer')
 const secret = readKeychainPassword('figbird-amo-jwt-secret')
-if (process.argv.includes('--check')) {
-  console.log('Firefox signing credentials are available in macOS Keychain')
-  process.exit(0)
-}
-const result = spawnSync(process.execPath, ['tasks/sign-firefox-devtools.js'], {
-  cwd: root,
-  env: {
-    ...process.env,
-    AMO_JWT_ISSUER: issuer,
-    AMO_JWT_SECRET: secret,
+const result = spawnSync(
+  process.execPath,
+  ['tasks/sign-firefox-devtools.js', ...process.argv.slice(2)],
+  {
+    cwd: root,
+    env: {
+      ...process.env,
+      AMO_JWT_ISSUER: issuer,
+      AMO_JWT_SECRET: secret,
+    },
+    stdio: 'inherit',
   },
-  stdio: 'inherit',
-})
+)
 
 if (result.error) throw result.error
 if (result.signal) throw new Error(`Firefox signing stopped after receiving ${result.signal}`)
