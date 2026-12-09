@@ -12,59 +12,61 @@ pnpm add figbird
 
 ## Usage
 
-```tsx
-import {
-  Figbird,
-  FigbirdProvider,
-  FeathersAdapter,
-  createSchema,
-  service,
-  createHooks,
-} from 'figbird'
+Describe your services and how they relate, once:
+
+```ts
+// figbird.ts
+import { Figbird, FeathersAdapter, createSchema, service, createHooks } from 'figbird'
 
 const schema = createSchema({
   services: {
-    notes: service<{ item: Note }>(),
+    issues: service<{ item: Issue }>(),
     users: service<{ item: User }>(),
+    comments: service<{ item: Comment }>(),
   },
   relationships: {
-    notes: ({ one }) => ({
-      author: one({ sourceField: 'authorId', destService: 'users' }),
+    issues: ({ one, many }) => ({
+      creator: one({ sourceField: 'creatorId', destService: 'users' }),
+      comments: many({ sourceField: 'id', destService: 'comments', destField: 'issueId' }),
     }),
   },
 })
 
-const figbird = new Figbird({
-  adapter: new FeathersAdapter(feathersClient),
-  schema,
-})
+export const figbird = new Figbird({ adapter: new FeathersAdapter(feathersClient), schema })
+export const { q, useQuery, useMutations } = createHooks(schema)
+```
 
-export const { useQuery, useMutations, useAction, q } = createHooks(schema)
+Then each component asks for exactly the data it shows:
 
-function Notes() {
-  const notes = useQuery(q.notes.where({ read: false }).related('author'))
-
-  return notes.map(note => <NoteRow key={note.id} note={note} />)
-}
-
-function NoteRow({ note }: { note: Note & { author?: User } }) {
+```tsx
+function OpenIssues() {
   const m = useMutations()
-  const markRead = useAction('mark read', () => m.notes.patch(note.id, { read: true }))
-
-  return (
-    <button onClick={markRead.run} disabled={markRead.pending}>
-      {note.content} — {note.author?.name}
-    </button>
+  const issues = useQuery(
+    q.issues.where({ status: 'open' }).related('creator').related('comments'),
   )
-}
 
-function Root() {
-  return (
-    <FigbirdProvider figbird={figbird}>
-      <Notes />
-    </FigbirdProvider>
-  )
+  return issues.map(issue => (
+    <li key={issue.id}>
+      {issue.title} by {issue.creator?.name} · {issue.comments.length} comments
+      <button onClick={() => m.issues.patch(issue.id, { status: 'closed' })}>Close</button>
+    </li>
+  ))
 }
+```
+
+That is the whole screen. `issues` is fully typed, relations included. Click Close and the
+issue leaves the list at once, here and in every other component showing it, and comes back
+if the server rejects the change. The same happens when a teammate closes it, or adds a
+comment, from their own browser.
+
+Wrap the app in a provider and a `<Suspense>` boundary:
+
+```tsx
+<FigbirdProvider figbird={figbird}>
+  <Suspense fallback="Loading…">
+    <OpenIssues />
+  </Suspense>
+</FigbirdProvider>
 ```
 
 Things to know:
