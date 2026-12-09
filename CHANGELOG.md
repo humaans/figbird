@@ -1,5 +1,16 @@
 # Figbird Changelog
 
+## 0.25.1
+
+- `retry: Infinity` now keeps retrying for as long as the query is in use. Before, most
+  queries treated it as no retries.
+- `useWindowQuery` on cursor-paginated services now shows realtime changes to rows past the
+  first page. It refetches the loaded pages on each realtime event to do so.
+- If that refetch fails, `useWindowQuery` now reports the `error` wherever you have scrolled
+  to, not only on the first page.
+- Fixed more cases of out-of-date rows in cursor `.paginate()` and `useWindowQuery`.
+- DevTools now shows fetch history and errors for custom service queries.
+
 ## 0.25.0
 
 ### New features
