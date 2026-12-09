@@ -332,21 +332,36 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
         })
         const ref = env.figbird.query(builder)
         const unsub = ref.subscribe(() => {})
+        // Start from two or three loaded pages, so realtime maintenance runs across page
+        // boundaries rather than inside page one.
+        await env.drainAll()
+        const initialPages = rng.int(2) + 2
+        trace.push(`preload(${initialPages} pages)`)
+        for (let page = 1; page < initialPages; page++) {
+          ref.loadMore()
+          await env.drainAll()
+        }
 
         const steps = 24
         for (let step = 0; step < steps; step++) {
-          const action = rng.int(10)
+          const action = rng.int(11)
           if (action <= 2 && env.pending.length > 0) {
             env.settleRandomPending(rng, trace, step)
           } else if (action <= 5) {
             trace.push(env.mutateServer(rng, nextIdRef))
-          } else if (action === 6) {
+          } else if (action <= 7) {
+            // Mostly settle everything first, so loadMore() grows the list rather than
+            // meeting a request in flight.
+            if (rng.bool(0.75)) {
+              trace.push('drain')
+              await env.drainAll()
+            }
             trace.push('loadMore()')
             ref.loadMore()
-          } else if (action === 7) {
+          } else if (action === 8) {
             trace.push('refetch()')
             ref.refetch()
-          } else if (action === 8) {
+          } else if (action === 9) {
             trace.push('reconnect()')
             env.reconnect()
           } else if (env.pending.length > 0) {
