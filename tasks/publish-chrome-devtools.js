@@ -8,7 +8,9 @@ const apiRoot = 'https://chromewebstore.googleapis.com'
 const status = await request(`${apiRoot}/v2/${item}:fetchStatus`)
 
 if (!process.argv.includes('--check')) await publish()
-else console.log('Chrome publishing credentials are available')
+else if (status.submittedItemRevisionStatus?.state === 'PENDING_REVIEW') {
+  throw new Error('Another Chrome version is awaiting review; wait for it before releasing')
+} else console.log('Chrome publishing credentials are available')
 
 async function publish() {
   const { version } = JSON.parse(

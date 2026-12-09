@@ -11,9 +11,9 @@ private-store review, signs Firefox with Mozilla, and publishes both archives in
 Everything runs on your machine. No GitHub Actions workflow or version-bump PR is involved.
 Chrome review can finish later; completion means the submission was accepted, not approved.
 Firefox must be signed before the release is published, so the command waits for Mozilla approval:
-usually minutes, but up to 3 days when Mozilla reviews the version by hand. It keeps the Mac awake
-while it waits; leave it running. Firefox remains unlisted, and Chrome remains private to the
-Humaans organization.
+usually minutes, but up to 3 days when Mozilla reviews the version by hand. Leave it running; the
+wait pauses while the Mac sleeps and continues when it wakes. Firefox remains unlisted, and Chrome
+remains private to the Humaans organization.
 
 The command builds in a separate worktree under `.devtools-release`. The version bump is committed
 on the release tag, leaving `master` unchanged. The next version is calculated from the highest

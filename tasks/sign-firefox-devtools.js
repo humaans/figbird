@@ -18,8 +18,8 @@ async function check() {
     await readFile(new URL('../extensions/manifests/firefox.json', import.meta.url), 'utf8'),
   )
   await request(`addon/${encodeURIComponent(manifest.browser_specific_settings.gecko.id)}/`)
-  // Mozilla refuses every upload, for example until new agreement terms are accepted. An upload
-  // without a file is rejected for the missing file only when the account may upload.
+  // Mozilla can refuse all uploads from an account, for example until it accepts new agreement
+  // terms. An upload with no file gets 400 for the missing file only when uploads are allowed.
   const upload = new FormData()
   upload.set('channel', 'unlisted')
   const response = await fetch(`${api}upload/`, {
@@ -114,8 +114,14 @@ async function poll(path, stage, complete, { timeout = 900_000, interval = 5_000
     try {
       result = await request(path)
     } catch (error) {
-      if (!(error instanceof TypeError) && error?.name !== 'TimeoutError') throw error
-      console.log(`Mozilla is unreachable (${error.message}); still waiting for ${stage}`)
+      const unavailable =
+        error instanceof TypeError ||
+        error?.name === 'TimeoutError' ||
+        error?.status === 429 ||
+        error?.status >= 500
+      if (!unavailable) throw error
+      const reason = error.status ? `HTTP ${error.status}` : error.message
+      console.log(`Mozilla is unavailable (${reason}); still waiting for ${stage}`)
     }
     if (result && complete(result)) return result
     await delay(interval)
@@ -141,10 +147,10 @@ async function request(path, { method = 'GET', body, allowMissing = false } = {}
     if (!response.ok || !contentType.includes('json')) {
       const requestId = response.headers.get('x-amo-request-id') ?? '(missing)'
       const detail = contentType.includes('json') ? `: ${await response.text()}` : ''
-      throw new Error(
+      const message =
         `Mozilla ${method} ${path}: HTTP ${response.status}${detail}; content-type=${contentType}; ` +
-          `request-id=${requestId}. Check the Developer Hub before rerunning after a submission failure.`,
-      )
+        `request-id=${requestId}. Check the Developer Hub before rerunning after a submission failure.`
+      throw Object.assign(new Error(message), { status: response.status })
     }
     return response.json()
   }
