@@ -39,7 +39,7 @@ const figbird = new Figbird({
   schema,
 })
 
-export const { useQuery, useQueryResult, useMutations, useAction, q } = createHooks(schema)
+export const { useQuery, useMutations, useAction, q } = createHooks(schema)
 
 function Notes() {
   const notes = useQuery(q.notes.where({ read: false }).related('author'))
@@ -67,40 +67,15 @@ function Root() {
 }
 ```
 
-`createHooks(schema)` is pure and safe to evaluate at import time. The provider selects the
-runtime instance, so tests and stories can inject their own client. Imperative
-code outside React uses the instance directly: `figbird.m`, `figbird.prepare`, and
-`figbird.prefetch`. Construct each injected instance with the same schema object passed to
-`createHooks`; provider-bound APIs and schema-built queries throw when the schemas differ.
+Things to know:
 
-Cold reads suspend into your `<Suspense>` boundary; warm reads render synchronously.
-Transient fetch failures retry up to three times with exponential backoff before Figbird exposes the error. Client errors fail immediately, except for `408` and `429` responses.
-Successful results stay fresh for five minutes by default, so short remounts reuse the
-cache without another request. Set `staleTime` on `new Figbird(...)` to change the app-wide
-default, or pass it to an individual query reader.
-
-Declare custom reads on the service with runtime names and server method types:
-
-```ts
-jobs: service<{ item: Job }>().at('api/jobs').queries({
-  getCheck: query<JobsService['getCheck']>(),
-})
-```
-
-Import `query` from `figbird`. Read them through the existing hooks:
-
-```tsx
-const { q, useQuery } = createHooks(schema)
-
-function VerificationStatus({ id, jobId }) {
-  const status = useQuery(q.jobs.getCheck({ id, jobId }))
-  return <span>{status.stage}</span>
-}
-```
-
-Custom queries share cached results and the ordinary query loading, error, refetch,
-and retry behavior. Their results stay separate from the entity cache and are not
-updated by realtime events. Use `m` for writes and side-effecting custom methods.
+- **Loading:** a query's first read suspends into your `<Suspense>` boundary. After that it
+  renders straight from the cache.
+- **Errors:** failed fetches retry up to three times before the error reaches your
+  `ErrorBoundary`.
+- **Freshness:** results stay fresh for five minutes by default. Change it with `staleTime`.
+- **Outside React:** use the instance directly, for example `figbird.m` for writes and
+  `figbird.prepare` to load a screen's data ahead of time.
 
 ## Features
 
@@ -112,6 +87,7 @@ updated by realtime events. Use `m` for writes and side-effecting custom methods
 - **Ordered autosave queues** — buffer and merge edits across related records without losing optimism
 - **Prepare & prefetch** — routers and hover handlers warm the exact queries screens will read
 - **Virtualized windows** — bounded relational pages follow any list virtualizer's visible range
+- **Custom service queries** — read non-CRUD service methods through the same hooks
 - **Full TypeScript** — define a schema once, get inference through builders, relations, and mutations
 
 ## Documentation
@@ -120,13 +96,10 @@ Visit [humaans.github.io/figbird](https://humaans.github.io/figbird/) for full d
 
 ## Package entry points
 
-Import the library, including `useGet`, `useFind`, and `useMutation`, from `figbird`.
-The in-memory test client is available from `figbird/testing`. These are the supported
-JavaScript entry points in both ESM and CommonJS. Internal `core/`, `react/`, `adapters/`,
-and `devtools/` paths are private. Package metadata and the TypeScript configuration
-remain available as `figbird/package.json` and `figbird/tsconfig.json`.
+- `figbird` — the library.
+- `figbird/testing` — an in-memory client for tests.
 
-Run `npm run package:check` to build and verify the packed package's exports and types.
+Both ship as ESM and CommonJS. Any other import path is private.
 
 ## Releasing
 
@@ -140,5 +113,4 @@ Run `npm run package:check` to build and verify the packed package's exports and
 | Stable | `latest` | `npm install figbird` |
 | Prerelease | `next` | `npm install figbird@next` |
 
-**Browser devtools** only checks extension archives; its separate version is in
-`extensions/version.json`.
+The browser devtools extension is versioned separately, in `extensions/version.json`.
