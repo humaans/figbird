@@ -69,6 +69,10 @@ function createFuzzPaginationEnv(
   const reconnectListeners = new Set<() => void>()
   const pending: PendingRequest[] = []
   let rev = 10
+  // The newest request issued for each distinct query, and every request that failed.
+  let requestSeq = 0
+  const newestRequest = new Map<string, number>()
+  const failedRequests = new Set<number>()
 
   const sortedTruth = (): Item[] =>
     [...rows.values()]
@@ -140,11 +144,16 @@ function createFuzzPaginationEnv(
         label = `${mode}(after=${after ?? 'null'},limit=${limit})`
       }
 
+      const id = ++requestSeq
+      newestRequest.set(JSON.stringify(query), id)
       return new Promise((resolve, reject) => {
         pending.push({
           label,
           resolve: () => resolve(response),
-          reject,
+          reject: error => {
+            failedRequests.add(id)
+            reject(error)
+          },
         })
       })
     },
@@ -271,7 +280,22 @@ function createFuzzPaginationEnv(
     }
   }
 
-  return { figbird, pending, sortedTruth, mutateServer, drainAll, reconnect, settleRandomPending }
+  /**
+   * Whether the newest request for some query failed. Only then may an error outlive the
+   * run: a rejected request that a newer one superseded must never leave one behind.
+   */
+  const newestRequestFailed = () => [...newestRequest.values()].some(id => failedRequests.has(id))
+
+  return {
+    figbird,
+    pending,
+    sortedTruth,
+    mutateServer,
+    drainAll,
+    reconnect,
+    settleRandomPending,
+    newestRequestFailed,
+  }
 }
 
 test('fuzz: .paginate() converges to exact server prefix across offset, opaque cursor, and ordering cursor', async t => {
@@ -334,9 +358,9 @@ test('fuzz: .paginate() converges to exact server prefix across offset, opaque c
         }
 
         await env.drainAll()
-        // Recover from any transient failure injected during the fuzz run:
+        // Recover from a transient failure that hit the newest request for its query:
         // loadMore() retries failed prefix rebuilds; refetch() recovers cold/background errors.
-        for (let recover = 0; recover < 3; recover++) {
+        for (let recover = 0; recover < 3 && env.newestRequestFailed(); recover++) {
           const current = ref.getSnapshot()
           if (current.status === 'error' || current.error !== null) {
             trace.push('recover:refetch()')
@@ -531,8 +555,9 @@ test('fuzz: window() converges to exact visible server slice across offset and c
         }
 
         await env.drainAll()
-        // Recover from any transient page or revalidation failure injected during the fuzz run.
-        for (let recover = 0; recover < 3; recover++) {
+        // Recover from a transient page or revalidation failure that hit the newest request
+        // for its query.
+        for (let recover = 0; recover < 3 && env.newestRequestFailed(); recover++) {
           const current = ref.getSnapshot(range)
           if (current.status === 'error' || current.error !== null) {
             trace.push('recover:refetch()')
