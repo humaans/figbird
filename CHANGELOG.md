@@ -1,6 +1,6 @@
 # Figbird Changelog
 
-## 0.26.0
+## 0.25.1
 
 - `retry: Infinity` now keeps retrying for as long as the query is in use. Before, most
   queries treated it as no retries.
