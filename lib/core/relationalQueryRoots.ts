@@ -1,7 +1,13 @@
 import type { PageCursor } from '../adapters/adapter.js'
 import type { PageContinuation } from '../adapters/queryPage.js'
+import { PageChainSlot } from './pageChain.js'
 import type { QueryRef } from './queryRef.js'
-import type { ProcessedCacheEvent, QueryGraphRef, QueryState } from './queryTypes.js'
+import type {
+  ProcessedCacheEvent,
+  QueryExecutionOptions,
+  QueryGraphRef,
+  QueryState,
+} from './queryTypes.js'
 
 /** The relational engine's adapter-neutral view of its root rows. */
 export interface RootSnapshot {
@@ -90,16 +96,12 @@ export function subscribeAndSeed<TMeta extends Record<string, unknown>>(
   queryRef: RootQueryRef<TMeta>,
   onSuccess: (data: unknown[]) => void,
   onChange: () => void,
-  staleTime = 0,
-  graph?: QueryGraphRef,
+  options: QueryExecutionOptions,
 ): () => void {
-  const unsub = queryRef.subscribe(
-    state => {
-      if (state.status === 'success') onSuccess(queryRef.getRows())
-      onChange()
-    },
-    { staleTime, graph },
-  )
+  const unsub = queryRef.subscribe(state => {
+    if (state.status === 'success') onSuccess(queryRef.getRows())
+    onChange()
+  }, options)
   const initial = queryRef.getSnapshot()
   if (initial?.status === 'success') onSuccess(queryRef.getRows())
   return unsub
@@ -116,15 +118,17 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
     onChange,
     staleTime = 0,
     graph,
+    holdsRetry,
   }: {
     queryRef: RootQueryRef<TMeta>
     onRows: (rows: unknown[]) => void
     onChange: () => void
     staleTime?: number
     graph?: QueryGraphRef
+    holdsRetry: () => boolean
   }) {
     this.#queryRef = queryRef
-    this.#unsub = subscribeAndSeed(queryRef, onRows, onChange, staleTime, graph)
+    this.#unsub = subscribeAndSeed(queryRef, onRows, onChange, { staleTime, graph, holdsRetry })
   }
 
   snapshot(): RootSnapshot {
@@ -169,20 +173,25 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
   }
 }
 
+interface PagedPage<TMeta extends Record<string, unknown>> {
+  index: number
+  ref: QueryRef<unknown[], unknown, TMeta>
+  unsubscribe: () => void
+  slot: PageChainSlot
+  onLoadMoreError: ((error: Error) => void) | undefined
+}
+
 type SequentialReconcileState =
   | { phase: 'idle' }
   | {
       phase: 'running'
       targetPages: number
       rows: unknown[]
-      previousQueryIds: ReadonlySet<string>
-      rerun: boolean
     }
   | {
       phase: 'failed'
       targetPages: number
       rows: unknown[]
-      previousQueryIds: ReadonlySet<string>
     }
 
 /**
@@ -202,8 +211,11 @@ export class PagedQueryRoot<
   #sequential: boolean
   #realtime: InspectedPagination['realtime']
 
-  #pageRefs: Array<QueryRef<unknown[], unknown, TMeta>> = []
-  #pageUnsubs: Array<() => void> = []
+  #pages: Array<PagedPage<TMeta>> = []
+  // Follow-up page queries a chain reset dropped while their request was in flight.
+  // That request read the old chain but commits with a fresh fetchedRevision, so the
+  // next attach of the same query must revalidate it rather than trust the revision.
+  #droppedInFlight = new Set<string>()
   #staleTime = 0
   #isLoadingMore = false
   #loadMoreError: Error | null = null
@@ -212,6 +224,7 @@ export class PagedQueryRoot<
   #lastAllPagesData: unknown[] = []
   #reconcile: SequentialReconcileState = { phase: 'idle' }
   #lastPagination: RelationalPaginationState | null = null
+  #holdsRetry: () => boolean
   #cursorEventUnsub: (() => void) | null = null
   #cursorInvalidationUnsub: (() => void) | null = null
   #cursorReconnectUnsub: (() => void) | null = null
@@ -227,6 +240,7 @@ export class PagedQueryRoot<
     realtime,
     staleTime = 0,
     graph,
+    holdsRetry,
   }: {
     pageSize: number
     includeTotal: boolean
@@ -243,6 +257,7 @@ export class PagedQueryRoot<
     realtime: InspectedPagination['realtime']
     staleTime?: number
     graph?: QueryGraphRef
+    holdsRetry: () => boolean
   }) {
     this.#pageSize = pageSize
     this.#includeTotal = includeTotal
@@ -252,9 +267,10 @@ export class PagedQueryRoot<
     this.#onRows = onRows
     this.#onChange = onChange
     this.#staleTime = staleTime
+    this.#holdsRetry = holdsRetry
     this.#setupPage(0, undefined, undefined, graph)
     if (cursorRealtime) {
-      this.#cursorReconnectUnsub = this.#pageRefs[0]?.registerReconnectReconciliation() ?? null
+      this.#cursorReconnectUnsub = this.#pages[0]?.ref.registerReconnectReconciliation() ?? null
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
         if (cursorRealtime.canKeepPrefix(event)) {
           // A page refetch already in flight may have read its rows before this event,
@@ -263,26 +279,29 @@ export class PagedQueryRoot<
           // on no page yet may be arriving in it.
           let refetching = false
           let onSettledPage = false
-          for (const pageRef of this.#pageRefs) {
-            const state = pageRef.getSnapshot()
-            const rows = pageRef.getRows()
-            pageRef.applyVisibleEvent(event)
-            if (state?.status === 'success' && state.isFetching) refetching = true
-            else if (pageRef.getRows() !== rows) onSettledPage = true
+          for (const page of this.#pages) {
+            const state = page.ref.getSnapshot()
+            const rows = page.ref.getRows()
+            page.ref.applyVisibleEvent(event)
+            if ((state?.status === 'success' && state.isFetching) || page.slot.isPending) {
+              refetching = true
+            } else if (page.ref.getRows() !== rows) {
+              onSettledPage = true
+            }
           }
           if (
             refetching &&
             !onSettledPage &&
             !(event.mode === 'server' && event.source === 'fetch')
           ) {
-            this.#pageRefs[0]?.reconcile()
+            this.#pages[0]?.ref.reconcile()
           }
         } else if (event.mode === 'server') {
-          this.#pageRefs[0]?.reconcile()
+          this.#pages[0]?.ref.reconcile()
         }
       })
       this.#cursorInvalidationUnsub = cursorRealtime.subscribeToInvalidations(() => {
-        this.#pageRefs[0]?.reconcile()
+        this.#pages[0]?.ref.reconcile()
       })
     }
   }
@@ -294,114 +313,138 @@ export class PagedQueryRoot<
     graph?: QueryGraphRef,
   ): void {
     const queryRef = this.#makePageRef(pageIndex, after)
+    const previousPage = this.#pages.at(-1)
     // A retained follow-up page continues the chain only if it was fetched after the
-    // page it follows; an older copy predates whatever refetched its predecessor.
-    const previousPage = this.#pageRefs.at(-1)
+    // page it follows, and not by a request a reset dropped mid-flight: that request
+    // commits late with a higher fetchedRevision and could otherwise satisfy loadMore().
+    const droppedInFlight = this.#droppedInFlight.delete(queryRef.details().queryId)
     const continuesChain =
-      !previousPage || queryRef.fetchedRevision() > previousPage.fetchedRevision()
-    this.#pageRefs.push(queryRef)
-    let pendingSettle = settle
-    const reconcile = this.#reconcile
-    // A request already in flight for this page was not started by this chain: a
-    // rebuild reuses the old chain's query ids, and loadMore() can meet a page that
-    // was dropped mid-fetch, before its predecessor was fetched again.
-    let refetchAfterCurrent =
-      reconcile.phase === 'running'
-        ? Boolean(
-            reconcile.previousQueryIds.has(queryRef.details().queryId) &&
-            queryRef.getSnapshot()?.isFetching,
-          )
-        : previousPage !== undefined && queryRef.hasRequestInFlight()
-
-    const onState = (state: ReturnType<(typeof queryRef)['getSnapshot']>): void => {
-      if (
-        this.#sequential &&
-        pageIndex === 0 &&
-        state?.isFetching &&
-        (this.#pageRefs.length > 1 || this.#reconcile.phase !== 'idle')
-      ) {
-        this.#beginReconcile()
-      }
-
-      // This query id can still belong to a request started by the old cursor
-      // chain. Let that attempt settle, then start the request owned by this chain;
-      // never advance or expose the old terminal state.
-      if (refetchAfterCurrent && state && !state.isFetching) {
-        refetchAfterCurrent = false
-        queryRef.refetch()
-        return
-      }
-
-      if (state?.error && !state.isFetching) {
-        if (pendingSettle) {
-          const settle = pendingSettle
-          pendingSettle = undefined
-          settle.onError(state.error)
-        } else if (this.#reconcile.phase === 'running') {
-          this.#abortReconcile(state.error)
-        }
-      } else if (state?.status === 'success') {
-        if (pendingSettle && !state.isFetching) {
-          pendingSettle = undefined
-          this.#isLoadingMore = false
-          this.#loadMoreError = null
-          this.#hasMoreSticky = queryRef.getPage().continuation.kind !== 'done'
-        } else if (
-          !this.#isLoadingMore &&
-          !state.isFetching &&
-          queryRef === this.#pageRefs.at(-1)
-        ) {
-          // Only the last page knows whether the chain continues; an earlier
-          // page settling (say, after a local realtime merge) always has a cursor.
-          this.#hasMoreSticky = queryRef.getPage().continuation.kind !== 'done'
-        }
-      }
-
-      if (state?.status !== 'success') return
-      this.#onRows(this.#allPagesData())
-      if (
-        !state.error &&
-        !state.isFetching &&
-        this.#reconcile.phase === 'running' &&
-        pageIndex === this.#pageRefs.length - 1
-      ) {
-        this.#advanceReconcile(pageIndex)
-      }
+      !previousPage ||
+      (!droppedInFlight && queryRef.fetchedRevision() > previousPage.ref.fetchedRevision())
+    // A request already in flight for a follow-up cursor page was not started by this
+    // chain (e.g. a rebuild reusing query ids or a dropped loadMore still in flight). An
+    // offset page is addressed by position alone, so any response for it is that page.
+    const inFlightBeforeAttach =
+      this.#sequential && previousPage !== undefined && queryRef.hasRequestInFlight()
+    const needsRevalidation = this.#reconcile.phase === 'running' || !continuesChain
+    const isSettledSuccess = queryRef.getSnapshot()?.status === 'success'
+    const slot = new PageChainSlot({
+      inFlightBeforeAttach,
+      mustRevalidate: this.#sequential && needsRevalidation && isSettledSuccess,
+      baselineRevision: queryRef.fetchedRevision(),
+    })
+    const page: PagedPage<TMeta> = {
+      index: pageIndex,
+      ref: queryRef,
+      unsubscribe: () => {},
+      slot,
+      onLoadMoreError: settle?.onError,
     }
+    this.#pages.push(page)
 
-    const unsub = queryRef.subscribe(
+    page.unsubscribe = queryRef.subscribe(
       state => {
-        onState(state)
+        this.#onPageState(page, state)
         this.#onChange()
       },
       {
-        staleTime: reconcile.phase === 'running' || !continuesChain ? 0 : this.#staleTime,
+        staleTime: needsRevalidation ? 0 : this.#staleTime,
         graph,
+        holdsRetry: this.#holdsRetry,
       },
     )
-    this.#pageUnsubs.push(unsub)
-    onState(queryRef.getSnapshot())
+    this.#onPageState(page, queryRef.getSnapshot())
+  }
+
+  #onPageState(page: PagedPage<TMeta>, state: QueryState<unknown[], TMeta> | undefined): void {
+    if (
+      this.#sequential &&
+      page.index === 0 &&
+      state?.isFetching &&
+      (this.#pages.length > 1 || this.#reconcile.phase === 'failed')
+    ) {
+      this.#beginReconcile()
+    }
+
+    if (!state) return
+    const action = page.slot.observe(state, {
+      currentRevision: page.ref.fetchedRevision(),
+    })
+    if (action.kind === 'ignore') return
+    if (action.kind === 'refetch') {
+      page.ref.refetch()
+      return
+    }
+
+    const terminalError =
+      action.kind === 'revalidation-failed'
+        ? action.error
+        : state.error && !state.isFetching
+          ? state.error
+          : null
+
+    if (terminalError) {
+      if (page.onLoadMoreError) {
+        const onError = page.onLoadMoreError
+        page.onLoadMoreError = undefined
+        onError(terminalError)
+        // Re-sync relation queries after popping a failed follow-up page whose
+        // cached rows may have already been exposed on attach.
+        this.#onRows(this.#allPagesData())
+        return
+      }
+      if (this.#reconcile.phase === 'running') {
+        this.#abortReconcile(terminalError)
+        return
+      }
+    }
+
+    if (state.status !== 'success') return
+
+    if (!terminalError) {
+      if (page.onLoadMoreError && !state.isFetching) {
+        page.onLoadMoreError = undefined
+        this.#isLoadingMore = false
+        this.#loadMoreError = null
+        this.#hasMoreSticky = page.ref.getPage().continuation.kind !== 'done'
+      } else if (!this.#isLoadingMore && !state.isFetching && page === this.#pages.at(-1)) {
+        // Only the last page knows whether the chain continues; an earlier
+        // page settling (say, after a local realtime merge) always has a cursor.
+        this.#hasMoreSticky = page.ref.getPage().continuation.kind !== 'done'
+      }
+    }
+
+    this.#onRows(this.#allPagesData())
+    if (
+      !terminalError &&
+      !state.isFetching &&
+      this.#reconcile.phase === 'running' &&
+      page.index === this.#pages.length - 1
+    ) {
+      this.#advanceReconcile(page.index)
+    }
   }
 
   loadMore(graph?: QueryGraphRef): void {
     if (this.#reconcile.phase === 'failed') {
       // Retry the failed rebuild: page zero fetching restarts it at the depth
       // it was rebuilding.
-      this.#pageRefs[0]?.refetch({ graph })
+      this.#pages[0]?.ref.refetch({ graph })
       return
     }
     if (this.#reconcile.phase !== 'idle') return
-    if (this.#isLoadingMore || !this.#hasMoreSticky || this.#pageRefs.length === 0) return
+    if (this.#isLoadingMore || !this.#hasMoreSticky || this.#pages.length === 0) return
 
-    const firstPageState = this.#pageRefs[0]?.getSnapshot()
+    const firstPageState = this.#pages[0]?.ref.getSnapshot()
     if (!firstPageState || firstPageState.status !== 'success') return
 
-    const previousPageState = this.#pageRefs.at(-1)?.getSnapshot()
+    const previousPage = this.#pages.at(-1)!
+    const previousPageState = previousPage.ref.getSnapshot()
     if (!previousPageState || previousPageState.status !== 'success') return
     // A refetching last page is about to replace the cursor the next page would
     // continue from, the same as a rebuild in progress.
     if (this.#sequential && previousPageState.isFetching) return
-    const continuation = this.#pageRefs.at(-1)!.getPage().continuation
+    const continuation = previousPage.ref.getPage().continuation
     if (continuation.kind === 'done') return
     // Offset pages start where the previous page ended — the server may serve
     // fewer rows per page than pageSize when it caps $limit.
@@ -410,14 +453,14 @@ export class PagedQueryRoot<
     this.#isLoadingMore = true
     this.#loadMoreError = null
     this.#setupPage(
-      this.#pageRefs.length,
+      this.#pages.length,
       {
         onError: error => {
           this.#isLoadingMore = false
           this.#loadMoreError = error
           this.#hasMoreSticky = true
-          this.#pageRefs.pop()
-          this.#pageUnsubs.pop()?.()
+          const failed = this.#pages.pop()
+          failed?.unsubscribe()
         },
       },
       after,
@@ -427,42 +470,55 @@ export class PagedQueryRoot<
   }
 
   snapshot(): RootSnapshot {
-    if (this.#pageRefs.length === 0) return LOADING_ROOT
+    if (this.#pages.length === 0) return LOADING_ROOT
 
     const pageStates: QueryState<unknown, TMeta>[] = []
-    for (const ref of this.#pageRefs) {
-      const state = ref.getSnapshot()
+    let pendingSlot = false
+    for (const page of this.#pages) {
+      const state = page.ref.getSnapshot()
       if (!state) return LOADING_ROOT
+      if (page.slot.isPending) pendingSlot = true
       pageStates.push(state)
     }
-    for (const state of pageStates) {
+    for (let index = 0; index < pageStates.length; index++) {
+      if (this.#pages[index]!.slot.isPending) continue
+      const state = pageStates[index]!
       if (state.status === 'error') {
         return { phase: 'error', rows: EMPTY_ROWS, isFetching: false, error: state.error }
       }
     }
     if (pageStates[0]!.status === 'loading') return LOADING_ROOT
 
+    let error: Error | null = null
+    for (let index = 0; index < pageStates.length; index++) {
+      if (this.#pages[index]!.slot.isPending) continue
+      if (pageStates[index]!.error) {
+        error = pageStates[index]!.error
+        break
+      }
+    }
+
     return {
       phase: 'ready',
       rows: this.#allPagesData(),
-      isFetching: pageStates.some(state => state.isFetching),
-      error: pageStates.find(state => state.error)?.error ?? null,
+      isFetching: pendingSlot || pageStates.some(state => state.isFetching),
+      error,
     }
   }
 
   metadata(): RootMetadata {
     return {
-      continuation: this.#pageRefs.at(-1)?.getPage().continuation ?? { kind: 'done' },
+      continuation: this.#pages.at(-1)?.ref.getPage().continuation ?? { kind: 'done' },
       total: this.#computeTotal(),
     }
   }
 
   ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void {
     if (this.#sequential) {
-      this.#pageRefs[0]?.ensureFresh({ staleTime, graph, fetchedAfter })
+      this.#pages[0]?.ref.ensureFresh({ staleTime, graph, fetchedAfter })
       return
     }
-    for (const ref of this.#pageRefs) ref.ensureFresh({ staleTime, graph, fetchedAfter })
+    for (const page of this.#pages) page.ref.ensureFresh({ staleTime, graph, fetchedAfter })
   }
 
   setStaleTime(staleTime: number): void {
@@ -496,7 +552,7 @@ export class PagedQueryRoot<
       realtime: this.#realtime,
       pageSize: this.#pageSize,
       includeTotal: this.#includeTotal,
-      loadedPages: this.#pageRefs.length,
+      loadedPages: this.#pages.length,
       hasMore,
       isLoadingMore,
       ...(total !== undefined ? { total } : {}),
@@ -507,10 +563,14 @@ export class PagedQueryRoot<
   refetch(graph?: QueryGraphRef): void {
     this.#reconcile = { phase: 'idle' }
     this.#dropFollowupPages()
+    const firstPage = this.#pages[0]
+    if (firstPage) {
+      firstPage.slot = new PageChainSlot()
+    }
     this.#hasMoreSticky = true
     this.#isLoadingMore = false
     this.#loadMoreError = null
-    this.#pageRefs[0]?.refetch({ graph })
+    firstPage?.ref.refetch({ graph })
     this.#onChange()
   }
 
@@ -519,55 +579,48 @@ export class PagedQueryRoot<
    * chain rebuilds its loaded prefix once page zero starts fetching.
    */
   reconcile(): void {
-    for (const pageRef of this.#sequential ? this.#pageRefs.slice(0, 1) : this.#pageRefs) {
-      pageRef.reconcile()
+    for (const page of this.#sequential ? this.#pages.slice(0, 1) : this.#pages) {
+      page.ref.reconcile()
     }
   }
 
   teardown(): void {
+    this.#droppedInFlight.clear()
     this.#cursorEventUnsub?.()
     this.#cursorEventUnsub = null
     this.#cursorInvalidationUnsub?.()
     this.#cursorInvalidationUnsub = null
     this.#cursorReconnectUnsub?.()
     this.#cursorReconnectUnsub = null
-    for (const unsub of this.#pageUnsubs) unsub()
-    this.#pageUnsubs.length = 0
-    this.#pageRefs.length = 0
+    for (const page of this.#pages) page.unsubscribe()
+    this.#pages.length = 0
     this.#reconcile = { phase: 'idle' }
   }
 
   queryIds(): string[] {
-    return this.#pageRefs.map(ref => ref.details().queryId)
+    return this.#pages.map(page => page.ref.details().queryId)
   }
 
   #computeTotal(): number | undefined {
     if (!this.#includeTotal) return undefined
-    return this.#pageRefs[0]?.getPage().total
+    return this.#pages[0]?.ref.getPage().total
   }
 
   #beginReconcile(): void {
     const current = this.#reconcile
-    if (current.phase === 'running') {
-      if (!current.rerun) this.#reconcile = { ...current, rerun: true }
-      return
-    }
-
-    const targetPages = current.phase === 'failed' ? current.targetPages : this.#pageRefs.length
+    const targetPages = current.phase === 'idle' ? this.#pages.length : current.targetPages
     if (targetPages <= 1 && current.phase === 'idle') return
-    const rows = current.phase === 'failed' ? current.rows : this.#allPagesData()
-    const previousQueryIds =
-      current.phase === 'failed'
-        ? current.previousQueryIds
-        : new Set(this.#pageRefs.slice(1).map(ref => ref.details().queryId))
+    const rows = current.phase === 'idle' ? this.#allPagesData() : current.rows
+    this.#dropFollowupPages()
+    const firstPage = this.#pages[0]
+    if (firstPage) {
+      firstPage.slot = new PageChainSlot()
+    }
     this.#reconcile = {
       phase: 'running',
       targetPages,
       rows,
-      previousQueryIds,
-      rerun: false,
     }
-    this.#dropFollowupPages()
     this.#hasMoreSticky = true
     this.#isLoadingMore = false
     this.#loadMoreError = null
@@ -578,14 +631,9 @@ export class PagedQueryRoot<
     const current = this.#reconcile
     if (current.phase !== 'running') return
 
-    const continuation = this.#pageRefs[pageIndex]!.getPage().continuation
+    const continuation = this.#pages[pageIndex]!.ref.getPage().continuation
     if (pageIndex + 1 < current.targetPages && continuation.kind === 'cursor') {
       this.#setupPage(pageIndex + 1, undefined, continuation.cursor)
-      return
-    }
-
-    if (current.rerun) {
-      this.#restartReconcile(current)
       return
     }
 
@@ -595,15 +643,6 @@ export class PagedQueryRoot<
     this.#onChange()
   }
 
-  #restartReconcile(current: Extract<SequentialReconcileState, { phase: 'running' }>): void {
-    this.#reconcile = { ...current, rerun: false }
-    this.#dropFollowupPages()
-    const firstPage = this.#pageRefs[0]?.getSnapshot()
-    if (firstPage?.status === 'success' && !firstPage.isFetching) {
-      this.#advanceReconcile(0)
-    }
-  }
-
   #abortReconcile(error: Error): void {
     const current = this.#reconcile
     if (current.phase !== 'running') return
@@ -611,22 +650,28 @@ export class PagedQueryRoot<
       phase: 'failed',
       targetPages: current.targetPages,
       rows: current.rows,
-      previousQueryIds: current.previousQueryIds,
     }
     // Surface the failure where callers already offer a retry; loadMore()
     // restarts the rebuild. Drop the failed follow-up page so preserved
     // #reconcile.rows stay visible instead of short-circuiting to root error.
     this.#dropFollowupPages()
+    const firstPage = this.#pages[0]
+    if (firstPage) {
+      firstPage.slot = new PageChainSlot()
+    }
     this.#loadMoreError = error
     this.#onChange()
   }
 
   #dropFollowupPages(): void {
-    for (let index = 1; index < this.#pageUnsubs.length; index++) {
-      this.#pageUnsubs[index]?.()
+    for (let index = 1; index < this.#pages.length; index++) {
+      const page = this.#pages[index]!
+      if (this.#sequential && page.ref.hasRequestInFlight()) {
+        this.#droppedInFlight.add(page.ref.details().queryId)
+      }
+      page.unsubscribe()
     }
-    this.#pageUnsubs.length = Math.min(1, this.#pageUnsubs.length)
-    this.#pageRefs.length = Math.min(1, this.#pageRefs.length)
+    this.#pages.length = Math.min(1, this.#pages.length)
   }
 
   /** Concatenate all settled pages, preserving identity until a page ref changes. */
@@ -634,8 +679,12 @@ export class PagedQueryRoot<
     if (this.#reconcile.phase !== 'idle') return this.#reconcile.rows
 
     const refs: unknown[] = []
-    for (const ref of this.#pageRefs) {
-      const state = ref.getSnapshot()
+    for (const page of this.#pages) {
+      if (page.slot.isPending) {
+        refs.push(null)
+        continue
+      }
+      const state = page.ref.getSnapshot()
       refs.push(state?.status === 'success' && Array.isArray(state.data) ? state.data : null)
     }
     let unchanged = refs.length === this.#lastPageDataRefs.length

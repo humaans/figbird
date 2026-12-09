@@ -3,7 +3,7 @@ import { compileQueryMaintenance, queryPolicy } from './queryMaintenance.js'
 import { applyFetchCommit, buildFetchCommit, type StoreResponse } from './fetchCommit.js'
 import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
-import { commitQuery, deleteQuery } from './queryResults.js'
+import { commitQuery, deleteQuery } from './queryRows.js'
 import { QueryRetention } from './queryRetention.js'
 import { locallySupportedOperators, type Adapter } from '../adapters/adapter.js'
 import { isEphemeralQuery } from './queryIdentity.js'
@@ -109,6 +109,8 @@ interface PublishedEventEffects {
 interface QueryExecution<TMeta> extends FetchExecution {
   readonly serviceName: string
   readonly listeners: Set<(state: QueryState<unknown, TMeta>) => void>
+  /** Listeners that may stop holding an unbounded retry chain; see `holdsRetry`. */
+  readonly retryHolds: Map<(state: QueryState<unknown, TMeta>) => void, () => boolean>
   fetchedRevision: number
 }
 
@@ -317,7 +319,7 @@ export class QueryStore<
         getExecution: queryId => this.#executions.get(queryId),
         getQuery: queryId => this.#getQuery(queryId),
         getService: serviceName => this.#state.get(serviceName),
-        hasRetryOwner: queryId => this.#hasRetryOwner(queryId),
+        hasRetryOwner: (queryId, unbounded) => this.#hasRetryOwner(queryId, unbounded),
         causeContext: kind => this.#causeContext(kind),
         readLocal: query =>
           tryLocalGet(query, this.#localReadContext) ??
@@ -567,6 +569,7 @@ export class QueryStore<
         generation: this.#nextQueryGeneration++,
         fetchedRevision: 0,
         listeners: new Set(),
+        retryHolds: new Map(),
       })
 
       const maintenance = compileQueryMaintenance({
@@ -614,7 +617,7 @@ export class QueryStore<
     this.#retention.cancel(queryId)
     this.ensureFresh(queryId, options)
 
-    const removeListener = this.#addListener(queryId, fn)
+    const removeListener = this.#addListener(queryId, fn, options.holdsRetry)
 
     this.#subscribeToRealtime(queryId)
 
@@ -910,12 +913,15 @@ export class QueryStore<
   }
 
   // Query lifecycle
-  #hasRetryOwner(queryId: string): boolean {
-    if (this.#listenerCount(queryId) > 0) return true
-    const serviceName = this.#executions.get(queryId)?.serviceName
-    return (
-      serviceName !== undefined && this.#state.get(serviceName)?.materialized?.queryId === queryId
-    )
+  #hasRetryOwner(queryId: string, unbounded: boolean): boolean {
+    const execution = this.#executions.get(queryId)
+    if (!execution) return false
+    for (const listener of execution.listeners) {
+      if (!unbounded || (execution.retryHolds.get(listener)?.() ?? true)) return true
+    }
+    // A materialized root keeps a finite chain going for later readers; an unbounded one
+    // needs someone using it now.
+    return !unbounded && this.#state.get(execution.serviceName)?.materialized?.queryId === queryId
   }
 
   #takeFollowupFetchContext(queryId: string): FetchContext {
@@ -2122,13 +2128,19 @@ export class QueryStore<
         }) as (item: unknown) => boolean)
   }
 
-  #addListener<T>(queryId: string, fn: (state: QueryState<T, TMeta>) => void): () => void {
+  #addListener<T>(
+    queryId: string,
+    fn: (state: QueryState<T, TMeta>) => void,
+    holdsRetry?: () => boolean,
+  ): () => void {
     const execution = this.#executions.get(queryId)
     if (!execution) return () => {}
     const listener = fn as (state: QueryState<unknown, TMeta>) => void
     execution.listeners.add(listener)
+    if (holdsRetry) execution.retryHolds.set(listener, holdsRetry)
     return () => {
       execution.listeners.delete(listener)
+      execution.retryHolds.delete(listener)
     }
   }
 

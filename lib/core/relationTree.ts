@@ -3,7 +3,7 @@ import type { RelationPlan, RelationQueryPlan } from './relationPlan.js'
 import type { QueryRef } from './queryRef.js'
 import type { QueryLifecycleConfig } from './queryIdentity.js'
 import type { QueryConfig, QueryDescriptor, QueryGraphRef } from './queryTypes.js'
-import { subscribeAndSeed } from './queryRoots.js'
+import { subscribeAndSeed } from './relationalQueryRoots.js'
 import {
   embeddedIds,
   perParentSource,
@@ -64,6 +64,8 @@ export interface RelationTreeHost<TMeta extends Record<string, unknown>> {
     config: QueryConfig<unknown, unknown> & QueryLifecycleConfig,
   ): QueryRef<unknown[], unknown, TMeta>
   staleTime(): number
+  /** Whether the relational query is still in use; see `QueryExecutionOptions.holdsRetry`. */
+  holdsRetry(): boolean
   graph(path: string, role?: QueryGraphRef['role']): QueryGraphRef | undefined
   onChange(): void
 }
@@ -323,13 +325,11 @@ export class RelationTree<TMeta extends Record<string, unknown>> {
     const query: ChunkedRelationQuery<TMeta> = new ChunkedRelationQuery(
       values => this.#host.query(target.descriptor({ $in: values }), target.config),
       (queryRef, onSuccess) =>
-        subscribeAndSeed(
-          queryRef,
-          onSuccess,
-          () => this.#host.onChange(),
-          this.#host.staleTime(),
-          this.#host.graph(plan.key, role),
-        ),
+        subscribeAndSeed(queryRef, onSuccess, () => this.#host.onChange(), {
+          staleTime: this.#host.staleTime(),
+          graph: this.#host.graph(plan.key, role),
+          holdsRetry: () => this.#host.holdsRetry(),
+        }),
       row => getFieldValue(row, target.field),
       () => (onReady ? onReady() : this.#syncNestedFanIn(query, plan)),
     )
@@ -429,7 +429,11 @@ export class RelationTree<TMeta extends Record<string, unknown>> {
           }
           this.#host.onChange()
         },
-        { staleTime: this.#host.staleTime(), graph: this.#host.graph(key) },
+        {
+          staleTime: this.#host.staleTime(),
+          graph: this.#host.graph(key),
+          holdsRetry: () => this.#host.holdsRetry(),
+        },
       )
 
       entry.children.set(childKey, { queryRef, unsub })

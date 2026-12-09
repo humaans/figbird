@@ -1,5 +1,5 @@
+import { PageChainSlot } from './pageChain.js'
 import { QueryLifetime } from './queryLifetime.js'
-import { RenderRead } from './renderReadLease.js'
 import { hashObject } from './hash.js'
 import type { QueryAST } from './queryBuilder.js'
 import { RelationalQueryRef, type RelationalQueryHost } from './relationalQuery.js'
@@ -91,10 +91,10 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   unsubscribe: () => void
   staleTime: number
   lastUsed: number
-  /** Set when the page loaded but broke the pagination protocol. */
+  /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
-  /** Served from a cache entry the rebuilt chain can't trust; refetching. */
-  revalidating: boolean
+  /** Fetch-revision freshness guard for stale cache hits and stale in-flight requests. */
+  slot: PageChainSlot
 }
 
 interface WindowQueryOptions {
@@ -102,12 +102,6 @@ interface WindowQueryOptions {
   onEvict?: () => void
   onIdle?: () => void
   onLeaseExpired?: () => void
-}
-
-interface FailedReadRetry {
-  range: WindowRange
-  armed: boolean
-  generation: number
 }
 
 const EMPTY_DATA: ReadonlyMap<number, never> = new Map<number, never>()
@@ -157,15 +151,11 @@ export class WindowQueryRef<
   #onLeaseExpired: (() => void) | null
 
   #pages = new Map<number, WindowPage<T, S, TParams, TMeta, TQuery>>()
-  #lifetime = new QueryLifetime<
+  #lifetime: QueryLifetime<
     (state: WindowQueryState<T>) => void,
     WindowSubscriber<T>,
     WindowColdRead
-  >()
-  readonly #renderRead: RenderRead
-  #failedReadRetries = new Map<string, FailedReadRetry>()
-  // Cold reads whose failure has not been thrown to a boundary, by range key.
-  #unthrownFailures = new Map<string, number>()
+  >
   #syncScheduled = false
   #notifyScheduled = false
   #hasUnclaimedColdRead = false
@@ -179,6 +169,15 @@ export class WindowQueryRef<
   // shown until the rebuild settles. Pages the rebuild creates must not trust the
   // query cache, which still holds rows fetched along the old chain.
   #retired: Map<number, T> | null = null
+  // Where the cursor chain last changed: pages after `start` whose root was fetched at or
+  // before `revision` (the store's fetch revision then) read the old chain and must be
+  // revalidated before the rebuilt chain trusts them.
+  #chainReset: { start: number; revision: number } | undefined
+  #lastChainGeneration = 0
+  // Root queries of retired pages that still had a request in flight. QueryStore stamps
+  // fetchedRevision at commit, so such a request lands with a revision newer than the
+  // reset even though it read the old chain; the next attach must revalidate it.
+  #retiredInFlight = new Set<string>()
   #snapshotCache = new Map<string, { version: number; state: WindowQueryState<T> }>()
   readonly #pagerView: PagerView
 
@@ -199,7 +198,7 @@ export class WindowQueryRef<
     this.#onEvict = options?.onEvict ?? null
     this.#onIdle = options?.onIdle ?? null
     this.#onLeaseExpired = options?.onLeaseExpired ?? null
-    this.#renderRead = new RenderRead(host.clock)
+    this.#lifetime = new QueryLifetime(host.clock, host.queryStore.boundaryFailures)
 
     const getTotal = () => this.#total
     this.#pagerView = {
@@ -258,7 +257,7 @@ export class WindowQueryRef<
       range,
       staleTime,
     })
-    const claim = this.#renderRead.claim(staleTime)
+    const claim = this.#lifetime.claimRenderRead(staleTime)
     const key = rangeKey(range)
     const coldRead = this.#lifetime.reads.get(key)
     if (coldRead?.status === 'settled') {
@@ -298,7 +297,8 @@ export class WindowQueryRef<
     let backgroundError: Error | null = null
     for (const page of required) {
       const state = page.ref.getSnapshot()
-      if (state.isFetching) isFetching = true
+      if (page.slot.isPending || state.isFetching) isFetching = true
+      if (page.slot.isPending) continue
       if (state.status === 'error') coldError ??= state.error
       if (state.status === 'success') {
         coldError ??= page.failure ?? null
@@ -310,7 +310,16 @@ export class WindowQueryRef<
       this.#config.preloadPages,
       this.#pagerView,
     )) {
-      if (this.#pages.get(start)?.ref.getSnapshot().isFetching) isFetching = true
+      const page = this.#pages.get(start)
+      if (page && (page.slot.isPending || page.ref.getSnapshot().isFetching)) isFetching = true
+    }
+    const sentinel =
+      this.#pager.sentinelStart === undefined
+        ? undefined
+        : this.#pages.get(this.#pager.sentinelStart)
+    if (sentinel && !sentinel.slot.isPending) {
+      const state = sentinel.ref.getSnapshot()
+      if (state.status === 'success') backgroundError ??= state.error
     }
 
     let state: WindowQueryState<T>
@@ -344,12 +353,18 @@ export class WindowQueryRef<
   }
 
   refetch(): void {
-    this.#failedReadRetries.clear()
-    this.#unthrownFailures.clear()
+    this.#lifetime.clearFailedReadRetry()
+    this.#lifetime.clearUnthrownFailure()
+    const sentinel = this.#pager.sentinelStart
     for (const page of this.#pages.values()) {
+      if (page.slot.phase === 'awaiting-stale-flight') continue
+      const failed = page.failure !== undefined || page.ref.getSnapshot().status === 'error'
+      // A chain rebuilds every page after its sentinel once the sentinel's refetch
+      // lands, so only that and the pages showing an error are fetched here.
+      if (sentinel !== undefined && page.start !== sentinel && !failed) continue
       if (page.failure) {
         page.failure = undefined
-        page.revalidating = true
+        page.slot.markRevalidating(page.ref.rootFetchedRevision())
       }
       page.ref.refetch()
     }
@@ -375,10 +390,9 @@ export class WindowQueryRef<
   retryColdStart(rangeInput: WindowRange): boolean {
     const range = normalizeRange(rangeInput)
     const key = rangeKey(range)
-    if (this.getSnapshot(range).status !== 'error' || !this.#consumeFailedReadRetry(key)) {
+    if (this.getSnapshot(range).status !== 'error' || !this.#lifetime.consumeFailedReadRetry(key)) {
       return false
     }
-    this.#lifetime.releaseRead(key)
     for (const start of this.#pager.requiredStarts(range, this.#pagerView)) {
       const page = this.#pages.get(start)
       if (!page) continue
@@ -386,7 +400,7 @@ export class WindowQueryRef<
       if (state.status === 'error' || page.failure) {
         if (page.failure) {
           page.failure = undefined
-          page.revalidating = true
+          page.slot.markRevalidating(page.ref.rootFetchedRevision())
         }
         page.ref.refetch()
       }
@@ -402,7 +416,23 @@ export class WindowQueryRef<
     const range = normalizeRange(rangeInput)
     const key = rangeKey(range)
     if (this.getSnapshot(range).status === 'error') {
-      this.#failedReadObserved(key, range)
+      const meta: WindowColdRead = { range, staleTime: this.#defaultStaleTime }
+      this.#lifetime.observeFailure(key, meta, {
+        stillFailed: () => this.getSnapshot(range).status === 'error',
+        onHeld: () => {
+          this.#lifetime.releaseRead(key)
+          this.#scheduleSync()
+        },
+        onUnowned: () => {
+          this.#releaseColdRead(key)
+          // If another cold read keeps this ref alive, arm retry so a boundary retry
+          // on this range refetches in place instead of re-throwing the stale error.
+          if (this.#lifetime.reads.size > 0) {
+            this.#lifetime.armFailedReadRetry(key, meta)
+            this.#scheduleSync()
+          }
+        },
+      })
       return
     }
     this.#releaseColdRead(key)
@@ -410,15 +440,18 @@ export class WindowQueryRef<
 
   /** @internal Protect uncommitted reads before budget-driven eviction. */
   retainRenderRead(onExpire: () => void): void {
-    if (this.#lifetime.owners.size === 0) {
-      this.#renderRead.retain(() => this.#handleLeaseExpired(onExpire))
-    }
+    this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
+  }
+
+  /** Drop unowned failed reads when their render lease expires; otherwise defer to `fallback`. */
+  #handleLeaseExpired(fallback: () => void): void {
+    if (!this.#lifetime.owned && this.#hasOnlyFailedColdReads()) this.#cleanup()
+    else fallback()
   }
 
   /** @internal Evicts an abandoned render-phase read under Figbird cache pressure. */
   canEvictAbandonedRead(): boolean {
-    if (this.#lifetime.owners.size > 0 || this.#renderRead.active) return false
-    return !this.#hasPendingColdReads()
+    return this.#lifetime.canEvict()
   }
 
   evictAbandonedRead(): boolean {
@@ -434,13 +467,13 @@ export class WindowQueryRef<
   }
 
   #startColdRead(key: string, range: WindowRange, staleTime: number): Promise<void> {
-    this.#failedReadRetries.delete(key)
-    this.#unthrownFailures.delete(key)
+    this.#lifetime.clearFailedReadRetry(key)
+    this.#lifetime.clearUnthrownFailure(key)
     return this.#lifetime.read(key, { range, staleTime }, () => {
       if (this.#pages.size === 0) {
-        const unowned = this.#lifetime.owners.size === 0
+        const unowned = !this.#lifetime.owned
         if (unowned) this.#hasUnclaimedColdRead = true
-        this.#renderRead.started(unowned, staleTime, this.#host.queryStore.fetchRevision)
+        this.#lifetime.startRenderRead(unowned, staleTime, this.#host.queryStore.fetchRevision)
       }
       this.#syncPages()
       this.#settleColdReads()
@@ -550,6 +583,28 @@ export class WindowQueryRef<
     )
     ref.setDisplayName(this.#name ? `${this.#name} [${start}]` : undefined)
     const staleTime = this.#effectiveStaleTime()
+    const rootQueryId = ref.rootQueryId()
+    // Read before subscribing: the root's cached rows are what the rebuilt chain can't
+    // trust, even while a cold relation still keeps the page's own snapshot loading.
+    const baselineRevision = ref.rootFetchedRevision()
+    const reset = this.#chainReset
+    const retiredInFlight = rootQueryId !== undefined && this.#retiredInFlight.delete(rootQueryId)
+    const cachedBeforeReset =
+      reset !== undefined &&
+      start > reset.start &&
+      baselineRevision > 0 &&
+      baselineRevision <= reset.revision
+    // A request a retirement left in flight read the old chain; wait for it to settle,
+    // ignore it, then refetch. Other in-flight requests are trusted, such as one this
+    // window started after the reset for a page it has since evicted.
+    const inFlightBeforeAttach = retiredInFlight && ref.rootHasRequestInFlight()
+    const mustRevalidate =
+      !inFlightBeforeAttach && (retiredInFlight || cachedBeforeReset) && baselineRevision > 0
+    const slot = new PageChainSlot({
+      inFlightBeforeAttach,
+      mustRevalidate,
+      baselineRevision,
+    })
     const page: WindowPage<T, S, TParams, TMeta, TQuery> = {
       start,
       ref,
@@ -557,54 +612,72 @@ export class WindowQueryRef<
       staleTime,
       lastUsed: ++this.#clock,
       failure: undefined,
-      revalidating: false,
+      slot,
     }
     this.#pages.set(start, page)
-    page.unsubscribe = ref.subscribe(() => this.#pageChanged(start), {
+    page.unsubscribe = ref.subscribe(() => this.#pageChanged(start, page), {
       staleTime,
+      holdsRetry: () => this.#lifetime.inUse,
     })
-    if (this.#retired && ref.getSnapshot().status === 'success') {
-      page.revalidating = true
+    if (mustRevalidate && !ref.rootHasRequestInFlight()) {
+      // ref.subscribe() already starts an SWR fetch when staleTime expired; only call
+      // ref.refetch() when the cached page was still within staleTime.
       ref.refetch()
     }
-    this.#pageChanged(start)
+    this.#pageChanged(start, page)
     if (this.#pagerEpoch !== epochBefore) return true
     const current = this.#pages.get(start)
     return (
       current === page &&
-      !page.revalidating &&
+      !page.slot.isPending &&
       page.failure === undefined &&
       page.ref.getSnapshot().status === 'success'
     )
   }
 
-  #pageChanged(start: number): void {
+  #pageChanged(start: number, expectedPage?: WindowPage<T, S, TParams, TMeta, TQuery>): void {
     const page = this.#pages.get(start)
-    if (!page) return
+    if (!page || (expectedPage && page !== expectedPage)) return
     const state = page.ref.getSnapshot()
-    const wasRevalidating = page.revalidating
-    if (!state.isFetching) page.revalidating = false
-    // A revalidating page's cached rows must not advance the chain or re-trigger protocol checks.
-    if (state.status === 'success' && !page.revalidating) {
-      if (state.error && wasRevalidating) {
-        // Both chain-rebuild revalidations and protocol-error retries cannot trust
-        // stale cached rows when the refetch fails; surface the failure directly.
-        page.failure = state.error
-      } else {
-        const metadata = page.ref.rootMetadata()
-        page.failure = undefined
-        const effect = this.#pager.pageSucceeded(
-          {
-            start,
-            rowCount: state.data.length,
-            ids: state.data.map(item => this.#host.adapter.getId(item)),
-            continuation: metadata.continuation,
-            total: metadata.total,
-          },
-          this.#pagerView,
-        )
-        this.#applyPageSuccessEffect(start, effect)
+    // Freshness is the root fetch's alone: a relation failing or loading says nothing
+    // about whether the page's rows belong to this chain.
+    const action = page.slot.observe(page.ref.rootState() ?? state, {
+      currentRevision: page.ref.rootFetchedRevision(),
+    })
+    if (action.kind === 'refetch') {
+      page.ref.refetch()
+      return
+    }
+    if (action.kind === 'revalidation-failed') {
+      // Both chain-rebuild revalidations and protocol-error retries cannot trust
+      // stale cached rows when the refetch fails; surface the failure directly, even
+      // while a relation is still loading, since the slot is no longer pending.
+      page.failure = action.error
+    } else if (action.kind === 'ready' && state.status === 'success') {
+      const metadata = page.ref.rootMetadata()
+      page.failure = undefined
+      const effect = this.#pager.pageSucceeded(
+        {
+          start,
+          rowCount: state.data.length,
+          ids: state.data.map(item => this.#host.adapter.getId(item)),
+          continuation: metadata.continuation,
+          total: metadata.total,
+          revision: page.ref.rootFetchedRevision(),
+        },
+        this.#pagerView,
+      )
+      const nextGeneration = this.#pager.chainGeneration ?? 0
+      if (nextGeneration !== this.#lastChainGeneration) {
+        this.#lastChainGeneration = nextGeneration
+        // An earlier reset further up still applies, so keep the lower start; the newer
+        // revision covers every page fetched before either reset.
+        this.#chainReset = {
+          start: Math.min(this.#chainReset?.start ?? start, start),
+          revision: this.#host.queryStore.fetchRevision,
+        }
       }
+      this.#applyPageSuccessEffect(start, effect)
     }
     this.#rebuildData()
     this.#version += 1
@@ -636,10 +709,13 @@ export class WindowQueryRef<
 
   #retirePage(start: number): void {
     const retired = (this.#retired ??= new Map())
-    const state = this.#pages.get(start)?.ref.getSnapshot()
-    if (state?.status === 'success') {
+    const page = this.#pages.get(start)
+    const state = page?.ref.getSnapshot()
+    if (page && !page.failure && !page.slot.isPending && state?.status === 'success') {
       state.data.forEach((item, index) => retired.set(start + index, item))
     }
+    const inFlightQueryId = page?.ref.rootHasRequestInFlight() ? page.ref.rootQueryId() : undefined
+    if (inFlightQueryId !== undefined) this.#retiredInFlight.add(inFlightQueryId)
     this.#dropPage(start)
   }
 
@@ -650,7 +726,7 @@ export class WindowQueryRef<
     }
     const pages = Array.from(this.#pages.values()).sort((a, b) => a.start - b.start)
     for (const page of pages) {
-      if (page.failure || page.revalidating) continue
+      if (page.failure || page.slot.isPending) continue
       const state = page.ref.getSnapshot()
       if (state.status !== 'success') continue
       state.data.forEach((item, index) => data.set(page.start + index, item))
@@ -666,13 +742,13 @@ export class WindowQueryRef<
       if (state.status === 'loading') continue
       this.#lifetime.settle(key, read.value, state.status === 'error' ? state.error : null)
       if (state.status === 'error') {
-        this.#unthrownFailures.set(key, this.#host.queryStore.boundaryFailures.mark())
+        this.#lifetime.markUnthrownFailure(key)
       }
       settled = true
     }
     if (settled) {
-      if (this.#lifetime.owners.size === 0) {
-        this.#renderRead.settled(this.#hasOnlyFailedColdReads())
+      if (!this.#lifetime.owned) {
+        this.#lifetime.settledRenderRead(this.#hasOnlyFailedColdReads())
       }
       // Settled render-phase reads stay warm independently of maxPages so
       // concurrent Suspense retries cannot evict one another. The separate cap
@@ -685,7 +761,7 @@ export class WindowQueryRef<
   #syncPageFreshness(force = false, fetchedAfter?: number): void {
     // Do not downgrade page staleTime when the last owner just left before cleanup,
     // even if a leftover settled cold read is still in #lifetime.reads.
-    if (this.#lifetime.owners.size === 0 && !this.#hasPendingColdReads()) return
+    if (!this.#lifetime.owned && !this.#lifetime.hasPendingReads) return
     const staleTime = this.#effectiveStaleTime()
     let clearedFailure = false
     let refetchedError = false
@@ -695,15 +771,16 @@ export class WindowQueryRef<
       if (force && (page.failure || pageState.status === 'error')) {
         if (page.failure) {
           page.failure = undefined
-          page.revalidating = true
+          page.slot.markRevalidating(page.ref.rootFetchedRevision())
           clearedFailure = true
         }
         page.ref.refetch()
         refetchedError = true
       }
-      const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start), {
+      const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start, page), {
         staleTime,
         ...(fetchedAfter === undefined ? {} : { fetchedAfter }),
+        holdsRetry: () => this.#lifetime.inUse,
       })
       page.unsubscribe()
       page.unsubscribe = unsubscribe
@@ -722,9 +799,9 @@ export class WindowQueryRef<
     const state = page.ref.getSnapshot()
     return {
       start,
-      status: page.revalidating ? 'loading' : page.failure ? 'error' : state.status,
+      status: page.slot.isPending ? 'loading' : page.failure ? 'error' : state.status,
       rowCount:
-        state.status === 'success' && !page.revalidating && !page.failure ? state.data.length : 0,
+        state.status === 'success' && !page.slot.isPending && !page.failure ? state.data.length : 0,
     }
   }
 
@@ -739,88 +816,23 @@ export class WindowQueryRef<
 
   #anyPageFetching(): boolean {
     for (const page of this.#pages.values()) {
-      if (page.ref.getSnapshot().isFetching) return true
-    }
-    return false
-  }
-
-  #hasPendingColdReads(): boolean {
-    for (const read of this.#lifetime.reads.values()) {
-      if (read.status === 'pending') return true
+      if (page.slot.isPending || page.ref.getSnapshot().isFetching) return true
     }
     return false
   }
 
   #hasOnlyFailedColdReads(): boolean {
-    if (this.#lifetime.reads.size === 0 || this.#hasPendingColdReads()) return false
+    if (this.#lifetime.reads.size === 0 || this.#lifetime.hasPendingReads) return false
     for (const read of this.#lifetime.reads.values()) {
       if (this.getSnapshot(read.value.range).status !== 'error') return false
     }
     return true
   }
 
-  #failedReadObserved(key: string, range: WindowRange): void {
-    if (this.#unthrownFailures.delete(key)) this.#host.queryStore.boundaryFailures.thrown()
-    if (this.#lifetime.owners.size > 0) {
-      this.#armFailedReadRetry(key, range)
-      this.#lifetime.releaseRead(key)
-      this.#scheduleSync()
-      return
-    }
-    // A reader in the same commit subscribes after this render, so look again after it.
-    queueMicrotask(() => {
-      if (this.getSnapshot(range).status !== 'error') return
-      if (this.#lifetime.owners.size > 0) {
-        this.#armFailedReadRetry(key, range)
-        this.#lifetime.releaseRead(key)
-        this.#scheduleSync()
-      } else {
-        this.#releaseColdRead(key)
-        // If another cold read keeps this ref alive, arm retry so a boundary retry
-        // on this range refetches in place instead of re-throwing the stale error.
-        if (this.#lifetime.reads.size > 0) {
-          this.#armFailedReadRetry(key, range)
-          this.#scheduleSync()
-        }
-      }
-    })
-  }
-
-  #armFailedReadRetry(key: string, range: WindowRange): void {
-    const prev = this.#failedReadRetries.get(key)
-    const generation = (prev?.generation ?? 0) + 1
-    this.#failedReadRetries.set(key, { range, armed: false, generation })
-    queueMicrotask(() => {
-      const current = this.#failedReadRetries.get(key)
-      if (current && current.generation === generation) current.armed = true
-    })
-  }
-
-  #consumeFailedReadRetry(key: string): boolean {
-    const mark = this.#unthrownFailures.get(key)
-    const superseded =
-      mark !== undefined && this.#host.queryStore.boundaryFailures.caughtSince(mark)
-    if (!this.#failedReadRetries.get(key)?.armed && !superseded) return false
-    this.#failedReadRetries.delete(key)
-    this.#unthrownFailures.delete(key)
-    return true
-  }
-
   #pruneRecoveredFailedReadRetries(): void {
-    if (this.#failedReadRetries.size === 0) return
-    for (const [key, entry] of this.#failedReadRetries) {
-      if (this.getSnapshot(entry.range).status !== 'error') {
-        this.#failedReadRetries.delete(key)
-      }
-    }
-  }
-
-  #handleLeaseExpired(fallback: () => void): void {
-    if (this.#lifetime.owners.size === 0 && this.#hasOnlyFailedColdReads()) {
-      this.#cleanup()
-      return
-    }
-    fallback()
+    this.#lifetime.pruneRecoveredFailedReadRetries(
+      (_key, value) => this.getSnapshot(value.range).status === 'error',
+    )
   }
 
   #touchPage(start: number): void {
@@ -876,9 +888,9 @@ export class WindowQueryRef<
       () => {
         const unmounted = this.#cleanupFromOwnerUnmount
         this.#cleanupFromOwnerUnmount = false
-        if (this.#hasPendingColdReads()) {
+        if (this.#lifetime.hasPendingReads) {
           this.#hasUnclaimedColdRead = true
-          this.#renderRead.handoffToAwaitingRender(() =>
+          this.#lifetime.handoffToAwaitingRender(() =>
             this.#handleLeaseExpired(() => this.#onLeaseExpired?.()),
           )
           return false
@@ -908,14 +920,14 @@ export class WindowQueryRef<
     this.#pages.clear()
     this.#pager.reset()
     this.#retired = null
+    this.#chainReset = undefined
+    this.#lastChainGeneration = this.#pager.chainGeneration ?? 0
+    this.#retiredInFlight.clear()
     this.#data = EMPTY_DATA
     this.#total = undefined
     this.#snapshotCache.clear()
-    this.#failedReadRetries.clear()
-    this.#unthrownFailures.clear()
     this.#hasUnclaimedColdRead = false
     this.#cleanupFromOwnerUnmount = false
-    this.#renderRead.reset()
     this.#lifetime.reset()
     this.#onEvict?.()
   }

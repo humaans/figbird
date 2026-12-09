@@ -1,6 +1,6 @@
 import type { QueryResponse } from '../adapters/adapter.js'
 import { queryPolicy } from './queryMaintenance.js'
-import { commitQuery } from './queryResults.js'
+import { commitQuery } from './queryRows.js'
 import {
   entityKey,
   queryOfParams,

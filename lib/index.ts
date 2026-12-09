@@ -125,7 +125,7 @@ export type {
   RelationalQueryState,
 } from './core/figbird.js'
 export type { ColdReadGroup, InspectedPagination } from './core/relationalQuery.js'
-export type { RootMetadata } from './core/queryRoots.js'
+export type { RootMetadata } from './core/relationalQueryRoots.js'
 export type { PageContinuation } from './adapters/queryPage.js'
 export type { QueryRef } from './core/queryRef.js'
 

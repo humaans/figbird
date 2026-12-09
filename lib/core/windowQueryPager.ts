@@ -1,5 +1,6 @@
 import type { PageCursor } from '../adapters/adapter.js'
 import type { PageContinuation } from '../adapters/queryPage.js'
+import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
 import type { RelationalRootOverride } from './relationalQuery.js'
 import { sameValue } from './valueEquality.js'
@@ -21,6 +22,8 @@ export interface PagerPageSuccess {
   ids: ReadonlyArray<string | number | undefined>
   continuation: PageContinuation
   total: number | undefined
+  /** Store revision of the fetch that produced this page; a new one means it was refetched. */
+  revision: number
 }
 
 /** Read-only view of the pages and total owned by `WindowQueryRef`. */
@@ -58,6 +61,12 @@ export interface WindowPagerConfig {
 }
 
 export interface WindowPager {
+  readonly chainGeneration?: number
+  /**
+   * The page every other page's freshness hangs off, when there is one. A cursor chain
+   * learns of changes only through page zero, so its failed refetch is every range's.
+   */
+  readonly sentinelStart?: number
   targetStarts(range: PagerRange, preloadPages: number, total: number | undefined): number[]
   requiredStarts(range: PagerRange, view: PagerView): number[]
   fetchingStarts(range: PagerRange, preloadPages: number, view: PagerView): number[]
@@ -138,17 +147,7 @@ export class OffsetWindowPager implements WindowPager {
   rootOverride(start: number): RelationalRootOverride {
     const { ast, serviceName } = this.#config
     return {
-      descriptor: {
-        serviceName,
-        method: 'find',
-        params: {
-          query: {
-            ...ast.query,
-            $limit: this.#pageSize,
-            $skip: start,
-          },
-        },
-      },
+      descriptor: buildOffsetPageDescriptor(serviceName, ast.query, this.#pageSize, start),
       config: {
         realtime: ast.snapshot ? 'disabled' : 'merge',
         fetchPolicy: 'swr',
@@ -196,124 +195,61 @@ export class OffsetWindowPager implements WindowPager {
   }
 }
 
-export class CursorWindowPager implements WindowPager {
-  #config: WindowPagerConfig
+const EMPTY_CURSOR_PAGE_ERROR = 'Native window page reported hasMore without returning rows'
+
+interface RootChainSignature {
+  rowCount: number
+  continuation: PageContinuation
+  total: number | undefined
+  ids?: ReadonlyArray<string | number | undefined>
+}
+
+/**
+ * Pure cursor-checkpoint topology tracker.
+ *
+ * Tracks absolute-index cursor checkpoints, root-chain stability (ordering-stable vs
+ * opaque cursors), terminal/server totals, empty-page protocol violations, and descendant
+ * retirements when checkpoints shift.
+ */
+export class CursorChain {
+  readonly #cursorStability: 'ordering' | undefined
+  #generation = 0
   #cursorAt = new Map<number, PageCursor | undefined>([[0, undefined]])
-  #cursorStability: 'ordering' | undefined
   #terminalIndex: number | undefined
   #serverTotal: number | undefined
-  #rootChain:
-    | (Pick<PagerPageSuccess, 'rowCount' | 'continuation' | 'total'> &
-        Partial<Pick<PagerPageSuccess, 'ids'>>)
-    | undefined
+  #rootChain: RootChainSignature | undefined
+  #rootRevision: number | undefined
 
-  constructor(config: WindowPagerConfig, cursorStability: 'ordering' | undefined) {
-    this.#config = config
+  constructor(cursorStability: 'ordering' | undefined) {
     this.#cursorStability = cursorStability
   }
 
-  targetStarts(range: PagerRange, preloadPages: number, total: number | undefined): number[] {
-    return targetStarts(range, preloadPages, this.#config.pageSize, total)
+  /** Monotonic counter incremented whenever checkpoints after a page are invalidated. */
+  get generation(): number {
+    return this.#generation
   }
 
-  requiredStarts(range: PagerRange, view: PagerView): number[] {
-    return this.#pagesForRange(range, view).map(page => page.start)
+  get terminalIndex(): number | undefined {
+    return this.#terminalIndex
   }
 
-  fetchingStarts(_range: PagerRange, _preloadPages: number, view: PagerView): number[] {
-    return Array.from(view.pages(), page => page.start)
+  cursorAt(start: number): PageCursor | undefined {
+    return this.#cursorAt.get(start)
   }
 
-  rangeReady(range: PagerRange, view: PagerView): boolean {
-    const knownEnd = Math.min(range.end, this.#terminalIndex ?? view.total ?? range.end)
-    let index = range.start
-    while (index < knownEnd) {
-      const page = this.#pageCovering(index, view)
-      if (!page || page.status !== 'success') return false
-      index = page.start + page.rowCount
+  hasCheckpoint(start: number): boolean {
+    return this.#cursorAt.has(start)
+  }
+
+  nearestCheckpoint(index: number): number {
+    let nearest = 0
+    for (const checkpoint of this.#cursorAt.keys()) {
+      if (checkpoint <= index && checkpoint > nearest) nearest = checkpoint
     }
-    return true
+    return nearest
   }
 
-  planSync(targets: ReadonlySet<number>, view: PagerView): PagerSyncPlan {
-    if (targets.size === 0) return { ensure: [], touch: [] }
-    // Page zero is the cursor chain's total/reconnect sentinel. Other target blocks
-    // start directly once their absolute-index checkpoint has been discovered.
-    const ensure = new Set<number>([0])
-    const touch = new Set<number>()
-    for (const target of targets) {
-      const lastIndex = Math.min(target + this.#config.pageSize - 1, (view.total ?? Infinity) - 1)
-      // Walk forward across the target block so evicted interior cursor pages are
-      // refetched rather than skipped when only the trailing page is still cached.
-      let index = target
-      while (index <= lastIndex) {
-        if (this.#terminalIndex !== undefined && index >= this.#terminalIndex) break
-        const covering = this.#pageCovering(index, view)
-        if (covering) {
-          touch.add(covering.start)
-          index = covering.start + covering.rowCount
-          continue
-        }
-        this.#planPath(index, view, ensure, touch)
-        break
-      }
-    }
-    return { ensure: Array.from(ensure), touch: Array.from(touch) }
-  }
-
-  protectedStarts(targets: ReadonlySet<number>, view: PagerView): ReadonlySet<number> {
-    const starts = new Set<number>([0])
-    // Protect every checkpoint planSync needs (including in-flight loading pages
-    // refilling an evicted interior gap) so eviction never drops what sync just started.
-    const { ensure, touch } = this.planSync(targets, view)
-    for (const start of ensure) starts.add(start)
-    for (const start of touch) starts.add(start)
-    for (const target of targets) {
-      const targetEnd = target + this.#config.pageSize
-      for (const page of view.pages()) {
-        if (
-          page.status === 'success' &&
-          page.start < targetEnd &&
-          page.start + page.rowCount > target
-        ) {
-          starts.add(page.start)
-        }
-      }
-      const lastIndex = Math.min(target + this.#config.pageSize - 1, (view.total ?? Infinity) - 1)
-      const nearest = this.#nearestCheckpoint(lastIndex)
-      if (view.page(nearest)) starts.add(nearest)
-    }
-    return starts
-  }
-
-  retainedPages(maxPages: number): number {
-    return maxPages
-  }
-
-  rootOverride(start: number): RelationalRootOverride {
-    const cursor = this.#cursorAt.get(start)
-    const { ast, pageSize, serviceName } = this.#config
-    return {
-      descriptor: {
-        serviceName,
-        method: 'find',
-        params: { query: ast.query },
-        page: {
-          limit: pageSize,
-          ...(cursor !== undefined ? { after: cursor } : {}),
-          includeTotal: start === 0,
-        },
-      },
-      config: {
-        realtime: start === 0 && !ast.snapshot ? 'refetch' : 'disabled',
-        fetchPolicy: 'swr',
-        gcOnUnsubscribe: true,
-        server: true,
-      },
-    }
-  }
-
-  pageSucceeded(page: PagerPageSuccess, view: PagerView): PagerSuccessEffect {
+  recordPage(page: PagerPageSuccess, existingStarts: Iterable<number>): PagerSuccessEffect {
     let updateTotal = false
     let total: number | undefined
     const retire: number[] = []
@@ -322,11 +258,18 @@ export class CursorWindowPager implements WindowPager {
       total = next
     }
     const resetAfter = (start: number) => {
-      for (const existing of view.pages()) {
-        if (existing.start > start) retire.push(existing.start)
+      let invalidated = start === 0
+      for (const existingStart of existingStarts) {
+        if (existingStart > start) {
+          retire.push(existingStart)
+          invalidated = true
+        }
       }
       for (const checkpoint of Array.from(this.#cursorAt.keys())) {
-        if (checkpoint > start) this.#cursorAt.delete(checkpoint)
+        if (checkpoint > start) {
+          this.#cursorAt.delete(checkpoint)
+          invalidated = true
+        }
       }
       if (start === 0) {
         this.#serverTotal = undefined
@@ -336,6 +279,7 @@ export class CursorWindowPager implements WindowPager {
         this.#terminalIndex = this.#serverTotal
         if (this.#serverTotal === undefined) setTotal(undefined)
       }
+      if (invalidated) this.#generation += 1
     }
 
     if (page.start === 0) {
@@ -344,16 +288,22 @@ export class CursorWindowPager implements WindowPager {
       // Only an `ordering` cursor promises to stay valid while those hold. Any other
       // cursor is opaque — a position-encoded one repeats when a row moves out of
       // page zero — so its row ids must match too.
-      const chain = {
+      const chain: RootChainSignature = {
         rowCount: page.rowCount,
         continuation: page.continuation,
         total: page.total,
         ...(this.#cursorStability === 'ordering' ? {} : { ids: page.ids }),
       }
-      if (this.#rootChain !== undefined && !sameValue(this.#rootChain, chain)) {
+      // Later pages take no realtime events of their own: page zero refetches on every
+      // event, so a new fetch of it is the only sign that rows past it may have changed.
+      if (
+        this.#rootChain !== undefined &&
+        (page.revision !== this.#rootRevision || !sameValue(this.#rootChain, chain))
+      ) {
         resetAfter(0)
       }
       this.#rootChain = chain
+      this.#rootRevision = page.revision
     }
     if (page.total !== undefined) {
       this.#serverTotal = page.total
@@ -375,7 +325,7 @@ export class CursorWindowPager implements WindowPager {
       return {
         ...(updateTotal ? { updateTotal: true, total } : {}),
         ...(retire.length > 0 ? { retire } : {}),
-        fail: new Error('Native window page reported hasMore without returning rows'),
+        fail: new Error(EMPTY_CURSOR_PAGE_ERROR),
       }
     }
     if (page.continuation.kind === 'cursor') {
@@ -417,32 +367,150 @@ export class CursorWindowPager implements WindowPager {
   }
 
   reset(): void {
+    this.#generation += 1
     this.#cursorAt = new Map([[0, undefined]])
     this.#terminalIndex = undefined
     this.#serverTotal = undefined
     this.#rootChain = undefined
+    this.#rootRevision = undefined
+  }
+}
+
+export class CursorWindowPager implements WindowPager {
+  #config: WindowPagerConfig
+  #chain: CursorChain
+
+  constructor(config: WindowPagerConfig, cursorStability: 'ordering' | undefined) {
+    this.#config = config
+    this.#chain = new CursorChain(cursorStability)
+  }
+
+  get chainGeneration(): number {
+    return this.#chain.generation
+  }
+
+  readonly sentinelStart = 0
+
+  targetStarts(range: PagerRange, preloadPages: number, total: number | undefined): number[] {
+    return targetStarts(range, preloadPages, this.#config.pageSize, total)
+  }
+
+  requiredStarts(range: PagerRange, view: PagerView): number[] {
+    return this.#pagesForRange(range, view).map(page => page.start)
+  }
+
+  fetchingStarts(_range: PagerRange, _preloadPages: number, view: PagerView): number[] {
+    return Array.from(view.pages(), page => page.start)
+  }
+
+  rangeReady(range: PagerRange, view: PagerView): boolean {
+    const knownEnd = Math.min(range.end, this.#chain.terminalIndex ?? view.total ?? range.end)
+    let index = range.start
+    while (index < knownEnd) {
+      const page = this.#pageCovering(index, view)
+      if (!page || page.status !== 'success') return false
+      index = page.start + page.rowCount
+    }
+    return true
+  }
+
+  planSync(targets: ReadonlySet<number>, view: PagerView): PagerSyncPlan {
+    if (targets.size === 0) return { ensure: [], touch: [] }
+    // Page zero is the cursor chain's total/reconnect sentinel. Other target blocks
+    // start directly once their absolute-index checkpoint has been discovered.
+    const ensure = new Set<number>([0])
+    const touch = new Set<number>()
+    for (const target of targets) {
+      const lastIndex = Math.min(target + this.#config.pageSize - 1, (view.total ?? Infinity) - 1)
+      // Walk forward across the target block so evicted interior cursor pages are
+      // refetched rather than skipped when only the trailing page is still cached.
+      let index = target
+      while (index <= lastIndex) {
+        if (this.#chain.terminalIndex !== undefined && index >= this.#chain.terminalIndex) break
+        const covering = this.#pageCovering(index, view)
+        if (covering) {
+          touch.add(covering.start)
+          index = covering.start + covering.rowCount
+          continue
+        }
+        this.#planPath(index, view, ensure, touch)
+        break
+      }
+    }
+    return { ensure: Array.from(ensure), touch: Array.from(touch) }
+  }
+
+  protectedStarts(targets: ReadonlySet<number>, view: PagerView): ReadonlySet<number> {
+    const starts = new Set<number>([0])
+    // Protect every checkpoint planSync needs (including in-flight loading pages
+    // refilling an evicted interior gap) so eviction never drops what sync just started.
+    const { ensure, touch } = this.planSync(targets, view)
+    for (const start of ensure) starts.add(start)
+    for (const start of touch) starts.add(start)
+    for (const target of targets) {
+      const targetEnd = target + this.#config.pageSize
+      for (const page of view.pages()) {
+        if (
+          page.status === 'success' &&
+          page.start < targetEnd &&
+          page.start + page.rowCount > target
+        ) {
+          starts.add(page.start)
+        }
+      }
+      const lastIndex = Math.min(target + this.#config.pageSize - 1, (view.total ?? Infinity) - 1)
+      const nearest = this.#chain.nearestCheckpoint(lastIndex)
+      if (view.page(nearest)) starts.add(nearest)
+    }
+    return starts
+  }
+
+  retainedPages(maxPages: number): number {
+    return maxPages
+  }
+
+  rootOverride(start: number): RelationalRootOverride {
+    const { ast, pageSize, serviceName } = this.#config
+    return {
+      descriptor: buildCursorPageDescriptor(
+        serviceName,
+        ast.query,
+        pageSize,
+        this.#chain.cursorAt(start),
+        start === 0,
+      ),
+      config: {
+        realtime: start === 0 && !ast.snapshot ? 'refetch' : 'disabled',
+        fetchPolicy: 'swr',
+        gcOnUnsubscribe: true,
+        server: true,
+      },
+    }
+  }
+
+  pageSucceeded(page: PagerPageSuccess, view: PagerView): PagerSuccessEffect {
+    return this.#chain.recordPage(
+      page,
+      Array.from(view.pages(), existing => existing.start),
+    )
+  }
+
+  reset(): void {
+    this.#chain.reset()
   }
 
   #planPath(target: number, view: PagerView, ensure: Set<number>, touch: Set<number>): void {
-    if (this.#terminalIndex !== undefined && target >= this.#terminalIndex) return
+    if (this.#chain.terminalIndex !== undefined && target >= this.#chain.terminalIndex) return
     const covering = this.#pageCovering(target, view)
     if (covering) {
       touch.add(covering.start)
       return
     }
-    if (this.#cursorAt.has(target)) {
+    if (this.#chain.hasCheckpoint(target)) {
       ensure.add(target)
       return
     }
-    ensure.add(this.#nearestCheckpoint(target))
-  }
-
-  #nearestCheckpoint(index: number): number {
-    let nearest = 0
-    for (const checkpoint of this.#cursorAt.keys()) {
-      if (checkpoint <= index && checkpoint > nearest) nearest = checkpoint
-    }
-    return nearest
+    ensure.add(this.#chain.nearestCheckpoint(target))
   }
 
   #pageCovering(index: number, view: PagerView): PagerPage | undefined {
@@ -456,7 +524,7 @@ export class CursorWindowPager implements WindowPager {
 
   #pagesForRange(range: PagerRange, view: PagerView): PagerPage[] {
     const pages = new Set<PagerPage>()
-    const knownEnd = Math.min(range.end, this.#terminalIndex ?? view.total ?? range.end)
+    const knownEnd = Math.min(range.end, this.#chain.terminalIndex ?? view.total ?? range.end)
     let index = range.start
     while (index < knownEnd) {
       const covering = this.#pageCovering(index, view)
@@ -466,11 +534,11 @@ export class CursorWindowPager implements WindowPager {
         index = covering.start + covering.rowCount
         continue
       }
-      const page = view.page(this.#nearestCheckpoint(index))
+      const page = view.page(this.#chain.nearestCheckpoint(index))
       if (page) pages.add(page)
       break
     }
-    if (pages.size === 0 && (this.#terminalIndex === 0 || view.total === 0)) {
+    if (pages.size === 0 && (this.#chain.terminalIndex === 0 || view.total === 0)) {
       const root = view.page(0)
       if (root) pages.add(root)
     }

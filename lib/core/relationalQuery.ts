@@ -10,6 +10,7 @@ import {
 import { hashObject } from './hash.js'
 import type { MatcherContext, PageSource } from '../adapters/adapter.js'
 import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMaintenance.js'
+import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
 import { planRootPagination, rootAllPages, rootServerReasons } from './queryClassification.js'
 import type { QueryRef } from './queryRef.js'
@@ -20,6 +21,7 @@ import type {
   QueryConfig,
   QueryDescriptor,
   QueryGraphRef,
+  QueryState,
   ServiceState,
 } from './queryTypes.js'
 import {
@@ -30,7 +32,7 @@ import {
   type RelationalPaginationState,
   type RootMetadata,
   type RootSource,
-} from './queryRoots.js'
+} from './relationalQueryRoots.js'
 import { createRelationAssembler, type AssembledRelationData } from './relationalAssembly.js'
 import {
   createRelationalFilterMatcher,
@@ -41,10 +43,10 @@ import type { AnySchema, Schema } from './schema.js'
 import { resolveServicePath } from './schema.js'
 import type { ValueComparator } from './sort.js'
 
-export type { InspectedPagination, RelationalPaginationState } from './queryRoots.js'
+export type { InspectedPagination, RelationalPaginationState } from './relationalQueryRoots.js'
 export type { ColdReadGroup } from './relationalQueryLifetime.js'
 
-// Root query execution lives in queryRoots.ts, relation subscriptions live in
+// Root query execution lives in relationalQueryRoots.ts, relation subscriptions live in
 // relationTree.ts, filter invalidation lives in relationalFilterInvalidation.ts,
 // and the pure assembly pass lives in relationalAssembly.ts.
 
@@ -67,6 +69,8 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
   clock: Clock
   queryStore: RelationalFilterInvalidationStore & {
     isObservabilityActive(): boolean
+    hasRequestInFlight(queryId: string): boolean
+    getFetchedRevision(queryId: string): number
     readonly fetchRevision: number
     readonly boundaryFailures: BoundaryFailures
     /** The instance's value comparator, shared with every store-side sort. */
@@ -218,6 +222,7 @@ export class RelationalQueryRef<
   #onEvict: (() => void) | null = null
   #name: string | undefined
   #rootOverride: RelationalRootOverride | null
+  #singleRootRef: QueryRef<unknown[], unknown, TMeta> | null = null
   #relationPlans: RelationPlan[]
 
   constructor(
@@ -246,6 +251,7 @@ export class RelationalQueryRef<
       rootService: ast.service,
       query: (desc, config) => this.#query(desc, config),
       staleTime: () => this.#staleTime,
+      holdsRetry: () => this.#lifetime.inUse,
       graph: (path, role) => this.#graph(path, role),
       onChange: () => this.#notifyListeners(),
     })
@@ -315,6 +321,30 @@ export class RelationalQueryRef<
     )
   }
 
+  /** @internal Cached QueryStore id for the underlying single root query. */
+  rootQueryId(): string | undefined {
+    if (this.#ast.kind === 'paginate') return undefined
+    return this.#singleRootQueryRef().hash()
+  }
+
+  /** @internal True when the underlying single root query already has a request in flight. */
+  rootHasRequestInFlight(): boolean {
+    if (this.#ast.kind === 'paginate') return false
+    return this.#host.queryStore.hasRequestInFlight(this.#singleRootQueryRef().hash())
+  }
+
+  /** @internal The underlying single root query's own state, apart from its relations. */
+  rootState(): QueryState<unknown[], TMeta> | undefined {
+    if (this.#ast.kind === 'paginate') return undefined
+    return this.#singleRootQueryRef().getSnapshot()
+  }
+
+  /** @internal Revision of the underlying single root query's last committed fetch (0 before first). */
+  rootFetchedRevision(): number {
+    if (this.#ast.kind === 'paginate') return 0
+    return this.#host.queryStore.getFetchedRevision(this.#singleRootQueryRef().hash())
+  }
+
   /**
    * The host returns adapter-typed refs; the engine re-types them once here at its
    * only construction seam instead of casting at every call site.
@@ -340,6 +370,8 @@ export class RelationalQueryRef<
       source?: 'subscriber' | 'prepare' | 'prefetch'
       /** @internal Fetch revision checkpoint from a composite render-read claim. */
       fetchedAfter?: number | undefined
+      /** @internal Whether this owner is still in use; see `QueryExecutionOptions.holdsRetry`. */
+      holdsRetry?: (() => boolean) | undefined
     },
   ): () => void {
     const freshness = this.#lifetime.retain(fn, options)
@@ -626,7 +658,6 @@ export class RelationalQueryRef<
     this.#beginGraphRun()
     this.#subscribeToRelationalFilterInvalidations()
 
-    const serviceName = resolveServicePath(this.#schema, this.#ast.service)
     const hasRelations = Object.keys(this.#ast.related).length > 0
     const onChange = () => this.#notifyListeners()
     const onRows = (rows: unknown[]) => {
@@ -635,20 +666,9 @@ export class RelationalQueryRef<
       // entities cause their relations to be fetched.
       if (hasRelations) this.#relations.sync(rows, this.#relationPlans)
     }
-    const matcherConfig = hasRelationalFilter(this.#schema, this.#ast)
-      ? {
-          matcher: this.#createRelationalMatcher(this.#ast),
-          matcherKey: `relfilter:${serviceName}:${hashObject(this.#ast.query)}`,
-        }
-      : {}
-    // `.server()`, or relational filters the client can't evaluate locally.
-    const rootReasons = rootServerReasons(
-      Boolean(this.#ast.server),
-      relationalFilterServerReasons(this.#schema, this.#ast),
-    )
-    const server = rootReasons.length > 0
 
     if (this.#ast.kind === 'paginate') {
+      const { serviceName, matcherConfig, rootReasons, server } = this.#rootQueryContext()
       const { pageSize, includeTotal } = this.#ast
       const pageSource = this.#host.adapter.pageSource?.(serviceName)
       const paginationPlan = planRootPagination(pageSource !== undefined, rootReasons)
@@ -700,30 +720,23 @@ export class RelationalQueryRef<
               : 'merge-or-reconcile',
         staleTime: this.#staleTime,
         ...(rootGraph ? { graph: rootGraph } : {}),
+        holdsRetry: () => this.#lifetime.inUse,
         makePageRef: (pageIndex, after) =>
           this.#query(
             sequential
-              ? {
+              ? buildCursorPageDescriptor(
                   serviceName,
-                  method: 'find',
-                  params: { query: this.#ast.query },
-                  page: {
-                    limit: pageSize,
-                    ...(after !== undefined ? { after } : {}),
-                    includeTotal: includeTotal && pageIndex === 0,
-                  },
-                }
-              : {
+                  this.#ast.query,
+                  pageSize,
+                  after,
+                  includeTotal && pageIndex === 0,
+                )
+              : buildOffsetPageDescriptor(
                   serviceName,
-                  method: 'find',
-                  params: {
-                    query: {
-                      ...this.#ast.query,
-                      $limit: pageSize,
-                      $skip: typeof after === 'number' ? after : pageIndex * pageSize,
-                    },
-                  },
-                },
+                  this.#ast.query,
+                  pageSize,
+                  typeof after === 'number' ? after : pageIndex * pageSize,
+                ),
             {
               realtime: sequential
                 ? cursorRealtime
@@ -746,7 +759,39 @@ export class RelationalQueryRef<
       return
     }
 
-    const rootDesc: QueryDescriptor = this.#rootOverride
+    const rootGraph = this.#graph('(root)')
+    this.#root = new SingleQueryRoot<TMeta>({
+      queryRef: this.#singleRootQueryRef(),
+      onRows,
+      onChange,
+      staleTime: this.#staleTime,
+      ...(rootGraph ? { graph: rootGraph } : {}),
+      holdsRetry: () => this.#lifetime.inUse,
+    })
+    this.#scheduleGraphRunCompletion(this.getSnapshot())
+  }
+
+  #rootQueryContext() {
+    const serviceName = resolveServicePath(this.#schema, this.#ast.service)
+    const matcherConfig = hasRelationalFilter(this.#schema, this.#ast)
+      ? {
+          matcher: this.#createRelationalMatcher(this.#ast),
+          matcherKey: `relfilter:${serviceName}:${hashObject(this.#ast.query)}`,
+        }
+      : {}
+    // `.server()`, or relational filters the client can't evaluate locally.
+    const rootReasons = rootServerReasons(
+      Boolean(this.#ast.server),
+      relationalFilterServerReasons(this.#schema, this.#ast),
+    )
+    const server = rootReasons.length > 0
+    return { serviceName, matcherConfig, rootReasons, server }
+  }
+
+  #singleRootQueryRef(): QueryRef<unknown[], unknown, TMeta> {
+    if (this.#singleRootRef) return this.#singleRootRef
+    const { serviceName, matcherConfig, server } = this.#rootQueryContext()
+    const desc: QueryDescriptor = this.#rootOverride
       ? this.#rootOverride.descriptor
       : this.#ast.kind === 'get'
         ? {
@@ -760,25 +805,18 @@ export class RelationalQueryRef<
               : {}),
           }
         : { serviceName, method: 'find', params: { query: this.#ast.query } }
-
-    const rootGraph = this.#graph('(root)')
-    this.#root = new SingleQueryRoot<TMeta>({
-      queryRef: this.#query(rootDesc, {
-        realtime: this.#realtimeMode,
-        fetchPolicy: 'swr',
-        // .all() fetches every page (rootAllPages — shared with explain()); when
-        // unfiltered, success marks the service fully materialized.
-        ...(rootAllPages(this.#ast.kind) ? { allPages: true } : {}),
-        ...(this.#ast.kind !== 'get' ? matcherConfig : {}),
-        ...(server ? { server: true } : {}),
-        ...this.#rootOverride?.config,
-      }),
-      onRows,
-      onChange,
-      staleTime: this.#staleTime,
-      ...(rootGraph ? { graph: rootGraph } : {}),
-    })
-    this.#scheduleGraphRunCompletion(this.getSnapshot())
+    const config: QueryConfig<unknown, unknown> & QueryLifecycleConfig = {
+      realtime: this.#realtimeMode,
+      fetchPolicy: 'swr',
+      // .all() fetches every page (rootAllPages — shared with explain()); when
+      // unfiltered, success marks the service fully materialized.
+      ...(rootAllPages(this.#ast.kind) ? { allPages: true } : {}),
+      ...(this.#ast.kind !== 'get' ? matcherConfig : {}),
+      ...(server ? { server: true } : {}),
+      ...this.#rootOverride?.config,
+    }
+    this.#singleRootRef = this.#query(desc, config)
+    return this.#singleRootRef
   }
 
   #subscribeToRelationalFilterInvalidations(): void {
@@ -856,7 +894,7 @@ export class RelationalQueryRef<
    * eviction, a retry interns a fresh ref and cold-starts.
    */
   retryColdStart(): boolean {
-    if (this.getSnapshot().status !== 'error' || !this.#lifetime.consumeFailedReadRetry())
+    if (this.getSnapshot().status !== 'error' || !this.#lifetime.consumeFailedReadRetry('root'))
       return false
     this.refetch()
     return true
@@ -899,12 +937,10 @@ export class RelationalQueryRef<
     this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
   }
 
+  /** Drop an unowned failed read when its render lease expires; otherwise defer to `fallback`. */
   #handleLeaseExpired(fallback: () => void): void {
-    this.#lifetime.handleLeaseExpired(
-      () => this.getSnapshot().status === 'error',
-      () => this.#cleanup(),
-      fallback,
-    )
+    if (!this.#lifetime.owned && this.getSnapshot().status === 'error') this.#cleanup()
+    else fallback()
   }
 
   canEvictAbandonedRead(): boolean {

@@ -1935,3 +1935,218 @@ it('extension bridge refreshes cache snapshot after idle GC eviction without cac
   const afterGc = read(loaded.version)
   t.deepEqual(afterGc.read?.cache, [])
 })
+
+it('custom queries record fetchHistory and surface read:error details in DevTools', async t => {
+  const customSchema = createSchema({
+    services: {
+      jobs: service<{ item: { id: number } }>().queries({
+        getCheck: query<(id: number) => Promise<{ progress: number }>>(),
+      }),
+    },
+  })
+  const { figbird, adapter } = createTestApp(customSchema, { jobs: { data: {} } })
+  t.teardown(() => figbird.dispose())
+  let fail = false
+  adapter.call = async () => {
+    if (fail) throw new Error('custom check exploded')
+    return { progress: 42 }
+  }
+
+  const collector = createCollector(figbird)
+  collector.start()
+  t.teardown(() => collector.stop())
+
+  const ref = figbird.query(figbird.q.jobs.getCheck(1))
+  const release = ref.subscribe(() => {})
+  t.teardown(release)
+  await ref.suspensePromise()
+  await sleep(10)
+
+  const afterSuccess = figbird.inspect().find(q => q.custom && q.method === 'getCheck')
+  t.is(afterSuccess?.fetchHistory?.length, 1)
+  t.true(afterSuccess?.fetchHistory?.[0]?.ok)
+
+  fail = true
+  ref.refetch()
+  await sleep(20)
+
+  const record = collector.getSnapshot().queries.find(q => q.custom && q.method === 'getCheck')
+  t.is(record?.fetchHistory?.length, 2)
+  t.false(record?.fetchHistory?.[1]?.ok)
+  t.is(record?.lastError?.message, 'custom check exploded')
+})
+
+it('remote collector retains event-only custom read:error and does not double-count queried errors', t => {
+  const remote = createRemoteCollector()
+  const now = Date.now()
+
+  // 1) Event-only frame before frame.queries arrives creates a placeholder custom error record.
+  remote.ingest({
+    events: [
+      {
+        kind: 'read:error',
+        readId: 1,
+        queryId: 'cq/event-only',
+        serviceName: 'jobs',
+        method: 'getCheck',
+        durationMs: 12,
+        error: new Error('event-only failure'),
+        timestamp: now,
+      },
+    ],
+  })
+  const eventOnly = remote.getSnapshot().queries.find(q => q.queryId === 'cq/event-only')
+  t.truthy(eventOnly)
+  t.is(eventOnly?.status, 'error')
+  t.is(eventOnly?.fetchCount, 1)
+  t.is(eventOnly?.errorCount, 1)
+  t.is(eventOnly?.lastError?.message, 'event-only failure')
+
+  // A second event-only read:error for the same absent query must increment counts to 2.
+  remote.ingest({
+    events: [
+      {
+        kind: 'read:error',
+        readId: 2,
+        queryId: 'cq/event-only',
+        serviceName: 'jobs',
+        method: 'getCheck',
+        durationMs: 14,
+        error: new Error('event-only failure 2'),
+        timestamp: now + 1,
+      },
+    ],
+  })
+  const eventOnlySecond = remote.getSnapshot().queries.find(q => q.queryId === 'cq/event-only')
+  t.is(eventOnlySecond?.fetchCount, 2)
+  t.is(eventOnlySecond?.errorCount, 2)
+  t.is(eventOnlySecond?.lastError?.message, 'event-only failure 2')
+
+  // 2) Frame carrying both frame.queries (already counting the error) and read:error must not double-count.
+  remote.ingest({
+    queries: [
+      {
+        queryId: 'cq/already-counted',
+        generation: 1,
+        serviceName: 'jobs',
+        method: 'getCheck',
+        custom: true,
+        query: { args: [2] },
+        classification: 'custom',
+        classificationReasons: [{ code: 'custom-method' }],
+        realtimeStrategy: 'manual',
+        status: 'error',
+        isFetching: false,
+        itemCount: 0,
+        fetchedAt: undefined,
+        subscriberCount: 1,
+        fetchCount: 1,
+        errorCount: 1,
+        lastDurationMs: 15,
+        totalDurationMs: 15,
+      },
+    ],
+    events: [
+      {
+        kind: 'read:error',
+        readId: 2,
+        queryId: 'cq/already-counted',
+        serviceName: 'jobs',
+        method: 'getCheck',
+        durationMs: 15,
+        error: new Error('already counted'),
+        timestamp: now + 1,
+      },
+    ],
+  })
+  const counted = remote.getSnapshot().queries.find(q => q.queryId === 'cq/already-counted')
+  t.is(counted?.fetchCount, 1)
+  t.is(counted?.errorCount, 1)
+  t.is(counted?.lastError?.message, 'already counted')
+})
+
+it('remote collector counts a custom read:error for a query last seen loading', t => {
+  const now = Date.now()
+  const loading = (queryId: string) => ({
+    queryId,
+    generation: 1,
+    serviceName: 'jobs',
+    method: 'getCheck',
+    custom: true,
+    query: { args: [1] },
+    classification: 'custom' as const,
+    classificationReasons: [{ code: 'custom-method' as const }],
+    realtimeStrategy: 'manual' as const,
+    status: 'loading' as const,
+    isFetching: true,
+    itemCount: 0,
+    fetchedAt: undefined,
+    subscriberCount: 0,
+    fetchCount: 0,
+    errorCount: 0,
+    totalDurationMs: 0,
+  })
+  const failed = (queryId: string, readId: number) => ({
+    kind: 'read:error' as const,
+    readId,
+    queryId,
+    serviceName: 'jobs',
+    method: 'getCheck',
+    durationMs: 12,
+    error: new Error('failed while loading'),
+    timestamp: now,
+  })
+  const find = (remote: ReturnType<typeof createRemoteCollector>, queryId: string) =>
+    remote.getSnapshot().queries.find(q => q.queryId === queryId)
+
+  // The failed query was dropped before the frame's queries were read.
+  const dropped = createRemoteCollector()
+  dropped.ingest({ queries: [loading('cq/dropped')], events: [] })
+  t.is(find(dropped, 'cq/dropped')?.status, 'loading')
+  dropped.ingest({ queries: [], events: [failed('cq/dropped', 1)] })
+  t.is(find(dropped, 'cq/dropped')?.fetchCount, 1)
+  t.is(find(dropped, 'cq/dropped')?.errorCount, 1)
+  t.is(find(dropped, 'cq/dropped')?.status, 'error')
+
+  // The frame brought the event without any queries.
+  const eventOnly = createRemoteCollector()
+  eventOnly.ingest({ queries: [loading('cq/event-only')], events: [] })
+  t.is(find(eventOnly, 'cq/event-only')?.status, 'loading')
+  eventOnly.ingest({ events: [failed('cq/event-only', 1)] })
+  t.is(find(eventOnly, 'cq/event-only')?.fetchCount, 1)
+  t.is(find(eventOnly, 'cq/event-only')?.errorCount, 1)
+  t.is(find(eventOnly, 'cq/event-only')?.status, 'error')
+
+  // Later cache/relational-only frames or unrelated event-only read:error frames must not
+  // replay stale remote queries and clobber the event-only error update.
+  eventOnly.ingest({ cache: [], events: [] })
+  eventOnly.ingest({ events: [failed('cq/unrelated', 2)] })
+  const preserved = find(eventOnly, 'cq/event-only')
+  t.is(preserved?.status, 'error')
+  t.is(preserved?.fetchCount, 1)
+  t.is(preserved?.errorCount, 1)
+  t.is(preserved?.lastError?.message, 'failed while loading')
+
+  // A background refetch error on a previously successful custom query clears isFetching.
+  const background = createRemoteCollector()
+  background.ingest({
+    queries: [
+      {
+        ...loading('cq/background'),
+        status: 'success',
+        isFetching: true,
+        fetchCount: 1,
+        errorCount: 0,
+      },
+    ],
+    events: [],
+  })
+  t.true(find(background, 'cq/background')?.isFetching)
+  background.ingest({ events: [failed('cq/background', 3)] })
+  const settledBg = find(background, 'cq/background')
+  t.is(settledBg?.status, 'success')
+  t.false(settledBg?.isFetching)
+  t.is(settledBg?.fetchCount, 2)
+  t.is(settledBg?.errorCount, 1)
+  t.is(settledBg?.lastError?.message, 'failed while loading')
+})

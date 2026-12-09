@@ -2,7 +2,7 @@ import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { createMutationsProxy, type MutationsProxy } from './mutations.js'
 import type { Schema } from './schema.js'
 import type { MutationDescriptor } from './queryTypes.js'
-import { defaultRetryDelay, resolveRetryDelay } from './retryDelay.js'
+import { computeRetryDelay } from './retryDelay.js'
 import { sameValue } from './valueEquality.js'
 
 export type MutationQueueStatus = 'idle' | 'scheduled' | 'saving' | 'retrying' | 'failed'
@@ -400,10 +400,7 @@ export class MutationQueue<S extends Schema> {
     error: Error,
     operation: MutationQueueOperation,
   ): number {
-    return resolveRetryDelay(
-      () => (typeof delay === 'number' ? delay : delay(attempt, error, operation)),
-      defaultRetryDelay(attempt),
-    )
+    return computeRetryDelay(delay, attempt, error, operation)
   }
 
   #waitForRetry(delay: number): Promise<boolean> {

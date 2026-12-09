@@ -1,4 +1,4 @@
-import type { QueryRows } from './queryResults.js'
+import type { QueryRows } from './queryRows.js'
 import type { AnySchema, Schema, ServiceDefinitionByPath, ServicePaths } from './schema.js'
 import type { QueryMaintenance } from './queryMaintenance.js'
 import type { PageInfo, PageRequest } from '../adapters/adapter.js'
@@ -50,6 +50,11 @@ export interface QueryExecutionOptions {
   /** @internal A result committed after this fetch revision is fresh whatever its staleTime. */
   fetchedAfter?: number | undefined
   graph?: QueryGraphRef | undefined
+  /**
+   * @internal Whether this listener still keeps a `retry: Infinity` chain going. A finite
+   * chain ends on its own; an unbounded one stops once no listener is still in use.
+   */
+  holdsRetry?: (() => boolean) | undefined
 }
 
 /**
@@ -272,7 +277,8 @@ interface BaseQueryConfig<TItem = unknown, TQuery = unknown> {
 
   /**
    * Failed fetches to retry before exposing the error. Inherits the Figbird
-   * instance setting when omitted. `false` disables retries for this query.
+   * instance setting when omitted. `false` disables retries for this query and
+   * `Infinity` retries while it is in use.
    */
   retry?: number | false
 

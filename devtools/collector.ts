@@ -515,7 +515,9 @@ class FigbirdCollector implements Collector {
   #writeLimit: number
   #started = false
   #dirty = true
-  #sourceStateDirty = true
+  #queriesDirty = true
+  #relationalDirty = true
+  #cacheDirty = true
   #notificationScheduled = false
   #eventUnsub: (() => void) | null = null
   #heartbeat: ReturnType<typeof setInterval> | null = null
@@ -570,7 +572,9 @@ class FigbirdCollector implements Collector {
     this.#refreshQueries()
     this.#refreshRelational()
     this.#refreshCache()
-    this.#sourceStateDirty = false
+    this.#queriesDirty = false
+    this.#relationalDirty = false
+    this.#cacheDirty = false
     this.#eventUnsub =
       this.#figbird?.events.subscribe(event => {
         this.#recordEvent(event)
@@ -581,12 +585,12 @@ class FigbirdCollector implements Collector {
         this.#figbird?.subscribeToInspectionChanges?.bind(this.#figbird) ??
         this.#figbird?.subscribeToStateChanges?.bind(this.#figbird)
       )?.(() => {
-        this.#sourceStateDirty = true
+        this.#markSourceStateDirty()
         this.#scheduleNotify()
       }) ?? null
     if (this.#heartbeatMs > 0) {
       this.#heartbeat = setInterval(() => {
-        if (!this.#stateUnsub) this.#sourceStateDirty = true
+        if (!this.#stateUnsub) this.#markSourceStateDirty()
         this.#scheduleNotify()
       }, this.#heartbeatMs)
     }
@@ -612,11 +616,21 @@ class FigbirdCollector implements Collector {
 
   ingest(frame: RemoteCollectorFrame): void {
     if (this.#figbird) throw new Error('Only remote collectors accept bridge frames')
-    if (frame.queries) this.#remoteQueries = frame.queries
-    if (frame.cache) this.#remoteCache = frame.cache
-    if (frame.relational) this.#remoteRelational = frame.relational
-    if (frame.queries || frame.cache || frame.relational) this.#sourceStateDirty = true
-    for (const event of frame.events) this.#recordEvent(event, false)
+    if (frame.queries) {
+      this.#remoteQueries = frame.queries
+      this.#queriesDirty = true
+    }
+    if (frame.cache) {
+      this.#remoteCache = frame.cache
+      this.#cacheDirty = true
+    }
+    if (frame.relational) {
+      this.#remoteRelational = frame.relational
+      this.#relationalDirty = true
+    }
+    // A frame's queries are read after its events happened, so they already count them.
+    const frameQueryIds = new Set(frame.queries?.map(query => query.queryId))
+    for (const event of frame.events) this.#recordEvent(event, false, frameQueryIds)
     if (frame.events.length > 0) this.#trimTimeline()
     this.#scheduleNotify()
   }
@@ -624,11 +638,17 @@ class FigbirdCollector implements Collector {
   getSnapshot(): DevtoolsSnapshot {
     if (!this.#dirty) return this.#snapshot
     this.#trimTimeline()
-    if (this.#sourceStateDirty) {
+    if (this.#queriesDirty) {
       this.#refreshQueries()
+      this.#queriesDirty = false
+    }
+    if (this.#relationalDirty) {
       this.#refreshRelational()
+      this.#relationalDirty = false
+    }
+    if (this.#cacheDirty) {
       this.#refreshCache()
-      this.#sourceStateDirty = false
+      this.#cacheDirty = false
     }
     const queries = Array.from(this.#queries.values())
       .map(record => toPublicQueryRecord(record))
@@ -716,11 +736,17 @@ class FigbirdCollector implements Collector {
     this.#remoteQueries = []
     this.#remoteCache = []
     this.#remoteRelational = []
-    this.#sourceStateDirty = true
+    this.#markSourceStateDirty()
     this.#payloads.clear()
     this.#queryErrorPayloadHandles.clear()
     this.#writePayloadHandles.clear()
     this.#scheduleNotify()
+  }
+
+  #markSourceStateDirty(): void {
+    this.#queriesDirty = true
+    this.#relationalDirty = true
+    this.#cacheDirty = true
   }
 
   #captureValue<T>(value: T): T {
@@ -748,7 +774,7 @@ class FigbirdCollector implements Collector {
     }
   }
 
-  #recordEvent(event: FigbirdEvent, trim = true): void {
+  #recordEvent(event: FigbirdEvent, trim = true, frameQueryIds?: ReadonlySet<string>): void {
     const wallAt = event.timestamp ?? Date.now()
     const at = wallAt + this.#wallClockOffset
     const capturedEvent = this.#captureEvent(event)
@@ -773,7 +799,10 @@ class FigbirdCollector implements Collector {
           ...(capturedEvent.queryId === undefined ? {} : { queryId: capturedEvent.queryId }),
           serviceName: capturedEvent.serviceName,
           method: capturedEvent.method,
-          startAt: capturedEvent.kind === 'read:start' ? at : at - capturedEvent.durationMs,
+          startAt:
+            capturedEvent.kind === 'read:start'
+              ? at
+              : Math.max(at - capturedEvent.durationMs, this.#timelineStartedAt),
         }
         this.#reads.set(
           capturedEvent.readId,
@@ -781,13 +810,79 @@ class FigbirdCollector implements Collector {
             ? base
             : {
                 ...base,
-                endAt: at,
+                endAt: Math.max(base.startAt, at),
                 durationMs: capturedEvent.durationMs,
                 ...(capturedEvent.kind === 'read:error'
                   ? { error: capturedEvent.error.message }
                   : {}),
               },
         )
+        if (capturedEvent.kind === 'read:error' && capturedEvent.queryId !== undefined) {
+          if (!this.#queries.has(capturedEvent.queryId) && (this.#figbird || this.#queriesDirty)) {
+            this.#refreshQueries()
+            this.#queriesDirty = false
+          }
+          let record = this.#queries.get(capturedEvent.queryId)
+          if (!record) {
+            const placeholder: CapturedQueryState = {
+              queryId: capturedEvent.queryId,
+              generation: 1,
+              serviceName: capturedEvent.serviceName,
+              method: capturedEvent.method,
+              custom: true,
+              query: undefined,
+              classification: 'custom',
+              classificationReasons: [{ code: 'custom-method' }],
+              realtimeStrategy: 'manual',
+              status: 'error',
+              isFetching: false,
+              itemCount: 0,
+              fetchedAt: undefined,
+              subscriberCount: 0,
+            }
+            record = makePlaceholderQueryRecord(
+              placeholder,
+              this.#realtimeByService.get(capturedEvent.serviceName) ?? 0,
+              at,
+              false,
+              this.#spanLimit,
+            )
+            this.#queries.set(capturedEvent.queryId, record)
+          }
+          record.lastObservedAt = at
+          // A query in the same remote frame carries its state and counts from
+          // CustomQueryRef.inspect(). Otherwise this event is all there is: the query
+          // was dropped when it failed, or the frame brought no queries.
+          const carriedByFrame = frameQueryIds?.has(capturedEvent.queryId) ?? false
+          if (record.lastKnown.status === 'loading') {
+            record.lastKnown = { ...record.lastKnown, status: 'error', isFetching: false }
+            if (record.current !== null && !carriedByFrame) record.current = record.lastKnown
+          } else if (!carriedByFrame && record.lastKnown.isFetching) {
+            record.lastKnown = { ...record.lastKnown, isFetching: false }
+            if (record.current !== null) record.current = record.lastKnown
+          }
+          if (!carriedByFrame) {
+            record.metrics.fetchCount += 1
+            record.metrics.errorCount += 1
+            record.metrics.totalDurationMs += capturedEvent.durationMs
+            record.metrics.lastDurationMs = capturedEvent.durationMs
+          }
+          const capturedErrorDetails = this.#captureValue(errorDetails(capturedEvent.error))
+          record.metrics.lastError = {
+            message: errorMessage(capturedEvent.error),
+            at,
+            generation: record.lastKnown.generation,
+            ...(capturedErrorDetails === undefined
+              ? {}
+              : { details: retainedValue(capturedErrorDetails) }),
+          }
+          if (capturedErrorDetails !== undefined) {
+            this.#retainQueryError(capturedEvent.queryId, record.metrics, capturedErrorDetails, at)
+          } else {
+            this.#payloads.release(this.#queryErrorPayloadHandles.get(capturedEvent.queryId))
+            this.#queryErrorPayloadHandles.delete(capturedEvent.queryId)
+          }
+        }
         break
       }
       case 'fetch:start':
@@ -837,7 +932,8 @@ class FigbirdCollector implements Collector {
         }
         break
       case 'cache:updated':
-        this.#sourceStateDirty = true
+        if (this.#figbird) this.#markSourceStateDirty()
+        else this.#cacheDirty = true
         if (capturedEvent.traceId !== undefined) {
           const traceId = capturedEvent.traceId
           this.#timelineTraces.recordCacheUpdate(traceId, capturedEvent.queryEffects)
