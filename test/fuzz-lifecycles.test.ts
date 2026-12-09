@@ -129,14 +129,24 @@ test.serial(
         { start: 4, end: 8 },
       ]
 
+      // Every relational and window ref handed out, so teardown can evict leftover
+      // un-adopted reads the way cache pressure would.
+      const readRefs = new Set<{ evictAbandonedRead(): boolean }>()
+      const track = <R extends { evictAbandonedRead(): boolean }>(ref: R): R => {
+        readRefs.add(ref)
+        return ref
+      }
       const getRelational = () => env.figbird.q.jobs.get(1)
+      const relationalRef = () => track(env.figbird.query(getRelational()))
       const getCustom = () => env.figbird.q.jobs.summary(1)
       const getWindowRef = () =>
-        env.figbird.window(env.figbird.q.jobs.orderBy('rank', 'asc'), {
-          pageSize: 4,
-          preloadPages: 0,
-          maxPages: 3,
-        })
+        track(
+          env.figbird.window(env.figbird.q.jobs.orderBy('rank', 'asc'), {
+            pageSize: 4,
+            preloadPages: 0,
+            maxPages: 3,
+          }),
+        )
       // The same Suspense cold-read surface for every ref kind, so the ErrorBoundary oracle is written once.
       const coldReadHandle = () => {
         if (kind === 'window') {
@@ -150,10 +160,7 @@ test.serial(
             suspensePromise: () => ref.suspensePromise(range),
           }
         }
-        const ref =
-          kind === 'relational'
-            ? env.figbird.query(getRelational())
-            : env.figbird.query(getCustom())
+        const ref = kind === 'relational' ? relationalRef() : env.figbird.query(getCustom())
         return {
           subscribe: () => ref.subscribe(() => {}),
           status: () => ref.getSnapshot().status,
@@ -173,7 +180,7 @@ test.serial(
             if (action === 0) {
               // Subscribe owner
               if (kind === 'relational') {
-                const unsub = env.figbird.query(getRelational()).subscribe(() => {}, { staleTime })
+                const unsub = relationalRef().subscribe(() => {}, { staleTime })
                 owners.push(unsub)
                 trace.push(`sub(st=${staleTime})`)
               } else if (kind === 'custom') {
@@ -214,7 +221,7 @@ test.serial(
             } else if (action === 5) {
               // Simulate Suspense cold read (+ optional observed release or retry)
               if (kind !== 'window') {
-                const relational = kind === 'relational' ? env.figbird.query(getRelational()) : null
+                const relational = kind === 'relational' ? relationalRef() : null
                 relational?.prepareRead(staleTime)
                 const ref = relational ?? env.figbird.query(getCustom())
                 if (ref.getSnapshot().status === 'error') {
@@ -256,7 +263,7 @@ test.serial(
               }
             } else if (action === 6) {
               // refetch() or invalidate()
-              if (kind === 'relational') env.figbird.query(getRelational()).refetch()
+              if (kind === 'relational') relationalRef().refetch()
               else if (kind === 'custom') {
                 const ref = env.figbird.query(getCustom())
                 if (rng.bool()) ref.refetch()
@@ -296,10 +303,42 @@ test.serial(
 
           const ctx = trace.join(' -> ')
           t.is(env.pending.length, 0, `pending lifecycle calls did not drain: ${ctx}`)
-          // No failed cold reads may remain trapped after their render lease expires.
-          for (const inspected of env.figbird.inspect()) {
-            t.not(inspected.status, 'error', `no trapped error query after lease expiry: ${ctx}`)
+          // After teardown nothing may stay owned, prepared, prefetched, or fetching. The one
+          // by-design leftover is an un-adopted Suspense read, kept for React's retry until cache
+          // pressure evicts it (see figbird-instance.test.ts).
+          for (const row of env.figbird.inspectRelational()) {
+            t.deepEqual(
+              [row.subscriberCount, row.prepareCount, row.prefetchCount],
+              [0, 0, 0],
+              `no relational ref may stay held after teardown: ${ctx}`,
+            )
           }
+          for (const row of env.figbird.inspect()) {
+            // No failed cold reads may remain trapped after their render lease expires.
+            t.not(row.status, 'error', `no trapped error query after lease expiry: ${ctx}`)
+            t.false(row.isFetching, `no query may still fetch after teardown: ${ctx}`)
+            if (row.custom) {
+              t.deepEqual(
+                [row.subscriberCount, row.prepareCount, row.prefetchCount],
+                [0, 0, 0],
+                `no custom query may stay held after teardown: ${ctx}`,
+              )
+            }
+          }
+          // Evict leftovers as cache pressure would. Only an un-adopted read is evictable, and
+          // evicting it must free the store queries it held: any remaining one is a leak.
+          for (const ref of readRefs) {
+            t.true(ref.evictAbandonedRead(), `${kind} leftover must be an evictable read: ${ctx}`)
+          }
+          await env.clock.advance(gcTime)
+          t.deepEqual(
+            env.figbird
+              .inspect()
+              .filter(row => !row.custom)
+              .map(row => row.queryId),
+            [],
+            `no store query may outlive its readers: ${ctx}`,
+          )
 
           // ErrorBoundary retry + recovery invariant: fail a held cold read, verify
           // releaseColdStart arms retryColdStart, retry restarts the fetch, and unmounting
@@ -351,6 +390,13 @@ test.serial(
       } finally {
         env.figbird.dispose()
       }
+      // Assert per seed, after this seed's last rejection has surfaced, so a failure names it.
+      await flushTasks()
+      t.deepEqual(
+        unhandled.splice(0),
+        [],
+        `FUZZ_SEED=${seed} must produce zero unhandledRejection events`,
+      )
     }
 
     if (requestedFuzzSeed() === undefined) {
@@ -358,6 +404,5 @@ test.serial(
       t.true(retryOracleHits.custom > 0, 'custom ErrorBoundary retry oracle must run')
       t.true(retryOracleHits.window > 0, 'window ErrorBoundary retry oracle must run')
     }
-    t.deepEqual(unhandled, [], 'fuzzer must produce zero unhandledRejection events')
   },
 )
