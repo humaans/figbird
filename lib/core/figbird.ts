@@ -263,7 +263,7 @@ export class Figbird<
    *   refetches of one query. First event refetches immediately; further events within
    *   the window coalesce into one guaranteed trailing refetch. Default 2000; 0 disables.
    * @param retry Failed fetches to retry before exposing the error. Defaults to 3;
-   *   `false` disables automatic retry.
+   *   `false` disables automatic retry and `Infinity` retries while the query is in use.
    * @param retryDelay Fixed or computed delay before each retry. Defaults to exponential
    *   backoff (1s, 2s, 4s, capped at 30s).
    * @param reconnectJitter Random delay before a reconnect sweep, which staggers visible

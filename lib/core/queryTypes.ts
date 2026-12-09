@@ -272,7 +272,8 @@ interface BaseQueryConfig<TItem = unknown, TQuery = unknown> {
 
   /**
    * Failed fetches to retry before exposing the error. Inherits the Figbird
-   * instance setting when omitted. `false` disables retries for this query.
+   * instance setting when omitted. `false` disables retries for this query and
+   * `Infinity` retries while it is in use.
    */
   retry?: number | false
 
