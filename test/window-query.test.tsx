@@ -682,7 +682,7 @@ test('window query: cursor strategy walks short pages and rebuilds invalid check
   read.unsubscribe()
 })
 
-test('window query: cursor pages survive value patches to page zero', async t => {
+test('window query: cursor pages rebuild after a realtime event past page zero', async t => {
   const rows = makeRows(8)
   const app = createCursorWindowApp(rows)
   const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
@@ -706,24 +706,24 @@ test('window query: cursor pages survive value patches to page zero', async t =>
       )
     })
 
-  // A value-only patch refetches page zero but keeps the cursor chain behind it.
+  // Only page zero hears realtime events. A value-only patch to a later row leaves page
+  // zero unchanged, so its refetch alone has to rebuild the chain behind it.
   app.calls.length = 0
-  const patched = { ...rows[0]!, title: 'Patched' }
-  app.replaceRows([patched, ...rows.slice(1)])
-  const afterPatch = settled(data => data.get(0)?.title === 'Patched')
+  const patched = { ...rows[5]!, title: 'Patched' }
+  app.replaceRows([...rows.slice(0, 5), patched, ...rows.slice(6)])
+  const afterPatch = settled(data => data.get(5)?.title === 'Patched')
   app.emit('patched', patched)
   await afterPatch
   t.deepEqual(
     app.calls.map(call => call.after),
-    [null],
+    [null, 'cursor:2', 'cursor:4'],
   )
-  t.is(ref.getSnapshot(range).data.get(5)?.id, 6)
 
   // A membership change walks the chain again past page zero, refetching pages
   // whose cursors repeat instead of serving their cached, shifted rows.
   app.calls.length = 0
   const created = { id: 99, ownerId: 1, rank: 0, title: 'Inserted' }
-  app.replaceRows([created, patched, ...rows.slice(1)])
+  app.replaceRows([created, ...rows.slice(0, 5), patched, ...rows.slice(6)])
   const afterCreate = settled(data => data.get(0)?.id === 99)
   app.emit('created', created)
   await afterCreate
@@ -732,6 +732,113 @@ test('window query: cursor pages survive value patches to page zero', async t =>
     [null, 'cursor:2', 'cursor:4'],
   )
   t.is(ref.getSnapshot(range).data.get(5)?.id, 5)
+  read.unsubscribe()
+})
+
+test('window query: a cursor window without a total drops a row removed past page zero', async t => {
+  const rows = makeRows(8)
+  const app = createCursorWindowApp(rows, { omitTotal: true })
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const range = { start: 3, end: 6 }
+  const read = readSettledWindow(ref, range)
+  await read.promise
+  t.deepEqual(
+    [3, 4, 5].map(index => ref.getSnapshot(range).data.get(index)?.id),
+    [4, 5, 6],
+  )
+
+  // Page zero comes back identical and there is no total to notice the removal with.
+  const removed = rows[4]!
+  app.replaceRows(rows.filter(row => row !== removed))
+  const rebuilt = new Promise<void>(resolve => {
+    const unsubscribe = ref.subscribe(
+      state => {
+        if (state.status === 'success' && !state.isFetching && state.data.get(4)?.id === 6) {
+          unsubscribe()
+          resolve()
+        }
+      },
+      { range },
+    )
+  })
+  app.emit('removed', removed)
+  await rebuilt
+  t.deepEqual(
+    [3, 4, 5].map(index => ref.getSnapshot(range).data.get(index)?.id),
+    [4, 6, 7],
+  )
+  read.unsubscribe()
+})
+
+test('window query: refetch() of a cursor window fetches each loaded page once', async t => {
+  const app = createCursorWindowApp(makeRows(8))
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const range = { start: 5, end: 6 }
+  const read = readSettledWindow(ref, range)
+  await read.promise
+
+  app.calls.length = 0
+  ref.refetch()
+  t.true(ref.getSnapshot(range).isFetching)
+  await new Promise<void>(resolve => {
+    const unsubscribe = ref.subscribe(
+      state => {
+        if (state.status === 'success' && !state.isFetching) {
+          unsubscribe()
+          resolve()
+        }
+      },
+      { range },
+    )
+  })
+  t.deepEqual(
+    app.calls.map(call => call.after),
+    [null, 'cursor:2', 'cursor:4'],
+  )
+  read.unsubscribe()
+})
+
+test('window query: a failed page-zero refetch shows on a cursor range past page zero', async t => {
+  const rows = makeRows(8)
+  const app = createCursorWindowApp(rows)
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const range = { start: 5, end: 6 }
+  const read = readSettledWindow(ref, range)
+  await read.promise
+
+  // The range's own pages are untouched, but nothing behind a failed page zero can be
+  // trusted to be current, and the caller needs the error to offer a retry.
+  const failure = new Error('page zero is down')
+  app.failAt(0, failure)
+  const failed = new Promise<void>(resolve => {
+    const unsubscribe = ref.subscribe(
+      state => {
+        if (state.error) {
+          unsubscribe()
+          resolve()
+        }
+      },
+      { range },
+    )
+  })
+  app.emit('patched', { ...rows[5]!, title: 'Patched' })
+  await failed
+  const state = ref.getSnapshot(range)
+  t.is(state.status, 'success')
+  t.is(state.error, failure)
+  t.is(state.data.get(5)?.id, 6)
   read.unsubscribe()
 })
 
@@ -1108,6 +1215,7 @@ test('window query pagers: planSync and pageSucceeded are pure unidirectional pl
       ids: [1, 2, 3, 4],
       continuation: { kind: 'offset', offset: 4 },
       total: 20,
+      revision: 1,
     },
     makeView([
       { start: 0, status: 'success', rowCount: 4 },
@@ -1127,6 +1235,7 @@ test('window query pagers: planSync and pageSucceeded are pure unidirectional pl
       ids: [1, 2, 3],
       continuation: { kind: 'cursor', cursor: 'c3' },
       total: 8,
+      revision: 1,
     },
     makeView([{ start: 0, status: 'success', rowCount: 3 }]),
   )
@@ -1144,6 +1253,7 @@ test('window query pagers: planSync and pageSucceeded are pure unidirectional pl
       ids: [99, 1, 2],
       continuation: { kind: 'cursor', cursor: 'c2' },
       total: 9,
+      revision: 2,
     },
     makeView(
       [
@@ -1163,6 +1273,7 @@ test('window query pagers: planSync and pageSucceeded are pure unidirectional pl
       ids: [],
       continuation: { kind: 'cursor', cursor: 'stuck' },
       total: undefined,
+      revision: 1,
     },
     makeView([{ start: 0, status: 'success', rowCount: 3 }], 9),
   )
@@ -2252,6 +2363,7 @@ test('CursorChain: observing a terminal page with nothing after it does not bump
       ids: [1, 2],
       continuation: { kind: 'cursor', cursor: 'cursor:2' },
       total: undefined,
+      revision: 1,
     },
     [0],
   )
@@ -2265,6 +2377,7 @@ test('CursorChain: observing a terminal page with nothing after it does not bump
       ids: [3],
       continuation: { kind: 'done' },
       total: undefined,
+      revision: 1,
     },
     [0, 2],
   )
@@ -2279,6 +2392,7 @@ test('CursorChain: observing a terminal page with nothing after it does not bump
       ids: [3, 4],
       continuation: { kind: 'cursor', cursor: 'cursor:4' },
       total: undefined,
+      revision: 1,
     },
     [0, 2],
   )
@@ -2290,6 +2404,7 @@ test('CursorChain: observing a terminal page with nothing after it does not bump
       ids: [3],
       continuation: { kind: 'done' },
       total: undefined,
+      revision: 1,
     },
     [0, 2, 4],
   )

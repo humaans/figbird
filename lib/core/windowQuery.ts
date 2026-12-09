@@ -313,6 +313,14 @@ export class WindowQueryRef<
       const page = this.#pages.get(start)
       if (page && (page.slot.isPending || page.ref.getSnapshot().isFetching)) isFetching = true
     }
+    const sentinel =
+      this.#pager.sentinelStart === undefined
+        ? undefined
+        : this.#pages.get(this.#pager.sentinelStart)
+    if (sentinel && !sentinel.slot.isPending) {
+      const state = sentinel.ref.getSnapshot()
+      if (state.status === 'success') backgroundError ??= state.error
+    }
 
     let state: WindowQueryState<T>
     if (coldError) {
@@ -347,8 +355,13 @@ export class WindowQueryRef<
   refetch(): void {
     this.#lifetime.clearFailedReadRetry()
     this.#lifetime.clearUnthrownFailure()
+    const sentinel = this.#pager.sentinelStart
     for (const page of this.#pages.values()) {
       if (page.slot.phase === 'awaiting-stale-flight') continue
+      const failed = page.failure !== undefined || page.ref.getSnapshot().status === 'error'
+      // A chain rebuilds every page after its sentinel once the sentinel's refetch
+      // lands, so only that and the pages showing an error are fetched here.
+      if (sentinel !== undefined && page.start !== sentinel && !failed) continue
       if (page.failure) {
         page.failure = undefined
         page.slot.markRevalidating(page.ref.rootFetchedRevision())
@@ -650,6 +663,7 @@ export class WindowQueryRef<
           ids: state.data.map(item => this.#host.adapter.getId(item)),
           continuation: metadata.continuation,
           total: metadata.total,
+          revision: page.ref.rootFetchedRevision(),
         },
         this.#pagerView,
       )

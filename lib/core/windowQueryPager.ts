@@ -22,6 +22,8 @@ export interface PagerPageSuccess {
   ids: ReadonlyArray<string | number | undefined>
   continuation: PageContinuation
   total: number | undefined
+  /** Store revision of the fetch that produced this page; a new one means it was refetched. */
+  revision: number
 }
 
 /** Read-only view of the pages and total owned by `WindowQueryRef`. */
@@ -60,6 +62,11 @@ export interface WindowPagerConfig {
 
 export interface WindowPager {
   readonly chainGeneration?: number
+  /**
+   * The page every other page's freshness hangs off, when there is one. A cursor chain
+   * learns of changes only through page zero, so its failed refetch is every range's.
+   */
+  readonly sentinelStart?: number
   targetStarts(range: PagerRange, preloadPages: number, total: number | undefined): number[]
   requiredStarts(range: PagerRange, view: PagerView): number[]
   fetchingStarts(range: PagerRange, preloadPages: number, view: PagerView): number[]
@@ -211,6 +218,7 @@ export class CursorChain {
   #terminalIndex: number | undefined
   #serverTotal: number | undefined
   #rootChain: RootChainSignature | undefined
+  #rootRevision: number | undefined
 
   constructor(cursorStability: 'ordering' | undefined) {
     this.#cursorStability = cursorStability
@@ -286,10 +294,16 @@ export class CursorChain {
         total: page.total,
         ...(this.#cursorStability === 'ordering' ? {} : { ids: page.ids }),
       }
-      if (this.#rootChain !== undefined && !sameValue(this.#rootChain, chain)) {
+      // Later pages take no realtime events of their own: page zero refetches on every
+      // event, so a new fetch of it is the only sign that rows past it may have changed.
+      if (
+        this.#rootChain !== undefined &&
+        (page.revision !== this.#rootRevision || !sameValue(this.#rootChain, chain))
+      ) {
         resetAfter(0)
       }
       this.#rootChain = chain
+      this.#rootRevision = page.revision
     }
     if (page.total !== undefined) {
       this.#serverTotal = page.total
@@ -358,6 +372,7 @@ export class CursorChain {
     this.#terminalIndex = undefined
     this.#serverTotal = undefined
     this.#rootChain = undefined
+    this.#rootRevision = undefined
   }
 }
 
@@ -373,6 +388,8 @@ export class CursorWindowPager implements WindowPager {
   get chainGeneration(): number {
     return this.#chain.generation
   }
+
+  readonly sentinelStart = 0
 
   targetStarts(range: PagerRange, preloadPages: number, total: number | undefined): number[] {
     return targetStarts(range, preloadPages, this.#config.pageSize, total)
