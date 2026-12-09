@@ -251,6 +251,7 @@ export class RelationalQueryRef<
       rootService: ast.service,
       query: (desc, config) => this.#query(desc, config),
       staleTime: () => this.#staleTime,
+      holdsRetry: () => this.#lifetime.inUse,
       graph: (path, role) => this.#graph(path, role),
       onChange: () => this.#notifyListeners(),
     })
@@ -369,6 +370,8 @@ export class RelationalQueryRef<
       source?: 'subscriber' | 'prepare' | 'prefetch'
       /** @internal Fetch revision checkpoint from a composite render-read claim. */
       fetchedAfter?: number | undefined
+      /** @internal Whether this owner is still in use; see `QueryExecutionOptions.holdsRetry`. */
+      holdsRetry?: (() => boolean) | undefined
     },
   ): () => void {
     const freshness = this.#lifetime.retain(fn, options)
@@ -717,6 +720,7 @@ export class RelationalQueryRef<
               : 'merge-or-reconcile',
         staleTime: this.#staleTime,
         ...(rootGraph ? { graph: rootGraph } : {}),
+        holdsRetry: () => this.#lifetime.inUse,
         makePageRef: (pageIndex, after) =>
           this.#query(
             sequential
@@ -762,6 +766,7 @@ export class RelationalQueryRef<
       onChange,
       staleTime: this.#staleTime,
       ...(rootGraph ? { graph: rootGraph } : {}),
+      holdsRetry: () => this.#lifetime.inUse,
     })
     this.#scheduleGraphRunCompletion(this.getSnapshot())
   }

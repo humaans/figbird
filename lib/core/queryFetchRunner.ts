@@ -94,7 +94,8 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   getExecution(queryId: string): FetchExecution | undefined
   getQuery(queryId: string): Query<unknown, TMeta, unknown> | undefined
   getService(serviceName: string): ServiceState<TMeta> | undefined
-  hasRetryOwner(queryId: string): boolean
+  /** Someone still uses the query; an `unbounded` (`retry: Infinity`) chain asks for one still in use. */
+  hasRetryOwner(queryId: string, unbounded: boolean): boolean
   causeContext(kind: TraceCause['kind']): { causes?: TraceCause[] }
   readLocal(query: Query<unknown, TMeta, unknown>): QueryResponse<unknown, TMeta | undefined> | null
   markFetching(queryId: string): void
@@ -191,7 +192,7 @@ export class QueryFetchRunner<
         if (
           !query ||
           this.#host.getExecution(queryId) !== execution ||
-          !this.#host.hasRetryOwner(queryId) ||
+          !this.#host.hasRetryOwner(queryId, this.#retryLimit(query) === Infinity) ||
           !this.#shouldRetry(query, retryAttempt, outcome.error)
         ) {
           if (query && this.#host.getExecution(queryId) === execution) {
@@ -214,7 +215,7 @@ export class QueryFetchRunner<
         })
 
         if (this.#host.getExecution(queryId) !== execution) return
-        if (!this.#host.hasRetryOwner(queryId)) {
+        if (!this.#host.hasRetryOwner(queryId, this.#retryLimit(query) === Infinity)) {
           this.#host.markFailed(queryId, outcome.error)
           return
         }
@@ -352,8 +353,12 @@ export class QueryFetchRunner<
     }
   }
 
+  #retryLimit(query: Query<unknown, TMeta, unknown>): number | false {
+    return normalizeRetry(query.config.retry ?? this.#retry)
+  }
+
   #shouldRetry(query: Query<unknown, TMeta, unknown>, retryAttempt: number, error: Error): boolean {
-    const retry = normalizeRetry(query.config.retry ?? this.#retry)
+    const retry = this.#retryLimit(query)
     return (
       retry !== false &&
       retryAttempt < retry &&

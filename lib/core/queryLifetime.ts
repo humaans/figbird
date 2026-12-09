@@ -28,7 +28,11 @@ interface FailedReadRetry<T> {
  * retry arming for composite queries (`RelationalQueryRef`, `CustomQueryRef`, and
  * `WindowQueryRef`). Single-read refs key on `'root'`; window refs key on range keys.
  */
-export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRead> {
+export class QueryLifetime<
+  TListener,
+  TOwner extends { staleTime: number; holdsRetry?: (() => boolean) | undefined },
+  TRead,
+> {
   readonly #renderRead: RenderRead
   readonly #boundaryFailures: BoundaryFailures
   #owners = new Map<TListener, TOwner>()
@@ -68,6 +72,18 @@ export class QueryLifetime<TListener, TOwner extends { staleTime: number }, TRea
   /** A render read the query recently and may still commit. */
   get leased(): boolean {
     return this.#renderRead.active
+  }
+
+  /**
+   * An owner still in use holds the query, or a render read it within its lease and may
+   * still commit. Past the lease an unowned read may belong to a render React threw away.
+   * An owner that is itself a composite query (a window's page) is in use while it is.
+   */
+  get inUse(): boolean {
+    for (const owner of this.#owners.values()) {
+      if (owner.holdsRetry?.() ?? true) return true
+    }
+    return this.leased
   }
 
   /** Nothing holds the query, so cache pressure may evict it. */

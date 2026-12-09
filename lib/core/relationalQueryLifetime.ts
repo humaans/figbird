@@ -4,7 +4,7 @@ import { QueryLifetime } from './queryLifetime.js'
 import { isWithinStaleTime, validateStaleTime } from './staleTime.js'
 
 type QueryLease =
-  | { source: 'subscriber'; staleTime: number }
+  | { source: 'subscriber'; staleTime: number; holdsRetry?: () => boolean }
   | { source: 'prefetch'; staleTime: number; adoptableUntil: number | null }
   | { source: 'prepare'; staleTime: number; preparationGeneration: number }
 
@@ -47,7 +47,11 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
 
   retain(
     listener: TListener,
-    options?: { source?: QueryLease['source']; staleTime?: number | undefined },
+    options?: {
+      source?: QueryLease['source']
+      staleTime?: number | undefined
+      holdsRetry?: (() => boolean) | undefined
+    },
   ): FreshnessDecision {
     const source = options?.source ?? 'subscriber'
     const staleTime =
@@ -59,7 +63,11 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
         ? { source, staleTime, preparationGeneration: ++this.#nextPreparationGeneration }
         : source === 'prefetch'
           ? { source, staleTime, adoptableUntil: this.#clock.now() + staleTime }
-          : { source, staleTime }
+          : {
+              source,
+              staleTime,
+              ...(options?.holdsRetry ? { holdsRetry: options.holdsRetry } : {}),
+            }
     const adoptsPreparation = source === 'subscriber' && this.#claimPreparedAdoption()
     const adoptsPrefetch = source === 'prepare' && this.#claimPrefetch()
     this.acquire(listener, lease)

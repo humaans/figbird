@@ -50,6 +50,11 @@ export interface QueryExecutionOptions {
   /** @internal A result committed after this fetch revision is fresh whatever its staleTime. */
   fetchedAfter?: number | undefined
   graph?: QueryGraphRef | undefined
+  /**
+   * @internal Whether this listener still keeps a `retry: Infinity` chain going. A finite
+   * chain ends on its own; an unbounded one stops once no listener is still in use.
+   */
+  holdsRetry?: (() => boolean) | undefined
 }
 
 /**

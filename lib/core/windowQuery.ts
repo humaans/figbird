@@ -604,6 +604,7 @@ export class WindowQueryRef<
     this.#pages.set(start, page)
     page.unsubscribe = ref.subscribe(() => this.#pageChanged(start, page), {
       staleTime,
+      holdsRetry: () => this.#lifetime.inUse,
     })
     if (mustRevalidate && !ref.rootHasRequestInFlight()) {
       // ref.subscribe() already starts an SWR fetch when staleTime expired; only call
@@ -765,6 +766,7 @@ export class WindowQueryRef<
       const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start, page), {
         staleTime,
         ...(fetchedAfter === undefined ? {} : { fetchedAfter }),
+        holdsRetry: () => this.#lifetime.inUse,
       })
       page.unsubscribe()
       page.unsubscribe = unsubscribe

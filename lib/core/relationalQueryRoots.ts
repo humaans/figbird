@@ -2,7 +2,12 @@ import type { PageCursor } from '../adapters/adapter.js'
 import type { PageContinuation } from '../adapters/queryPage.js'
 import { PageChainSlot } from './pageChain.js'
 import type { QueryRef } from './queryRef.js'
-import type { ProcessedCacheEvent, QueryGraphRef, QueryState } from './queryTypes.js'
+import type {
+  ProcessedCacheEvent,
+  QueryExecutionOptions,
+  QueryGraphRef,
+  QueryState,
+} from './queryTypes.js'
 
 /** The relational engine's adapter-neutral view of its root rows. */
 export interface RootSnapshot {
@@ -91,16 +96,12 @@ export function subscribeAndSeed<TMeta extends Record<string, unknown>>(
   queryRef: RootQueryRef<TMeta>,
   onSuccess: (data: unknown[]) => void,
   onChange: () => void,
-  staleTime = 0,
-  graph?: QueryGraphRef,
+  options: QueryExecutionOptions,
 ): () => void {
-  const unsub = queryRef.subscribe(
-    state => {
-      if (state.status === 'success') onSuccess(queryRef.getRows())
-      onChange()
-    },
-    { staleTime, graph },
-  )
+  const unsub = queryRef.subscribe(state => {
+    if (state.status === 'success') onSuccess(queryRef.getRows())
+    onChange()
+  }, options)
   const initial = queryRef.getSnapshot()
   if (initial?.status === 'success') onSuccess(queryRef.getRows())
   return unsub
@@ -117,15 +118,17 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
     onChange,
     staleTime = 0,
     graph,
+    holdsRetry,
   }: {
     queryRef: RootQueryRef<TMeta>
     onRows: (rows: unknown[]) => void
     onChange: () => void
     staleTime?: number
     graph?: QueryGraphRef
+    holdsRetry: () => boolean
   }) {
     this.#queryRef = queryRef
-    this.#unsub = subscribeAndSeed(queryRef, onRows, onChange, staleTime, graph)
+    this.#unsub = subscribeAndSeed(queryRef, onRows, onChange, { staleTime, graph, holdsRetry })
   }
 
   snapshot(): RootSnapshot {
@@ -221,6 +224,7 @@ export class PagedQueryRoot<
   #lastAllPagesData: unknown[] = []
   #reconcile: SequentialReconcileState = { phase: 'idle' }
   #lastPagination: RelationalPaginationState | null = null
+  #holdsRetry: () => boolean
   #cursorEventUnsub: (() => void) | null = null
   #cursorInvalidationUnsub: (() => void) | null = null
   #cursorReconnectUnsub: (() => void) | null = null
@@ -236,6 +240,7 @@ export class PagedQueryRoot<
     realtime,
     staleTime = 0,
     graph,
+    holdsRetry,
   }: {
     pageSize: number
     includeTotal: boolean
@@ -252,6 +257,7 @@ export class PagedQueryRoot<
     realtime: InspectedPagination['realtime']
     staleTime?: number
     graph?: QueryGraphRef
+    holdsRetry: () => boolean
   }) {
     this.#pageSize = pageSize
     this.#includeTotal = includeTotal
@@ -261,6 +267,7 @@ export class PagedQueryRoot<
     this.#onRows = onRows
     this.#onChange = onChange
     this.#staleTime = staleTime
+    this.#holdsRetry = holdsRetry
     this.#setupPage(0, undefined, undefined, graph)
     if (cursorRealtime) {
       this.#cursorReconnectUnsub = this.#pages[0]?.ref.registerReconnectReconciliation() ?? null
@@ -343,6 +350,7 @@ export class PagedQueryRoot<
       {
         staleTime: needsRevalidation ? 0 : this.#staleTime,
         graph,
+        holdsRetry: this.#holdsRetry,
       },
     )
     this.#onPageState(page, queryRef.getSnapshot())

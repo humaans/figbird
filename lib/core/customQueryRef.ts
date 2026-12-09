@@ -316,6 +316,15 @@ export class CustomQueryRef<T> {
     void this.#attempt(0, reason)
   }
 
+  /**
+   * Someone still waits on a retry: an owner, or a suspended render. A `retry: Infinity`
+   * chain needs that render within its lease, since past it the render may be gone.
+   */
+  #holdsRetry(): boolean {
+    if (this.#lifetime.owned) return true
+    return this.#lifetime.awaited && (this.#retry !== Infinity || this.#lifetime.leased)
+  }
+
   async #attempt(attempt: number, reason: FetchReason): Promise<void> {
     const startedAt = this.#host.clock.now()
     const fetchId = this.#nextFetchId++
@@ -330,14 +339,14 @@ export class CustomQueryRef<T> {
         this.#retry !== false &&
         attempt < this.#retry &&
         this.#host.isRetryable(error) &&
-        (this.#lifetime.owned || this.#lifetime.awaited)
+        this.#holdsRetry()
       ) {
         const next = attempt + 1
         const delay = computeRetryDelay(this.#host.retryDelay, next, error)
         this.#retryTimer = this.#host.clock.setTimeout(() => {
           this.#retryTimer = null
           if (this.#disposed) return
-          if (!this.#lifetime.owned && !this.#lifetime.awaited) {
+          if (!this.#holdsRetry()) {
             if (this.#refetchRequested) {
               this.#refetchRequested = false
               this.#invalidated = false
