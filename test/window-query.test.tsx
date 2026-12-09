@@ -774,6 +774,52 @@ test('window query: a cursor window without a total drops a row removed past pag
   read.unsubscribe()
 })
 
+test('window query: a cursor window without a total forgets its found length after an event', async t => {
+  const rows = makeRows(8)
+  const app = createCursorWindowApp(rows, { omitTotal: true })
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 6,
+  })
+  // Walk to the end once so the window learns the list's length, then look at the top.
+  const tail = readSettledWindow(ref, { start: 6, end: 9 })
+  await tail.promise
+  tail.unsubscribe()
+  const range = { start: 0, end: 3 }
+  const read = readSettledWindow(ref, range)
+  t.is((await read.promise).total, 8)
+
+  // A row lands past the old end. Page zero comes back identical and the end is not in
+  // view, so the length is unknown again: keeping 8 would hide the new row for good.
+  app.calls.length = 0
+  const created = { id: 99, ownerId: 1, rank: 99, title: 'Appended' }
+  app.replaceRows([...rows, created])
+  const refetched = new Promise<void>(resolve => {
+    const unsubscribe = ref.subscribe(
+      state => {
+        if (app.calls.length > 0 && state.status === 'success' && !state.isFetching) {
+          unsubscribe()
+          resolve()
+        }
+      },
+      { range },
+    )
+  })
+  app.emit('created', created)
+  await refetched
+  t.is(ref.getSnapshot(range).total, undefined)
+  read.unsubscribe()
+
+  // Walking to the end again finds the new length and the new row.
+  const tailRange = { start: 6, end: 9 }
+  const again = readSettledWindow(ref, tailRange)
+  const state = await again.promise
+  t.is(state.total, 9)
+  t.is(state.data.get(8)?.id, 99)
+  again.unsubscribe()
+})
+
 test('window query: refetch() of a cursor window fetches each loaded page once', async t => {
   const app = createCursorWindowApp(makeRows(8))
   const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
