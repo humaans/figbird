@@ -636,8 +636,9 @@ export class WindowQueryRef<
     }
     if (action.kind === 'revalidation-failed') {
       // Both chain-rebuild revalidations and protocol-error retries cannot trust
-      // stale cached rows when the refetch fails; surface the failure directly.
-      if (state.status === 'success') page.failure = action.error
+      // stale cached rows when the refetch fails; surface the failure directly, even
+      // while a relation is still loading, since the slot is no longer pending.
+      page.failure = action.error
     } else if (action.kind === 'ready' && state.status === 'success') {
       const metadata = page.ref.rootMetadata()
       page.failure = undefined

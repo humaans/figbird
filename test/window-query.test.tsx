@@ -1732,6 +1732,65 @@ test('window query: cursor chain rebuild revalidates a warm root page whose rela
   read.unsubscribe()
 })
 
+test('window query: failed revalidation of a warm root page whose relation is still cold surfaces the error', async t => {
+  const rows = makeRows(12).map(row => ({ ...row, ownerId: row.id }))
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+
+  const query = app.figbird.q.items.orderBy('rank', 'asc').related('owner')
+  app.setPageLimit(2)
+  const ref = app.figbird.window(query, { pageSize: 3, preloadPages: 0, maxPages: 4 })
+  const read = readSettledWindow(ref, { start: 0, end: 4 })
+  await read.promise
+
+  // Warm cursor:1's root rows in the store without loading their owner.
+  app.replaceRows(rows.map(row => (row.id === 2 ? { ...row, ownerId: 50 } : row)))
+  app.setPageLimit(1)
+  const warmCursor1 = app.figbird.queryDesc(
+    {
+      serviceName: 'items',
+      method: 'find',
+      params: { query: { $sort: { rank: 1 } } },
+      page: { limit: 3, after: 'cursor:1', includeTotal: false },
+    },
+    {
+      realtime: 'disabled',
+      fetchPolicy: 'swr',
+      gcOnUnsubscribe: true,
+      server: true,
+    } as QueryConfig<Item[], unknown> & QueryLifecycleConfig,
+  )
+  t.teardown(warmCursor1.subscribe(() => {}, { staleTime: Infinity }))
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Rebuild the chain so the rebuilt page reads warm root rows, and fail their
+  // revalidation while the relation is still loading.
+  const releaseOwners = app.holdOwners()
+  app.failAt(1, new Error('revalidation failed'))
+  const shifted = [{ id: 99, rank: 0, title: 'New top', ownerId: 99 }, ...rows]
+  app.replaceRows(shifted)
+  app.emit('created', shifted[0]!)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  releaseOwners()
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  const failed = ref.getSnapshot({ start: 0, end: 2 })
+  t.is(failed.status, 'error')
+  t.is(failed.error?.message, 'revalidation failed')
+  t.is(failed.data.get(1), undefined, 'the pre-rebuild row at cursor:1 must not be served')
+
+  app.failAt(null, null)
+  ref.refetch()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const recovered = ref.getSnapshot({ start: 0, end: 2 })
+  t.is(recovered.status, 'success')
+  t.deepEqual(
+    [0, 1].map(index => recovered.data.get(index)?.id),
+    [99, 1],
+  )
+  read.unsubscribe()
+})
+
 test('page chain slot transitions awaiting-stale-flight -> revalidating -> fresh', t => {
   const slot = new PageChainSlot({ inFlightBeforeAttach: true })
   t.is(slot.phase, 'awaiting-stale-flight')
