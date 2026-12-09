@@ -1,5 +1,36 @@
 # Figbird Changelog
 
+## 0.26.0
+
+### Behaviour changes
+
+- **`retry: Infinity` retries for as long as the query is in use.** It keeps retrying while a
+  component is mounted on the query or it is held by `prepare()` or `prefetch()`. A Suspense
+  render that has not committed gets up to 5 minutes, then its ErrorBoundary sees the error.
+  Before, `find`/`get`, relational and window queries treated `Infinity` as no retries.
+- **A `retryDelay` function that returns `NaN` or `Infinity` falls back to the default
+  backoff** (1s, 2s, 4s, capped at 30s) instead of retrying immediately.
+- **Cursor `useWindowQuery` refetches its loaded pages on every realtime event** for the
+  service, one after another, showing the previous rows until the new ones arrive. See the
+  first fix below for why. Offset windows are unchanged.
+- **A failed first-page refetch shows as `error` on every range of a cursor
+  `useWindowQuery`,** with `status` still `'success'`. Before, a range past the first page
+  reported `error: null` while its rows and `total` could be out of date.
+- **On a cursor service that returns no total, `useWindowQuery`'s `total` goes back to
+  `undefined` after a realtime event** until the end of the list is loaded again, because
+  the length may have changed. Services that return a total are unaffected.
+
+### Fixes & improvements
+
+- **Cursor `useWindowQuery` now shows realtime changes past the first page.** A patch, insert
+  or removal that left the first page looking the same was never picked up, and the window
+  kept showing the old rows until `refetch()`.
+- **Cursor `.paginate()` and `useWindowQuery` after a rebuild:** they no longer show rows from
+  a cached page or a late response that belongs to the list as it was before the rebuild, and
+  a page whose revalidation fails reports the error instead of showing its old rows.
+- **DevTools:** custom service queries now show their fetch history and the details of failed
+  reads.
+
 ## 0.25.0
 
 ### New features
