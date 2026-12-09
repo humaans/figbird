@@ -10,7 +10,10 @@ This cuts the next extension version, runs the tests, builds both browsers, subm
 private-store review, signs Firefox with Mozilla, and publishes both archives in a GitHub release.
 Everything runs on your machine. No GitHub Actions workflow or version-bump PR is involved.
 Chrome review can finish later; completion means the submission was accepted, not approved.
-Firefox remains unlisted, and Chrome remains private to the Humaans organization.
+Firefox must be signed before the release is published, so the command waits for Mozilla approval:
+usually minutes, but up to 3 days when Mozilla reviews the version by hand. Leave it running; the
+wait pauses while the Mac sleeps and continues when it wakes. Firefox remains unlisted, and Chrome
+remains private to the Humaans organization.
 
 The command builds in a separate worktree under `.devtools-release`. The version bump is committed
 on the release tag, leaving `master` unchanged. The next version is calculated from the highest
@@ -38,8 +41,11 @@ For Firefox, keep the Mozilla API credentials in macOS Keychain under account `h
 - Service `figbird-amo-jwt-issuer`: the AMO JWT issuer.
 - Service `figbird-amo-jwt-secret`: the AMO JWT secret.
 
-The existing Figbird add-on must belong to that Mozilla account. The command checks both browser
-credentials before cutting a version. Keep publisher ownership under organization accounts.
+The existing Figbird add-on must belong to that Mozilla account. Before cutting a version, the
+command checks that both stores accept the credentials and that Mozilla will take an upload. When
+Mozilla asks for new agreement terms to be accepted, the check prints its message; accept them at
+<https://addons.mozilla.org/en-US/developers/addon/api/key/> while signed in as that account.
+Keep publisher ownership under organization accounts.
 
 ## If a release stops
 
@@ -55,9 +61,9 @@ Firefox step from running, or vice versa. The GitHub release stays a draft until
 The command creates that release itself, so there is no workflow to wait for.
 
 Chrome checks whether that version is already submitted or published before uploading. Firefox
-reuses a version already submitted to Mozilla and waits for its signed XPI. Mozilla validation or
-approval can take more than 15 minutes; check the Developer Hub and rerun later. Rejected versions
-need attention in the relevant store dashboard. Never change the pending release's built files;
+reuses a version already submitted to Mozilla and waits for its signed XPI, so a rerun after an
+interruption keeps waiting where it left off. Review status is under the add-on's versions in the
+Mozilla Developer Hub. Rejected versions need attention in the relevant store dashboard. Never change the pending release's built files;
 finish or resolve it before cutting a new version.
 
 Do not delete `.devtools-release` during a pending release. If the process was killed and left a
