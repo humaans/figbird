@@ -41,11 +41,10 @@ export function buildCursorPageDescriptor(
   }
 }
 
-export type PageSlotPhase = 'awaiting-stale-flight' | 'revalidating' | 'failed' | 'fresh'
+export type PageSlotPhase = 'revalidating' | 'failed' | 'fresh'
 
 export type PageSlotAction =
   | { kind: 'ignore' }
-  | { kind: 'refetch' }
   | { kind: 'revalidation-failed'; error: Error }
   | { kind: 'ready' }
 
@@ -55,56 +54,31 @@ export interface PageSlotSnapshot {
 }
 
 /**
- * Freshness guard for a page attached to a cursor or offset chain.
- *
- * Shared by `PagedQueryRoot` (`.paginate()`) and `WindowQueryRef` (`useWindowQuery()`)
- * so both handle stale cache hits and stale in-flight responses from before a chain
- * reset through one finite state machine. A reset replaces or drops a page's slot, so a
- * slot only ever observes its own chain:
- * - `awaiting-stale-flight`: an in-flight request predating this chain must settle
- *   first; ignore its response, then trigger `refetch()` and enter `revalidating`.
- * - `revalidating`: hide stale cached rows until this chain's refetch settles; if that
- *   refetch fails, enter `failed` and surface `revalidation-failed` instead of trusting
- *   stale cached rows.
- * - `failed`: revalidation failed; keep ignoring stale cached rows until a newer fetch
- *   starts or commits. The slot is no longer `isPending` here, so on
- *   `revalidation-failed` the caller must drop the page or mark it failed itself.
- * - `fresh`: responses belong to this chain.
+ * Guard for a window page that is refetched after it failed. The page's query may
+ * still hold the rows the failure rejected, so they stay hidden until a newer
+ * response settles:
+ * - `revalidating`: the refetch is out; if it fails, enter `failed` and report
+ *   `revalidation-failed` instead of falling back to the rejected rows.
+ * - `failed`: the refetch failed; keep the rows hidden until a newer fetch starts or
+ *   commits. The slot is no longer `isPending` here, so the caller marks the page
+ *   failed itself.
+ * - `fresh`: the page's rows are its query's.
  */
 export class PageChainSlot {
-  #phase: PageSlotPhase
+  #phase: PageSlotPhase = 'fresh'
   #sawFetch = false
   #baselineRevision: number | undefined
-
-  constructor({
-    inFlightBeforeAttach = false,
-    mustRevalidate = false,
-    baselineRevision,
-  }: {
-    inFlightBeforeAttach?: boolean
-    mustRevalidate?: boolean
-    baselineRevision?: number
-  } = {}) {
-    if (inFlightBeforeAttach) {
-      this.#phase = 'awaiting-stale-flight'
-    } else if (mustRevalidate) {
-      this.#phase = 'revalidating'
-      this.#baselineRevision = baselineRevision
-    } else {
-      this.#phase = 'fresh'
-    }
-  }
 
   get phase(): PageSlotPhase {
     return this.#phase
   }
 
-  /** True while cached rows or an in-flight request predate this chain. */
+  /** True while the page's rows wait on its refetch. */
   get isPending(): boolean {
-    return this.#phase === 'awaiting-stale-flight' || this.#phase === 'revalidating'
+    return this.#phase === 'revalidating'
   }
 
-  /** Transition a slot to revalidating (e.g. when refetching stale cached rows or protocol errors). */
+  /** Hide the page's rows until a fetch newer than `baselineRevision` settles. */
   markRevalidating(baselineRevision?: number): void {
     this.#phase = 'revalidating'
     this.#sawFetch = false
@@ -113,14 +87,6 @@ export class PageChainSlot {
 
   /** Observe the backing query's latest state against its current fetch revision. */
   observe(state: PageSlotSnapshot, options?: { currentRevision?: number }): PageSlotAction {
-    if (this.#phase === 'awaiting-stale-flight') {
-      if (state.isFetching) return { kind: 'ignore' }
-      this.#phase = 'revalidating'
-      this.#sawFetch = false
-      this.#baselineRevision = options?.currentRevision
-      return { kind: 'refetch' }
-    }
-
     if (this.#phase === 'failed') {
       if (state.isFetching) {
         this.#phase = 'revalidating'

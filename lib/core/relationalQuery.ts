@@ -14,7 +14,7 @@ import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChai
 import type { QueryAST } from './queryBuilder.js'
 import { planRootPagination, rootAllPages, rootServerReasons } from './queryClassification.js'
 import type { QueryRef } from './queryRef.js'
-import type { QueryLifecycleConfig } from './queryIdentity.js'
+import { queryIdentityKey, type QueryLifecycleConfig } from './queryIdentity.js'
 import type {
   MatchResult,
   ProcessedCacheEvent,
@@ -69,7 +69,6 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
   clock: Clock
   queryStore: RelationalFilterInvalidationStore & {
     isObservabilityActive(): boolean
-    hasRequestInFlight(queryId: string): boolean
     getFetchedRevision(queryId: string): number
     readonly fetchRevision: number
     readonly boundaryFailures: BoundaryFailures
@@ -319,18 +318,6 @@ export class RelationalQueryRef<
         total: undefined,
       }
     )
-  }
-
-  /** @internal Cached QueryStore id for the underlying single root query. */
-  rootQueryId(): string | undefined {
-    if (this.#ast.kind === 'paginate') return undefined
-    return this.#singleRootQueryRef().hash()
-  }
-
-  /** @internal True when the underlying single root query already has a request in flight. */
-  rootHasRequestInFlight(): boolean {
-    if (this.#ast.kind === 'paginate') return false
-    return this.#host.queryStore.hasRequestInFlight(this.#singleRootQueryRef().hash())
   }
 
   /** @internal The underlying single root query's own state, apart from its relations. */
@@ -721,7 +708,7 @@ export class RelationalQueryRef<
         staleTime: this.#staleTime,
         ...(rootGraph ? { graph: rootGraph } : {}),
         holdsRetry: () => this.#lifetime.inUse,
-        makePageRef: (pageIndex, after) =>
+        makePageRef: (pageIndex, after, chainRun) =>
           this.#query(
             sequential
               ? buildCursorPageDescriptor(
@@ -748,6 +735,9 @@ export class RelationalQueryRef<
               fetchPolicy: 'swr',
               ...(paginationPlan.server ? { server: true } : {}),
               ...matcherConfig,
+              // A follow-up cursor page belongs to the page-zero response its cursor
+              // descends from: another response starts another chain of queries.
+              ...(chainRun === undefined ? {} : { [queryIdentityKey]: `chain/${chainRun}` }),
             },
           ),
         onRows,

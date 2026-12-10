@@ -93,7 +93,7 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   lastUsed: number
   /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
-  /** Fetch-revision freshness guard for stale cache hits and stale in-flight requests. */
+  /** Hides the page's rows while it is refetched after a failure. */
   slot: PageChainSlot
 }
 
@@ -166,18 +166,9 @@ export class WindowQueryRef<
   #data: ReadonlyMap<number, T> = EMPTY_DATA
   #total: number | undefined
   // Set while a cursor chain rebuild replaces retired pages: their rows by index,
-  // shown until the rebuild settles. Pages the rebuild creates must not trust the
-  // query cache, which still holds rows fetched along the old chain.
+  // shown until the rebuild settles. The pages it creates are new queries of the new
+  // chain generation, so nothing fetched along the old chain reaches them.
   #retired: Map<number, T> | null = null
-  // Where the cursor chain last changed: pages after `start` whose root was fetched at or
-  // before `revision` (the store's fetch revision then) read the old chain and must be
-  // revalidated before the rebuilt chain trusts them.
-  #chainReset: { start: number; revision: number } | undefined
-  #lastChainGeneration = 0
-  // Root queries of retired pages that still had a request in flight. QueryStore stamps
-  // fetchedRevision at commit, so such a request lands with a revision newer than the
-  // reset even though it read the old chain; the next attach must revalidate it.
-  #retiredInFlight = new Set<string>()
   #snapshotCache = new Map<string, { version: number; state: WindowQueryState<T> }>()
   readonly #pagerView: PagerView
 
@@ -357,7 +348,6 @@ export class WindowQueryRef<
     this.#lifetime.clearUnthrownFailure()
     const sentinel = this.#pager.sentinelStart
     for (const page of this.#pages.values()) {
-      if (page.slot.phase === 'awaiting-stale-flight') continue
       const failed = page.failure !== undefined || page.ref.getSnapshot().status === 'error'
       // A chain rebuilds every page after its sentinel once the sentinel's refetch
       // lands, so only that and the pages showing an error are fetched here.
@@ -583,28 +573,7 @@ export class WindowQueryRef<
     )
     ref.setDisplayName(this.#name ? `${this.#name} [${start}]` : undefined)
     const staleTime = this.#effectiveStaleTime()
-    const rootQueryId = ref.rootQueryId()
-    // Read before subscribing: the root's cached rows are what the rebuilt chain can't
-    // trust, even while a cold relation still keeps the page's own snapshot loading.
-    const baselineRevision = ref.rootFetchedRevision()
-    const reset = this.#chainReset
-    const retiredInFlight = rootQueryId !== undefined && this.#retiredInFlight.delete(rootQueryId)
-    const cachedBeforeReset =
-      reset !== undefined &&
-      start > reset.start &&
-      baselineRevision > 0 &&
-      baselineRevision <= reset.revision
-    // A request a retirement left in flight read the old chain; wait for it to settle,
-    // ignore it, then refetch. Other in-flight requests are trusted, such as one this
-    // window started after the reset for a page it has since evicted.
-    const inFlightBeforeAttach = retiredInFlight && ref.rootHasRequestInFlight()
-    const mustRevalidate =
-      !inFlightBeforeAttach && (retiredInFlight || cachedBeforeReset) && baselineRevision > 0
-    const slot = new PageChainSlot({
-      inFlightBeforeAttach,
-      mustRevalidate,
-      baselineRevision,
-    })
+    const slot = new PageChainSlot()
     const page: WindowPage<T, S, TParams, TMeta, TQuery> = {
       start,
       ref,
@@ -619,11 +588,6 @@ export class WindowQueryRef<
       staleTime,
       holdsRetry: () => this.#lifetime.inUse,
     })
-    if (mustRevalidate && !ref.rootHasRequestInFlight()) {
-      // ref.subscribe() already starts an SWR fetch when staleTime expired; only call
-      // ref.refetch() when the cached page was still within staleTime.
-      ref.refetch()
-    }
     this.#pageChanged(start, page)
     if (this.#pagerEpoch !== epochBefore) return true
     const current = this.#pages.get(start)
@@ -639,19 +603,15 @@ export class WindowQueryRef<
     const page = this.#pages.get(start)
     if (!page || (expectedPage && page !== expectedPage)) return
     const state = page.ref.getSnapshot()
-    // Freshness is the root fetch's alone: a relation failing or loading says nothing
-    // about whether the page's rows belong to this chain.
+    // A retry settles with the root fetch alone: a relation failing or loading says
+    // nothing about whether the page's rows are the retried ones.
     const action = page.slot.observe(page.ref.rootState() ?? state, {
       currentRevision: page.ref.rootFetchedRevision(),
     })
-    if (action.kind === 'refetch') {
-      page.ref.refetch()
-      return
-    }
     if (action.kind === 'revalidation-failed') {
-      // Both chain-rebuild revalidations and protocol-error retries cannot trust
-      // stale cached rows when the refetch fails; surface the failure directly, even
-      // while a relation is still loading, since the slot is no longer pending.
+      // A retry that fails cannot fall back to the rows the first failure rejected;
+      // surface the failure directly, even while a relation is still loading, since
+      // the slot is no longer pending.
       page.failure = action.error
     } else if (action.kind === 'ready' && state.status === 'success') {
       const metadata = page.ref.rootMetadata()
@@ -667,16 +627,6 @@ export class WindowQueryRef<
         },
         this.#pagerView,
       )
-      const nextGeneration = this.#pager.chainGeneration ?? 0
-      if (nextGeneration !== this.#lastChainGeneration) {
-        this.#lastChainGeneration = nextGeneration
-        // An earlier reset further up still applies, so keep the lower start; the newer
-        // revision covers every page fetched before either reset.
-        this.#chainReset = {
-          start: Math.min(this.#chainReset?.start ?? start, start),
-          revision: this.#host.queryStore.fetchRevision,
-        }
-      }
       this.#applyPageSuccessEffect(start, effect)
     }
     this.#rebuildData()
@@ -714,8 +664,6 @@ export class WindowQueryRef<
     if (page && !page.failure && !page.slot.isPending && state?.status === 'success') {
       state.data.forEach((item, index) => retired.set(start + index, item))
     }
-    const inFlightQueryId = page?.ref.rootHasRequestInFlight() ? page.ref.rootQueryId() : undefined
-    if (inFlightQueryId !== undefined) this.#retiredInFlight.add(inFlightQueryId)
     this.#dropPage(start)
   }
 
@@ -920,9 +868,6 @@ export class WindowQueryRef<
     this.#pages.clear()
     this.#pager.reset()
     this.#retired = null
-    this.#chainReset = undefined
-    this.#lastChainGeneration = this.#pager.chainGeneration ?? 0
-    this.#retiredInFlight.clear()
     this.#data = EMPTY_DATA
     this.#total = undefined
     this.#snapshotCache.clear()

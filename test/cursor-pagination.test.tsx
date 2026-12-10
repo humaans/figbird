@@ -588,25 +588,16 @@ it('cursor paginate: an old in-flight page never leaks into a rebuilt prefix', a
     await new Promise(resolve => setTimeout(resolve, 20))
   })
 
-  const releaseFreshPage = cursorApp.holdNextCursor('cursor:3')
+  // The rebuilt prefix asks for its own second page without waiting for the old request.
+  t.is($('.items')?.getAttribute('data-ids'), '99,1,2,3,4,5')
+  t.is(cursorApp.calls.filter(call => call.query.$after === 'cursor:3').length, 2)
+
   await flush(async () => {
     releaseOldPage()
     await new Promise(resolve => setTimeout(resolve, 20))
   })
 
-  t.is($('.items')?.getAttribute('data-ids'), '1,2,3')
-  t.is(
-    cursorApp.calls.filter(call => call.query.$after === 'cursor:3').length,
-    2,
-    'the fresh page request started without publishing the old response',
-  )
-
-  await flush(async () => {
-    releaseFreshPage()
-    await new Promise(resolve => setTimeout(resolve, 20))
-  })
-
-  t.is($('.items')?.getAttribute('data-ids'), '99,1,2,3,4,5')
+  t.is($('.items')?.getAttribute('data-ids'), '99,1,2,3,4,5', 'the old response is dropped')
   unmount()
 })
 
@@ -1108,7 +1099,7 @@ test('cursor paginate: loadMore waits for a first page refetch instead of contin
   t.deepEqual(ids(), [2, 3, 4, 5])
 })
 
-test('cursor paginate: loadMore hides cached rows older than predecessor until revalidation settles', async t => {
+test('cursor paginate: loadMore after a refetch does not show the page fetched before it', async t => {
   const initialRows = makeRows(6).map(row => ({ ...row, title: `Item ${row.id}` }))
   const { figbird, replaceRows, holdNextCursor } = createCursorApp(initialRows)
   t.teardown(() => figbird.dispose())
@@ -1121,14 +1112,14 @@ test('cursor paginate: loadMore hides cached rows older than predecessor until r
   await settle()
   t.deepEqual(titles(), ['Item 1', 'Item 2', 'Item 3', 'Item 4', 'Item 5', 'Item 6'])
 
-  // Refetch resets to page 0 (advancing page 0's fetchedRevision past cached page 1).
+  // Refetch resets to page 0.
   replaceRows(initialRows.map(row => (row.id === 5 ? { ...row, title: 'Renamed' } : row)))
   ref.refetch()
   await settle()
   t.deepEqual(titles(), ['Item 1', 'Item 2', 'Item 3'])
 
-  // Calling loadMore() hits cached page 1 (older than page 0): stale ['Item 4', 'Item 5', 'Item 6']
-  // must stay hidden while revalidation is in flight.
+  // The second page fetched before the refetch, ['Item 4', 'Item 5', 'Item 6'], must not
+  // show while the refetched chain's own second page is in flight.
   const release = holdNextCursor('cursor:3')
   ref.loadMore()
   await settle()
@@ -1141,7 +1132,7 @@ test('cursor paginate: loadMore hides cached rows older than predecessor until r
   t.deepEqual(titles(), ['Item 1', 'Item 2', 'Item 3', 'Item 4', 'Renamed', 'Item 6'])
 })
 
-test('cursor paginate: failed loadMore revalidation on a warm page hides stale error and cleans up relations', async t => {
+test('cursor paginate: a failed loadMore revalidation of a shared page cleans up relations', async t => {
   interface RelatedItem {
     id: number
     rank: number
@@ -1169,17 +1160,11 @@ test('cursor paginate: failed loadMore revalidation on a warm page hides stale e
     { id: 4, rank: 4, ownerId: 20 },
   ]
   let failCursor2 = false
-  let holdCursor2: { promise: Promise<void>; release(): void } | null = null
   const itemsService = {
     async find(params: FeathersParams = {}) {
       const q = (params.query ?? {}) as Record<string, unknown>
       const after = (q.$after as string | null) ?? null
       const limit = (q.$limit as number) ?? 2
-      if (after === 'cursor:2' && holdCursor2) {
-        const h = holdCursor2
-        holdCursor2 = null
-        await h.promise
-      }
       if (after === 'cursor:2' && failCursor2) {
         throw new Error('cursor:2 failed')
       }
@@ -1229,29 +1214,18 @@ test('cursor paginate: failed loadMore revalidation on a warm page hides stale e
   })
   t.teardown(() => figbird.dispose())
 
-  // Warm cursor:2 directly with a newer fetchedRevision than page 0, then fail its next SWR fetch.
   const ref = figbird.query(
     figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 2 }).related('owner'),
   )
   t.teardown(ref.subscribe(() => {}, { staleTime: 0 }))
+  // The same list without the relation shares the chain's pages and loads the second.
+  const plain = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 2 }))
+  const unsubPlain = plain.subscribe(() => {})
+  await settle()
+  plain.loadMore()
   await settle()
 
-  // Warm page 1 (`cursor:2`) so it continues the chain (fetchedRevision > page 0), then release
-  // the warm subscriber so loadMore() triggers an SWR refetch that exposes cached rows (syncing
-  // owner 20) before failing.
-  const warmPage1 = figbird.queryDesc(
-    {
-      serviceName: 'items',
-      method: 'find',
-      params: { query: { $sort: { rank: 1 } } },
-      page: { limit: 2, after: 'cursor:2', includeTotal: false },
-    },
-    { realtime: 'disabled', fetchPolicy: 'swr', server: true },
-  )
-  const unsubWarm = warmPage1.subscribe(() => {}, { staleTime: Infinity })
-  await settle()
-  unsubWarm()
-
+  // loadMore() shows the shared page's rows (syncing owner 20), then its revalidation fails.
   failCursor2 = true
   ref.loadMore()
   await settle()
@@ -1271,30 +1245,21 @@ test('cursor paginate: failed loadMore revalidation on a warm page hides stale e
     'failed loadMore must re-sync relations and unsubscribe popped page relation queries',
   )
 
-  // Now refetch page 0 (making warmPage1 older than page 0 with its prior background error attached),
-  // hold cursor:2, and call loadMore(): while revalidating, the stale error must stay hidden.
+  // A refetched list loads the page again, without the earlier error.
+  unsubPlain()
   failCursor2 = false
   ref.refetch()
   await settle()
-  let release = () => {}
-  holdCursor2 = {
-    promise: new Promise<void>(resolve => {
-      release = resolve
-    }),
-    release,
-  }
   ref.loadMore()
   await settle()
-  t.is(ref.getSnapshot().error, null, 'pending loadMore slot must not leak prior background error')
-  release()
-  await settle()
+  t.is(ref.getSnapshot().error, null)
   t.deepEqual(
     ref.getSnapshot().data?.map(item => item.id),
     [1, 2, 3, 4],
   )
 })
 
-test('cursor pagination: late commit of pre-refetch page does not bypass loadMore revalidation under staleTime Infinity', async t => {
+test('cursor pagination: a page response from before a refetch is not used by the next loadMore under staleTime Infinity', async t => {
   const rows = makeRows(6)
   const app = createCursorApp(rows, 2, { retry: false })
   t.teardown(() => app.figbird.dispose())
@@ -1324,18 +1289,18 @@ test('cursor pagination: late commit of pre-refetch page does not bypass loadMor
     [99, 1],
   )
 
-  // Now the pre-refetch cursor:2 commits [3, 4] with a higher fetchedRevision than page 0.
+  // The pre-refetch cursor:2 response, [3, 4], lands after the refetch.
   releaseStale()
   await settle()
 
-  // Next loadMore() must still revalidate cursor:2 instead of trusting the late pre-refetch rows.
+  // The next loadMore() fetches cursor:2 for the refetched chain.
   ref.loadMore()
   await settle()
 
   t.is(
     app.calls.filter(call => call.query.$after === 'cursor:2').length,
     2,
-    'loadMore() must refetch cursor:2 instead of trusting a pre-refetch late commit',
+    'loadMore() must fetch cursor:2 instead of trusting the pre-refetch response',
   )
   t.deepEqual(
     ref.getSnapshot().data?.map(item => item.id),
@@ -1343,36 +1308,50 @@ test('cursor pagination: late commit of pre-refetch page does not bypass loadMor
   )
 })
 
-test('cursor pagination: loadMore trusts a page fetched after an earlier refetch of page 0', async t => {
-  const app = createCursorApp(makeRows(6), 2, { retry: false })
-  t.teardown(() => app.figbird.dispose())
-
-  const ref = app.figbird.query(
-    app.figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 2 }),
-  )
-  t.teardown(ref.subscribe(() => {}, { staleTime: Infinity }))
-  await settle()
-  ref.refetch()
-  await settle()
-
-  // Fetch cursor:2 after that refetch: it follows the current page 0, so it continues the chain.
-  const warmPage1 = app.figbird.queryDesc(
-    {
-      serviceName: 'items',
-      method: 'find',
-      params: { query: { $sort: { rank: 1 } } },
-      page: { limit: 2, after: 'cursor:2', includeTotal: false },
-    },
-    { realtime: 'disabled', fetchPolicy: 'swr', server: true },
-  )
-  t.teardown(warmPage1.subscribe(() => {}, { staleTime: Infinity }))
+test('cursor paginate: a patch to a row arriving in a first loadMore survives the older response', async t => {
+  const initialRows = makeRows(6).map(row => ({ ...row, title: `Item ${row.id}` }))
+  const { figbird, replaceRows, holdNextCursor, emit } = createCursorApp(initialRows)
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  // Another list has the row cached, so its patch is known to keep its place.
+  const all = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 9 }))
+  t.teardown(all.subscribe(() => {}))
   await settle()
 
+  // The second page reads its rows, then its response is held in flight.
+  const release = holdNextCursor('cursor:3')
   ref.loadMore()
   await settle()
-  t.deepEqual(
-    ref.getSnapshot().data?.map(item => item.id),
-    [1, 2, 3, 4],
-  )
-  t.is(app.calls.filter(call => call.query.$after === 'cursor:2').length, 1)
+  const renamed = { ...initialRows[4]!, title: 'Renamed' }
+  replaceRows(initialRows.map(row => (row.id === renamed.id ? renamed : row)))
+  emit('patched', renamed)
+  await settle()
+  release()
+  await settle()
+
+  t.false(ref.getSnapshot().isFetching)
+  t.is(ref.getSnapshot().data?.[4]?.title, 'Renamed')
+})
+
+test('cursor paginate: loadMore after a remount within staleTime is served from cache', async t => {
+  const { figbird, calls } = createCursorApp(makeRows(6))
+  t.teardown(() => figbird.dispose())
+  const query = figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 })
+  const first = figbird.query(query)
+  const unsubscribe = first.subscribe(() => {}, { staleTime: 60_000 })
+  await settle()
+  first.loadMore()
+  await settle()
+  unsubscribe()
+  await settle()
+
+  const ref = figbird.query(query)
+  t.teardown(ref.subscribe(() => {}, { staleTime: 60_000 }))
+  await settle()
+  ref.loadMore()
+  await settle()
+
+  t.is(ref.getSnapshot().data?.length, 6)
+  t.is(calls.length, 2)
 })

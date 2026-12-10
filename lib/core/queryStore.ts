@@ -544,9 +544,14 @@ export class QueryStore<
     return this.#executions.get(queryId)?.fetchedRevision ?? 0
   }
 
-  /** @internal A request for this query is out, as opposed to a new query about to start one. */
-  hasRequestInFlight(queryId: string): boolean {
-    return this.#executions.get(queryId)?.inFlight !== undefined
+  /**
+   * @internal Remove a query nothing observes while its request is out, so that the
+   * response is dropped with it. A settled query stays cached.
+   */
+  discardInFlight(queryId: string): void {
+    if (this.#listenerCount(queryId) > 0) return
+    if (this.#executions.get(queryId)?.inFlight === undefined) return
+    this.#vacuum({ queryId })
   }
 
   getQueryGeneration(queryId: string): number | undefined {

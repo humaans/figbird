@@ -16,8 +16,6 @@ import {
 } from '../lib/index.js'
 import { PageChainSlot } from '../lib/core/pageChain.js'
 import { CursorChain } from '../lib/core/windowQueryPager.js'
-import type { QueryLifecycleConfig } from '../lib/core/queryIdentity.js'
-import type { QueryConfig } from '../lib/core/queryTypes.js'
 import { RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease.js'
 import {
   CursorWindowPager,
@@ -488,13 +486,12 @@ function createCursorWindowApp(
   }: { omitTotal?: boolean; gcTime?: number; delayMs?: number } = {},
 ) {
   let rows = initialRows
-  let pageLimit = 2
+  const pageLimit = 2
   let failure: Error | null = null
   let failAtIndex: number | null = null
   let failAtError: Error | null = null
   let emptyPageAt: number | null = null
   const heldCursors = new Map<string | null, Promise<void>>()
-  let heldOwners: Promise<void> | null = null
   let ownerFailure: Error | null = null
   const calls: CursorCall[] = []
   const listeners = new Map<string, Set<(item: unknown) => void>>()
@@ -539,7 +536,6 @@ function createCursorWindowApp(
   }
   const ownerService = {
     async find(params: FeathersParams = {}) {
-      if (heldOwners) await heldOwners
       if (ownerFailure) throw ownerFailure
       const id = ((params.query ?? {}) as { id?: number | { $in?: number[] } }).id
       const ids = typeof id === 'number' ? [id] : (id?.$in ?? [])
@@ -566,16 +562,6 @@ function createCursorWindowApp(
   })
   return {
     calls,
-    holdOwners() {
-      let release = () => {}
-      heldOwners = new Promise<void>(resolve => {
-        release = () => {
-          heldOwners = null
-          resolve()
-        }
-      })
-      return release
-    },
     figbird,
     failWith(error: Error | null) {
       failure = error
@@ -589,9 +575,6 @@ function createCursorWindowApp(
     },
     replaceRows(next: Item[]) {
       rows = next
-    },
-    setPageLimit(next: number) {
-      pageLimit = next
     },
     holdNextCursor(after: string | null) {
       let release = () => {}
@@ -972,6 +955,33 @@ test('window query: a cursor page with more rows but none returned surfaces an e
   t.is(state.status, 'error')
   t.is(state.error?.message, 'Native window page reported hasMore without returning rows')
   t.is(ref.getSnapshot({ start: 0, end: 4 }).status, 'success')
+  read.unsubscribe()
+})
+
+test('window query: a failed retry of a page that broke the protocol shows the retry error', async t => {
+  const app = createCursorWindowApp(makeRows(8))
+  t.teardown(() => app.figbird.dispose())
+  app.serveEmptyPageAt(0)
+  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
+    pageSize: 3,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const range = { start: 0, end: 2 }
+  const read = readSettledWindow(ref, range)
+  t.is((await read.promise).status, 'error')
+
+  app.serveEmptyPageAt(null)
+  app.failAt(0, new Error('retry failed'))
+  ref.refetch()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(ref.getSnapshot(range).error?.message, 'retry failed')
+
+  app.failAt(null, null)
+  ref.refetch()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  t.is(ref.getSnapshot(range).status, 'success')
+  t.is(ref.getSnapshot(range).data.get(0)?.id, 1)
   read.unsubscribe()
 })
 
@@ -1770,201 +1780,13 @@ test('window query: offset empty list retains page 0 under maxPages 1 and preloa
   read.unsubscribe()
 })
 
-test('window query: cursor chain rebuild does not expose revalidating warm cache rows as ready', async t => {
-  const rows = makeRows(12)
-  const app = createCursorWindowApp(rows)
-  t.teardown(() => app.figbird.dispose())
+test('page chain slot hides a refetched page until a newer response settles', t => {
+  const slot = new PageChainSlot()
+  t.is(slot.phase, 'fresh')
+  t.false(slot.isPending)
+  t.deepEqual(slot.observe({ isFetching: false, error: null }), { kind: 'ready' })
 
-  const query = app.figbird.q.items.orderBy('rank', 'asc')
-
-  // Load ref with 2-row pages: page 0 ([0, 2)) and page 2 ([2, 4)). Page 1 is never loaded on ref.
-  app.setPageLimit(2)
-  const ref = app.figbird.window(query, { pageSize: 3, preloadPages: 0, maxPages: 4 })
-  const read = readSettledWindow(ref, { start: 0, end: 4 })
-  await read.promise
-  t.is(ref.getSnapshot({ start: 0, end: 4 }).data.get(2)?.id, 3)
-
-  // Warm cursor:1 directly in QueryStore so #ensurePage(1) hits a cached 'success' snapshot
-  // during the rebuild and marks page 1 as revalidating.
-  app.setPageLimit(1)
-  const warmCursor1 = app.figbird.queryDesc(
-    {
-      serviceName: 'items',
-      method: 'find',
-      params: { query: { $sort: { rank: 1 } } },
-      page: { limit: 3, after: 'cursor:1', includeTotal: false },
-    },
-    {
-      realtime: 'disabled',
-      fetchPolicy: 'swr',
-      gcOnUnsubscribe: true,
-      server: true,
-    } as QueryConfig<Item[], unknown> & QueryLifecycleConfig,
-  )
-  const unsubWarm = warmCursor1.subscribe(() => {}, { staleTime: Infinity })
-  t.teardown(unsubWarm)
-  await new Promise(resolve => setTimeout(resolve, 20))
-  t.is(warmCursor1.getSnapshot()?.status, 'success')
-
-  // Shrink page 0 to 1 row so rebuilding produces endCursor: 'cursor:1' (index 1 is NOT in
-  // #retired, which only holds retired page 2 [2, 4)), while holding cursor:1's revalidation.
-  const callsBeforeRebuild = app.calls.filter(call => call.after === 'cursor:1').length
-  const releaseCursor1 = app.holdNextCursor('cursor:1')
-  const shifted = [{ id: 99, rank: 0, title: 'New top', ownerId: 1 }, ...rows]
-  app.replaceRows(shifted)
-  app.emit('created', shifted[0]!)
-  await new Promise(resolve => setTimeout(resolve, 20))
-
-  // Index 1 is not in #retired and page 1 is revalidating: stale warm cache rows must not leak.
-  t.is(ref.getSnapshot({ start: 0, end: 2 }).status, 'loading')
-  t.is(ref.getSnapshot({ start: 0, end: 2 }).data.get(1), undefined)
-
-  releaseCursor1()
-  await new Promise(resolve => setTimeout(resolve, 20))
-  const settled = ref.getSnapshot({ start: 0, end: 2 })
-  t.is(settled.status, 'success')
-  t.is(settled.data.get(0)?.id, 99)
-  t.is(settled.data.get(1)?.id, 1)
-  t.is(
-    app.calls.filter(call => call.after === 'cursor:1').length,
-    callsBeforeRebuild + 1,
-    'warm cache revalidation during rebuild must issue a single fetch, not a duplicate follow-up',
-  )
-  read.unsubscribe()
-})
-
-test('window query: cursor chain rebuild revalidates a warm root page whose relation is still cold', async t => {
-  // Every row has its own owner, and the rebuild moves item 1 to an owner no query has
-  // loaded, so the page rebuilt at index 1 needs a related row that is not cached.
-  const rows = makeRows(12).map(row => ({ ...row, ownerId: row.id }))
-  const app = createCursorWindowApp(rows)
-  t.teardown(() => app.figbird.dispose())
-
-  const query = app.figbird.q.items.orderBy('rank', 'asc').related('owner')
-  app.setPageLimit(2)
-  const ref = app.figbird.window(query, { pageSize: 3, preloadPages: 0, maxPages: 4 })
-  const read = readSettledWindow(ref, { start: 0, end: 4 })
-  await read.promise
-  t.is(ref.getSnapshot({ start: 0, end: 4 }).data.get(2)?.id, 3)
-
-  // Warm cursor:1's root rows in the store without loading their owner, which no
-  // loaded page has needed so far.
-  app.replaceRows(rows.map(row => (row.id === 2 ? { ...row, ownerId: 50 } : row)))
-  app.setPageLimit(1)
-  const warmCursor1 = app.figbird.queryDesc(
-    {
-      serviceName: 'items',
-      method: 'find',
-      params: { query: { $sort: { rank: 1 } } },
-      page: { limit: 3, after: 'cursor:1', includeTotal: false },
-    },
-    {
-      realtime: 'disabled',
-      fetchPolicy: 'swr',
-      gcOnUnsubscribe: true,
-      server: true,
-    } as QueryConfig<Item[], unknown> & QueryLifecycleConfig,
-  )
-  t.teardown(warmCursor1.subscribe(() => {}, { staleTime: Infinity }))
-  await new Promise(resolve => setTimeout(resolve, 20))
-  t.is(warmCursor1.getSnapshot()?.status, 'success')
-
-  // Rebuild the chain so page zero ends at cursor:1 while the owner fetch is held: the
-  // rebuilt page reads warm root rows but stays loading on its relation.
-  const callsBeforeRebuild = app.calls.filter(call => call.after === 'cursor:1').length
-  const releaseOwners = app.holdOwners()
-  const shifted = [
-    { id: 99, rank: 0, title: 'New top', ownerId: 99 },
-    ...rows.map(row => (row.id === 1 ? { ...row, ownerId: 60 } : row)),
-  ]
-  app.replaceRows(shifted)
-  app.emit('created', shifted[0]!)
-  await new Promise(resolve => setTimeout(resolve, 20))
-  t.is(ref.getSnapshot({ start: 0, end: 2 }).data.get(1), undefined)
-
-  releaseOwners()
-  await new Promise(resolve => setTimeout(resolve, 20))
-  const settled = ref.getSnapshot({ start: 0, end: 2 })
-  t.is(settled.status, 'success')
-  t.is(settled.data.get(1)?.id, 1, 'the pre-rebuild row at cursor:1 must not be served')
-  t.is(settled.data.get(1)?.owner?.name, 'Owner 60')
-  t.is(app.calls.filter(call => call.after === 'cursor:1').length, callsBeforeRebuild + 1)
-  read.unsubscribe()
-})
-
-test('window query: failed revalidation of a warm root page whose relation is still cold surfaces the error', async t => {
-  const rows = makeRows(12).map(row => ({ ...row, ownerId: row.id }))
-  const app = createCursorWindowApp(rows)
-  t.teardown(() => app.figbird.dispose())
-
-  const query = app.figbird.q.items.orderBy('rank', 'asc').related('owner')
-  app.setPageLimit(2)
-  const ref = app.figbird.window(query, { pageSize: 3, preloadPages: 0, maxPages: 4 })
-  const read = readSettledWindow(ref, { start: 0, end: 4 })
-  await read.promise
-
-  // Warm cursor:1's root rows in the store without loading their owner.
-  app.replaceRows(rows.map(row => (row.id === 2 ? { ...row, ownerId: 50 } : row)))
-  app.setPageLimit(1)
-  const warmCursor1 = app.figbird.queryDesc(
-    {
-      serviceName: 'items',
-      method: 'find',
-      params: { query: { $sort: { rank: 1 } } },
-      page: { limit: 3, after: 'cursor:1', includeTotal: false },
-    },
-    {
-      realtime: 'disabled',
-      fetchPolicy: 'swr',
-      gcOnUnsubscribe: true,
-      server: true,
-    } as QueryConfig<Item[], unknown> & QueryLifecycleConfig,
-  )
-  t.teardown(warmCursor1.subscribe(() => {}, { staleTime: Infinity }))
-  await new Promise(resolve => setTimeout(resolve, 20))
-
-  // Rebuild the chain so the rebuilt page reads warm root rows, and fail their
-  // revalidation while the relation is still loading.
-  const releaseOwners = app.holdOwners()
-  app.failAt(1, new Error('revalidation failed'))
-  const shifted = [{ id: 99, rank: 0, title: 'New top', ownerId: 99 }, ...rows]
-  app.replaceRows(shifted)
-  app.emit('created', shifted[0]!)
-  await new Promise(resolve => setTimeout(resolve, 20))
-  releaseOwners()
-  await new Promise(resolve => setTimeout(resolve, 20))
-
-  const failed = ref.getSnapshot({ start: 0, end: 2 })
-  t.is(failed.status, 'error')
-  t.is(failed.error?.message, 'revalidation failed')
-  t.is(failed.data.get(1), undefined, 'the pre-rebuild row at cursor:1 must not be served')
-
-  app.failAt(null, null)
-  ref.refetch()
-  await new Promise(resolve => setTimeout(resolve, 20))
-  const recovered = ref.getSnapshot({ start: 0, end: 2 })
-  t.is(recovered.status, 'success')
-  t.deepEqual(
-    [0, 1].map(index => recovered.data.get(index)?.id),
-    [99, 1],
-  )
-  read.unsubscribe()
-})
-
-test('page chain slot transitions awaiting-stale-flight -> revalidating -> fresh', t => {
-  const slot = new PageChainSlot({ inFlightBeforeAttach: true })
-  t.is(slot.phase, 'awaiting-stale-flight')
-  t.true(slot.isPending)
-
-  // While the pre-existing request is still fetching, ignore updates.
-  t.deepEqual(slot.observe({ isFetching: true, error: null }), {
-    kind: 'ignore',
-  })
-
-  // Once the stale in-flight request settles, ask caller to refetch and enter revalidating.
-  t.deepEqual(slot.observe({ isFetching: false, error: null }, { currentRevision: 5 }), {
-    kind: 'refetch',
-  })
+  slot.markRevalidating(5)
   t.is(slot.phase, 'revalidating')
   t.true(slot.isPending)
 
@@ -2029,7 +1851,7 @@ test('page chain slot transitions awaiting-stale-flight -> revalidating -> fresh
   t.is(slot.phase, 'fresh')
 })
 
-test('window query: cursor chain rebuild awaits and refetches a stale in-flight page instead of trusting its response', async t => {
+test('window query: a response in flight from before a cursor chain rebuild never reaches the rebuilt page', async t => {
   let serverRows = makeRows(8)
   const listeners = new Map<string, Set<(item: unknown) => void>>()
   const holds = new Map<string | null, Array<{ promise: Promise<void>; release(): void }>>()
@@ -2104,37 +1926,28 @@ test('window query: cursor chain rebuild awaits and refetches a stale in-flight 
   await new Promise(resolve => setTimeout(resolve, 20))
   t.is(calls.filter(after => after === 'cursor:2').length, 1)
 
-  // Insert a row at the front while stale cursor:2 ([3, 4]) is still in flight.
-  // Page 0 refetches to [99, 1], retiring page 2 and re-attaching cursor:2 while still in flight.
+  // Insert a row at the front while the old cursor:2 request ([3, 4]) is still in flight.
+  // Page 0 refetches to [99, 1] and the rebuilt chain asks for its own cursor:2 page.
   const inserted: Item = { id: 99, rank: 0, title: 'New top', ownerId: 1 }
   serverRows = [inserted, ...serverRows]
   for (const listener of listeners.get('created') ?? []) listener(inserted)
   await new Promise(resolve => setTimeout(resolve, 20))
 
-  // Hold the fresh cursor:2 refetch and release the stale one: stale [3, 4] must NOT be exposed.
-  const releaseFresh = holdNext('cursor:2')
+  const ids = () => {
+    const state = ref.getSnapshot({ start: 0, end: 4 })
+    return [0, 1, 2, 3].map(index => state.data.get(index)?.id)
+  }
+  t.is(calls.filter(after => after === 'cursor:2').length, 2)
+  t.is(ref.getSnapshot({ start: 0, end: 4 }).status, 'success')
+  t.deepEqual(ids(), [99, 1, 2, 3], 'the rebuild does not wait for the old request')
+
   releaseStale()
   await new Promise(resolve => setTimeout(resolve, 20))
-
-  t.is(
-    calls.filter(after => after === 'cursor:2').length,
-    2,
-    'rebuilt window page must refetch cursor:2 instead of accepting the stale in-flight response',
-  )
-  t.is(ref.getSnapshot({ start: 0, end: 4 }).status, 'loading')
-  t.is(ref.getSnapshot({ start: 0, end: 4 }).data.get(2), undefined)
-
-  releaseFresh()
-  await new Promise(resolve => setTimeout(resolve, 20))
-  const settled = ref.getSnapshot({ start: 0, end: 4 })
-  t.is(settled.status, 'success')
-  t.deepEqual(
-    [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
-    [99, 1, 2, 3],
-  )
+  t.deepEqual(ids(), [99, 1, 2, 3], 'the old response is dropped')
+  t.is(calls.filter(after => after === 'cursor:2').length, 2)
 })
 
-test('window query: late commit of pre-retirement cursor page still revalidates after #retired clears', async t => {
+test('window query: a page retired with its request in flight is fetched again when the viewport returns', async t => {
   let serverRows = makeRows(8)
   const listeners = new Map<string, Set<(item: unknown) => void>>()
   const holds = new Map<string | null, Array<{ promise: Promise<void>; release(): void }>>()
@@ -2196,9 +2009,7 @@ test('window query: late commit of pre-retirement cursor page still revalidates 
   })
   t.teardown(() => figbird.dispose())
 
-  // Start cursor:2 while held in flight (captures stale [3, 4]) and keep its QueryStore entry
-  // pinned across the viewport shrink so it actually commits [3, 4] instead of being vacuumed
-  // by gcOnUnsubscribe.
+  // Start cursor:2 and hold its response ([3, 4]) in flight.
   const releaseStale = holdNext('cursor:2')
   const ref = figbird.window(figbird.q.items.orderBy('rank', 'asc'), {
     pageSize: 2,
@@ -2208,25 +2019,7 @@ test('window query: late commit of pre-retirement cursor page still revalidates 
   let unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 }, staleTime: Infinity })
   await new Promise(resolve => setTimeout(resolve, 20))
 
-  const pinConfig: QueryConfig<Item[], Record<string, unknown>> & QueryLifecycleConfig = {
-    realtime: 'disabled',
-    fetchPolicy: 'swr',
-    gcOnUnsubscribe: true,
-    server: true,
-  }
-  const pinCursor2 = figbird.queryDesc(
-    {
-      serviceName: 'items',
-      method: 'find',
-      params: { query: { $sort: { rank: 1 } } },
-      page: { limit: 2, after: 'cursor:2', includeTotal: false },
-    },
-    pinConfig,
-  )
-  const unsubPin = pinCursor2.subscribe(() => {}, { staleTime: Infinity })
-  t.teardown(() => unsubPin())
-
-  // Shrink viewport to page 0 only, then shift page 0 so page 2 is retired and #retired clears.
+  // Shrink the viewport to page 0, then shift page 0 so the page at 2 is retired.
   unsub()
   unsub = ref.subscribe(() => {}, { range: { start: 0, end: 2 }, staleTime: Infinity })
   const inserted: Item = { id: 99, rank: 0, title: 'New top', ownerId: 1 }
@@ -2234,16 +2027,11 @@ test('window query: late commit of pre-retirement cursor page still revalidates 
   for (const listener of listeners.get('created') ?? []) listener(inserted)
   await new Promise(resolve => setTimeout(resolve, 20))
 
-  // Now the pre-retirement cursor:2 commits with a HIGHER fetchedRevision than page 0!
+  // The old response lands after the rebuild, where no page reads it.
   releaseStale()
   await new Promise(resolve => setTimeout(resolve, 20))
-  t.deepEqual(
-    (pinCursor2.getSnapshot()?.data as Item[] | undefined)?.map(item => item.id),
-    [3, 4],
-    'pre-retirement cursor:2 must have actually committed stale rows to the shared QueryStore entry',
-  )
 
-  // Expand viewport back to [0, 4): page 2 must still revalidate instead of trusting [3, 4].
+  // Back to [0, 4): the page at 2 is fetched once along the rebuilt chain.
   unsub()
   unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 }, staleTime: Infinity })
   t.teardown(() => unsub())
@@ -2255,10 +2043,6 @@ test('window query: late commit of pre-retirement cursor page still revalidates 
   t.deepEqual(
     [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
     [99, 1, 2, 3],
-  )
-  t.deepEqual(
-    (pinCursor2.getSnapshot()?.data as Item[] | undefined)?.map(item => item.id),
-    [2, 3],
   )
 })
 
@@ -2280,7 +2064,7 @@ test('window query: second subscriber joining after failed cursor revalidation n
     [1, 2, 3, 4],
   )
 
-  // Shift page 0 and fail page 2's revalidation so page 2 holds stale cached rows [3, 4] behind page.failure.
+  // Shift page 0 and fail the rebuilt page 2, whose rows before the shift were [3, 4].
   app.failAt(2, new Error('revalidation failed'))
   const inserted: Item = { id: 99, rank: 0, title: 'New top', ownerId: 1 }
   app.replaceRows([inserted, ...rows])
@@ -2325,7 +2109,7 @@ test('window query: second subscriber joining after failed cursor revalidation n
   first.unsubscribe()
 })
 
-test('window query: warm cursor rebuild issues one fetch at staleTime 0, hides pending errors, and never retires failed rows', async t => {
+test('window query: a cursor rebuild fetches each page once at staleTime 0, hides pending errors, and never retires failed rows', async t => {
   const rows = makeRows(8)
   const app = createCursorWindowApp(rows)
   t.teardown(() => app.figbird.dispose())
@@ -2336,14 +2120,13 @@ test('window query: warm cursor rebuild issues one fetch at staleTime 0, hides p
     maxPages: 4,
   })
   const range = { start: 0, end: 4 }
-  // staleTime: 0 means re-attaching a warm cursor:2 during rebuild starts an SWR fetch inside
-  // ref.subscribe(); #ensurePage must NOT queue a duplicate follow-up ref.refetch().
+  // A rebuild fetches each page it replaces once, also at staleTime 0.
   const first = readSettledWindow(ref, range, 0)
   await first.promise
   const callsBeforeShift = app.calls.filter(call => call.after === 'cursor:2').length
   t.is(callsBeforeShift, 1)
 
-  // Shift page 0 so cursor:2 is retired and immediately re-ensured from warm QueryStore cache.
+  // Shift page 0 so cursor:2 is retired and rebuilt.
   const inserted1: Item = { id: 99, rank: 0, title: 'Top 1', ownerId: 1 }
   app.replaceRows([inserted1, ...rows])
   app.emit('created', inserted1)
@@ -2351,15 +2134,15 @@ test('window query: warm cursor rebuild issues one fetch at staleTime 0, hides p
   t.is(
     app.calls.filter(call => call.after === 'cursor:2').length,
     callsBeforeShift + 1,
-    'warm cache revalidation at staleTime 0 must issue one fetch, not a duplicate follow-up',
+    'a rebuilt page at staleTime 0 must issue one fetch, not a duplicate follow-up',
   )
   t.deepEqual(
     [0, 1, 2, 3].map(index => ref.getSnapshot(range).data.get(index)?.id),
     [99, 1, 2, 3],
   )
 
-  // Now fail page 2's revalidation on shift #2, then shift page 0 a third time while holding
-  // cursor:2: #retirePage(2) must NOT copy page 2's failed stale rows into #retired, and
+  // Now fail page 2's rebuild on shift #2, then shift page 0 a third time while holding
+  // cursor:2: #retirePage(2) must NOT copy the failed page's rows into #retired, and
   // while retrying, getSnapshot must hide the old error behind loading.
   app.failAt(2, new Error('revalidation boom'))
   const inserted2: Item = { id: 98, rank: -1, title: 'Top 2', ownerId: 1 }
@@ -2368,7 +2151,7 @@ test('window query: warm cursor rebuild issues one fetch at staleTime 0, hides p
   await new Promise(resolve => setTimeout(resolve, 25))
   t.is(ref.getSnapshot(range).status, 'error')
 
-  // Retry via refetch() while holding cursor:2: pending slot must hide stale error.
+  // Retry via refetch() while holding cursor:2: the pending retry must hide the error.
   app.failAt(null, null)
   const releaseRetry = app.holdNextCursor('cursor:2')
   ref.refetch()
@@ -2377,8 +2160,8 @@ test('window query: warm cursor rebuild issues one fetch at staleTime 0, hides p
   t.is(whileRetrying.status, 'loading')
   t.is(whileRetrying.error, null)
 
-  // While page 2 is still pending/revalidating, shift page 0 again: #retirePage must NOT
-  // copy hidden pre-rebuild rows into #retired.
+  // While page 2's retry is still pending, shift page 0 again: #retirePage must NOT
+  // copy hidden rows into #retired.
   const inserted3: Item = { id: 97, rank: -2, title: 'Top 3', ownerId: 1 }
   app.replaceRows([inserted3, inserted2, inserted1, ...rows])
   app.emit('created', inserted3)
@@ -2386,7 +2169,7 @@ test('window query: warm cursor rebuild issues one fetch at staleTime 0, hides p
   t.is(ref.getSnapshot(range).status, 'loading')
   t.is(ref.getSnapshot(range).data.get(2), undefined)
 
-  // Calling refetch() while page 2 is awaiting-stale-flight must not queue an extra follow-up.
+  // Calling refetch() while the rebuilt page 2 is in flight must not queue another fetch.
   const callsBeforeManualRefetch = app.calls.filter(call => call.after === 'cursor:2').length
   ref.refetch()
   releaseRetry()
@@ -2394,7 +2177,7 @@ test('window query: warm cursor rebuild issues one fetch at staleTime 0, hides p
   t.is(
     app.calls.filter(call => call.after === 'cursor:2').length,
     callsBeforeManualRefetch + 1,
-    'manual refetch during awaiting-stale-flight must not queue a duplicate follow-up',
+    'manual refetch while the rebuilt page is in flight must not queue a duplicate fetch',
   )
   t.deepEqual(
     [0, 1, 2, 3].map(index => ref.getSnapshot(range).data.get(index)?.id),
@@ -2459,60 +2242,6 @@ test('CursorChain: observing a terminal page with nothing after it does not bump
   )
   t.deepEqual(shrunk.retire, [4])
   t.is(chain.generation, 1)
-})
-
-test('window query: a page fetched after a cursor chain rebuild is trusted without a second fetch', async t => {
-  const rows = makeRows(8)
-  const app = createCursorWindowApp(rows)
-  t.teardown(() => app.figbird.dispose())
-
-  const ref = app.figbird.window(app.figbird.q.items.orderBy('rank', 'asc'), {
-    pageSize: 2,
-    preloadPages: 0,
-    maxPages: 4,
-  })
-  let unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 }, staleTime: Infinity })
-  await new Promise(resolve => setTimeout(resolve, 20))
-
-  // Shrink to page 0 and shift it, so the rebuilt chain retires page 2.
-  unsub()
-  unsub = ref.subscribe(() => {}, { range: { start: 0, end: 2 }, staleTime: Infinity })
-  const inserted: Item = { id: 99, rank: 0, title: 'New top', ownerId: 1 }
-  app.replaceRows([inserted, ...rows])
-  app.emit('created', inserted)
-  await new Promise(resolve => setTimeout(resolve, 20))
-
-  // Something else fetches cursor:2 on the rebuilt chain.
-  const fresh = app.figbird.queryDesc(
-    {
-      serviceName: 'items',
-      method: 'find',
-      params: { query: { $sort: { rank: 1 } } },
-      page: { limit: 2, after: 'cursor:2', includeTotal: false },
-    },
-    {
-      realtime: 'disabled',
-      fetchPolicy: 'swr',
-      gcOnUnsubscribe: true,
-      server: true,
-    } as QueryConfig<Item[], unknown> & QueryLifecycleConfig,
-  )
-  t.teardown(fresh.subscribe(() => {}, { staleTime: 0 }))
-  await new Promise(resolve => setTimeout(resolve, 20))
-  const cursor2Calls = app.calls.filter(call => call.after === 'cursor:2').length
-
-  unsub()
-  unsub = ref.subscribe(() => {}, { range: { start: 0, end: 4 }, staleTime: Infinity })
-  t.teardown(() => unsub())
-  await new Promise(resolve => setTimeout(resolve, 20))
-
-  const settled = ref.getSnapshot({ start: 0, end: 4 })
-  t.is(settled.status, 'success')
-  t.deepEqual(
-    [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
-    [99, 1, 2, 3],
-  )
-  t.is(app.calls.filter(call => call.after === 'cursor:2').length, cursor2Calls)
 })
 
 test('window query: a relation failing during cursor revalidation keeps the revalidated rows', async t => {
