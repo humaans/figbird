@@ -162,6 +162,7 @@ export function buildFetchCommit<TMeta>({
       ...query,
       observedPageCap,
       fetchedAt,
+      fetchedFromServer: source === 'server',
       state: {
         status: 'success',
         data: rebased.data,

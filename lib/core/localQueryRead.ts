@@ -12,7 +12,7 @@ import {
   type ServiceState,
 } from './queryTypes.js'
 import { sameValue } from './valueEquality.js'
-import { windowLimit } from './windowMaintenance.js'
+import { isLocallyMaintainedAllQuery, windowLimit } from './windowMaintenance.js'
 
 export interface LocalReadContext<TMeta extends Record<string, unknown>> {
   service(serviceName: string): ServiceState<TMeta> | undefined
@@ -83,8 +83,9 @@ function cachedGetRow<TMeta extends Record<string, unknown>>(
  * relation leaf would fetch.
  *
  * - A get starts from its cached row.
- * - A find on a materialized service starts from the local answer its fetch would
- *   be given anyway.
+ * - A find that narrows a complete query (an unfiltered `.all()`, or a filtered one
+ *   whose filter the find adds conditions to) starts from the local answer its fetch
+ *   would be given anyway.
  * - An `.all()` find pinned to ids (`{ id: { $in: [...] } }`, the shape of a `one`
  *   relation's leaf) starts from those rows when every one of them is cached.
  *
@@ -134,10 +135,9 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
 /**
  * Answer a get's fetch without a roundtrip when local state is authoritative for
  * its row. Pending optimistic creates are readable before the server acknowledges
- * them. Otherwise the service must be fully materialized (an `.all()` query
- * succeeded): the entity cache is the complete row set, so a present entity is
- * the answer — realtime events, the reconnect sweep, and complete-set fetch diffs
- * keep it fresh, the same soundness argument local finds rely on.
+ * them. Otherwise the row must belong to a complete query (see `isCompleteSource`),
+ * filtered or not: realtime events and reconciliation keep that query's rows
+ * current, the same soundness argument local finds rely on.
  */
 export function tryLocalGet<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
@@ -146,16 +146,16 @@ export function tryLocalGet<TMeta extends Record<string, unknown>>(
   const cached = cachedGetRow(query, ctx)
   if (!cached) return null
   const { service, id, entity } = cached
-  const materializedRoot = service.materialized
-    ? service.queries.get(service.materialized.queryId)
-    : undefined
-  const hasFreshMaterializedMember =
-    materializedRoot?.state.status === 'success' &&
-    materializedRoot.state.error === null &&
-    !ctx.isReconciliationOwed(materializedRoot.queryId) &&
-    (service.itemQueryIndex.get(entityKey(id))?.has(materializedRoot.queryId) ?? false)
+  let inCompleteSource = false
+  for (const ownerId of service.itemQueryIndex.get(entityKey(id)) ?? []) {
+    const owner = service.queries.get(ownerId)
+    if (owner && isCompleteSource(owner, ctx)) {
+      inCompleteSource = true
+      break
+    }
+  }
   if (
-    !hasFreshMaterializedMember &&
+    !inCompleteSource &&
     (!queryPolicy(query.maintenance).mergeEvents ||
       !ctx.hasOptimisticCreate(query.desc.serviceName, id))
   ) {
@@ -167,8 +167,88 @@ export function tryLocalGet<TMeta extends Record<string, unknown>>(
 export function hasMaterializedFindSource<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
   ctx: LocalReadContext<TMeta>,
+  sources?: readonly Query<unknown, TMeta, unknown>[],
 ): boolean {
-  return materializedFindSource(query, ctx) !== null
+  return materializedFindSource(query, ctx, sources) !== null
+}
+
+/**
+ * A settled `.all()` query the server answered, holding every row its filter
+ * matches and kept so by realtime: the materialized root is the unfiltered case, and
+ * a filtered `.all()` is complete for its own filter. Local reads may trust such a
+ * query until it fails or misses events. A query answered from local state is
+ * derived, not a source.
+ */
+function isCompleteSource<TMeta extends Record<string, unknown>>(
+  query: Query<unknown, TMeta, unknown>,
+  ctx: LocalReadContext<TMeta>,
+): boolean {
+  return (
+    isLocallyMaintainedAllQuery(query) &&
+    !query.config.skip &&
+    query.state.status === 'success' &&
+    query.state.error === null &&
+    query.fetchedFromServer === true &&
+    !ctx.isReconciliationOwed(query.queryId)
+  )
+}
+
+/**
+ * The complete queries local finds derive from: every complete query that no other
+ * complete query covers. Derived finds recompute from these on each event, so a
+ * source must be maintained by events itself rather than derived from another
+ * source. Of two queries with the same filter, the one with the lower id is the source.
+ */
+export function localFindSources<TMeta extends Record<string, unknown>>(
+  service: ServiceState<TMeta>,
+  ctx: LocalReadContext<TMeta>,
+): Query<unknown, TMeta, unknown>[] {
+  const complete: Query<unknown, TMeta, unknown>[] = []
+  for (const query of service.queries.values()) {
+    if (isCompleteSource(query, ctx)) complete.push(query)
+  }
+  return complete.filter(
+    query =>
+      !complete.some(
+        other =>
+          other !== query &&
+          narrows(service, query, other) &&
+          !(narrows(service, other, query) && query.queryId < other.queryId),
+      ),
+  )
+}
+
+/**
+ * Whether every row `query` can match is a row `source` matches: the same params,
+ * with `query`'s filter adding conditions to `source`'s. Order is not a condition.
+ * The materialized root holds the whole service, so it covers every find.
+ */
+function narrows<TMeta extends Record<string, unknown>>(
+  service: ServiceState<TMeta>,
+  query: LocalQuery<TMeta>,
+  source: LocalQuery<TMeta>,
+): boolean {
+  if (service.materialized?.queryId === source.queryId) return true
+  const { query: sourceFilter, ...sourceParams } = paramsOf(source)
+  const { query: filter, ...params } = paramsOf(query)
+  if (!sameValue(params, sourceParams)) return false
+  return Object.entries(sourceFilter ?? {}).every(
+    ([key, value]) =>
+      key === '$sort' ||
+      (filter !== undefined && Object.hasOwn(filter, key) && sameValue(filter[key], value)),
+  )
+}
+
+function paramsOf(query: LocalQuery<Record<string, unknown>>): {
+  query?: Record<string, unknown>
+  [key: string]: unknown
+} {
+  const params = query.desc.params
+  if (params === null || typeof params !== 'object') return {}
+  const rest: Record<string, unknown> = { ...params }
+  delete rest.query
+  const filter = queryOfParams(params)
+  return filter ? { ...rest, query: filter } : rest
 }
 
 /**
@@ -185,21 +265,22 @@ function localFindOrder<TMeta extends Record<string, unknown>>(
   return query.maintenance.compare ?? null
 }
 
+/**
+ * The complete query a find can be answered from: one whose filter the find's
+ * filter narrows. The materialized root covers every find on its service.
+ */
 function materializedFindSource<TMeta extends Record<string, unknown>>(
   query: LocalQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
+  sources?: readonly Query<unknown, TMeta, unknown>[],
 ): { service: ServiceState<TMeta>; root: Query<unknown, TMeta, unknown>; compare: Compare } | null {
   const compare = localFindOrder(query)
   const service = ctx.service(query.desc.serviceName)
-  if (!compare || !service?.materialized) return null
-  if (service.materialized.queryId === query.queryId) return null
-
-  const root = service.queries.get(service.materialized.queryId)
-  return root?.state.status === 'success' &&
-    root.state.error === null &&
-    !ctx.isReconciliationOwed(root.queryId)
-    ? { service, root, compare }
-    : null
+  if (!compare || !service) return null
+  const root = (sources ?? localFindSources(service, ctx)).find(
+    source => source.queryId !== query.queryId && narrows(service, query, source),
+  )
+  return root ? { service, root, compare } : null
 }
 
 /**
@@ -238,8 +319,9 @@ function selectFind<TMeta extends Record<string, unknown>>(
 export function selectMaterializedFind<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
   ctx: LocalReadContext<TMeta>,
+  sources?: readonly Query<unknown, TMeta, unknown>[],
 ): { data: unknown[]; meta: TMeta } | null {
-  const source = materializedFindSource(query, ctx)
+  const source = materializedFindSource(query, ctx, sources)
   // The root owns exhaustive membership. The entity cache may also contain rows
   // discovered by sibling queries, which must not widen derived local finds.
   return (
@@ -325,11 +407,12 @@ export function reapplyMaterializedFind<TMeta extends Record<string, unknown>>(
   service: ServiceState<TMeta>,
   query: Query<unknown, TMeta>,
   ctx: LocalReadContext<TMeta>,
+  sources?: readonly Query<unknown, TMeta, unknown>[],
 ): 'unavailable' | 'unchanged' | 'changed' {
   if (!queryPolicy(query.maintenance).mergeEvents || query.state.status !== 'success') {
     return 'unavailable'
   }
-  const local = selectMaterializedFind(query, ctx)
+  const local = selectMaterializedFind(query, ctx, sources)
   if (!local) return 'unavailable'
   const previous = query.state.data
   if (

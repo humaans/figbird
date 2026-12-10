@@ -15,6 +15,7 @@ import { type RegisteredMutation, type ScheduledMutationControl } from './mutati
 import { FetchEventJournal, planFetchRebase } from './fetchRebase.js'
 import {
   hasMaterializedFindSource,
+  localFindSources,
   reapplyMaterializedFind,
   seedFromCache,
   selectMaterializedFind,
@@ -44,6 +45,7 @@ import {
   applyVisibleEventToQuery,
   createServiceState,
   groupEventsByService,
+  isLocallyMaintainedAllQuery,
   replayFetchedQueryFromEvents,
   reapplyQueryFromEntities,
   updateQueriesFromEvents,
@@ -959,6 +961,29 @@ export class QueryStore<
     return reapplyMaterializedFind(service, query, this.#localReadContext)
   }
 
+  /**
+   * A refetched source can gain or lose rows that no event announced, such as a row
+   * that left its filter while events were missed. Finds answered from it recompute
+   * from its new rows.
+   */
+  #reapplyFindsDerivedFrom(
+    service: ServiceState<TMeta>,
+    sourceId: string,
+    touch: (queryId: string) => void,
+  ): void {
+    const fetched = service.queries.get(sourceId)
+    if (!fetched || !isLocallyMaintainedAllQuery(fetched)) return
+    const sources = localFindSources(service, this.#localReadContext)
+    if (!sources.includes(fetched)) return
+    for (const query of service.queries.values()) {
+      if (query.queryId === sourceId) continue
+      if (!hasMaterializedFindSource(query, this.#localReadContext, sources)) continue
+      if (reapplyMaterializedFind(service, query, this.#localReadContext, sources) === 'changed') {
+        touch(query.queryId)
+      }
+    }
+  }
+
   #fetching({ queryId }: { queryId: string }): void {
     this.#reconciliation.settle(queryId)
     const execution = this.#executions.get(queryId)
@@ -1108,6 +1133,7 @@ export class QueryStore<
           itemRemoved: meta => this.#adapter.itemRemoved(meta),
         })
       }
+      this.#reapplyFindsDerivedFrom(service, queryId, touch)
     })
     // Discovering a row in another query does not establish that it was created
     // during this fetch. Only revisions of already-known entities belong in replay.
@@ -1467,6 +1493,8 @@ export class QueryStore<
   }): AppliedEventEffect[] {
     if (processedEvents.length === 0) return []
     const getId = this.#getIdReader(serviceName)
+    // Applying events changes rows, never which queries are sources.
+    const sources = localFindSources(service, this.#localReadContext)
     return processedEvents.map(event => {
       const reconcileQueryIds = new Set<string>()
       const queryEffects = this.#telemetry.active
@@ -1478,7 +1506,7 @@ export class QueryStore<
           queryId !== excludeQueryId &&
           queryPolicy(query.maintenance).mergeEvents &&
           query.state.status === 'success' &&
-          hasMaterializedFindSource(query, this.#localReadContext)
+          hasMaterializedFindSource(query, this.#localReadContext, sources)
         ) {
           selectedQueries.add(queryId)
         }

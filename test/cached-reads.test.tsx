@@ -393,6 +393,85 @@ test('a many relation still asks the server which rows belong', async t => {
   t.is(people.counts.find, finds + 1)
 })
 
+test('get(id) of a row a filtered .all() holds needs no request, however old', async t => {
+  const clock = new TestClock()
+  const { figbird, people } = createApp(clock)
+  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+
+  // Realtime keeps every row of a complete list current, so age is no reason to ask.
+  await clock.advance(10 * 60_000)
+  const detail = figbird.query(q.people.get(3))
+  t.teardown(detail.subscribe(() => {}))
+  t.like(detail.getSnapshot(), { status: 'success', data: alan })
+  await flushTasks()
+  t.like(detail.getSnapshot(), { isFetching: false, data: alan })
+  t.is(people.counts.get, 0)
+
+  // A row outside the list's filter is not vouched for.
+  const outside = figbird.query(q.people.get(2))
+  t.teardown(outside.subscribe(() => {}))
+  await waitFor(() => outside.getSnapshot().status === 'success', 'the row outside the list')
+  t.is(people.counts.get, 1)
+})
+
+test('a find that narrows a filtered .all() is answered from it', async t => {
+  const { figbird, people } = createApp()
+  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const finds = people.counts.find
+
+  const team = figbird.query(q.people.where({ status: 'active', teamId: 2 }).orderBy('id').all())
+  t.teardown(team.subscribe(() => {}))
+  t.like(team.getSnapshot(), { status: 'success', isFetching: false, data: [alan] })
+  const page = figbird.query(q.people.where({ status: 'active' }).orderBy('name', 'desc').limit(1))
+  t.teardown(page.subscribe(() => {}))
+  t.like(page.getSnapshot(), { status: 'success', isFetching: false, data: [alan] })
+  await flushTasks()
+  t.is(people.counts.find, finds)
+
+  // Realtime changes reach the narrower find through the list, with no request.
+  const edsger: Person = { id: 4, name: 'Edsger', status: 'active', teamId: 2, managerId: 1 }
+  await people.create(edsger)
+  await people.patch(3, { status: 'archived' })
+  await waitFor(() => team.getSnapshot().data?.[0]?.id === 4, 'the realtime changes')
+  t.like(team.getSnapshot().data, [edsger])
+  t.is(people.counts.find, finds)
+})
+
+test('a find that drops or changes a condition of a filtered .all() still fetches', async t => {
+  const { figbird, people } = createApp()
+  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const finds = people.counts.find
+
+  for (const query of [
+    q.people.where({ teamId: 1 }).all(),
+    q.people.where({ status: 'archived', teamId: 1 }).all(),
+  ]) {
+    const ref = figbird.query(query)
+    t.teardown(ref.subscribe(() => {}))
+  }
+  await flushTasks()
+  t.is(people.counts.find, finds + 2)
+})
+
+test('a find answered from a filtered .all() follows it when it refetches', async t => {
+  const { figbird, people } = createApp()
+  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const team = await load(
+    t,
+    figbird.query(q.people.where({ status: 'active', teamId: 1 }).orderBy('id').all()),
+  )
+  t.deepEqual(team.getSnapshot().data, [ada])
+  const finds = people.counts.find
+
+  // A change no event announced, such as one made while disconnected.
+  people.data[3] = { ...alan, teamId: 1 }
+  figbird.refetch('people')
+  await waitFor(() => team.getSnapshot().data?.length === 2, 'the refetched list')
+  t.deepEqual(team.getSnapshot().data, [ada, { ...alan, teamId: 1 }])
+  await flushTasks()
+  t.is(people.counts.find, finds + 1, 'only the list itself was refetched')
+})
+
 test('a find pinned to ids is as fresh as its oldest row', async t => {
   const clock = new TestClock()
   const { figbird, teams } = createApp(clock)

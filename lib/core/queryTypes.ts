@@ -180,6 +180,12 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
   readonly rows: QueryRows
   /** Epoch ms of the last successful fetch — the seed of staleness decisions. */
   fetchedAt?: number
+  /**
+   * Whether the last successful fetch was answered by the server rather than from
+   * local state. Only a server-answered `.all()` can vouch that it holds every
+   * matching row.
+   */
+  fetchedFromServer?: boolean
 }
 
 /**

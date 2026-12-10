@@ -1,5 +1,11 @@
 # Figbird Changelog
 
+## 0.25.4
+
+- A filtered `.all()` list now answers, with no request, `.get(id)` of any record it holds and
+  ordered finds that add conditions to its filter, such as relations that filter by the same
+  condition. Before, only an unfiltered `.all()` did.
+
 ## 0.25.3
 
 - Cursor-paginated lists (`.paginate()` and `useWindowQuery`) update sooner after a change:

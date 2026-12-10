@@ -126,11 +126,11 @@ query result, not the whole entity cache, otherwise broader cached data can leak
 relations.
 
 A query result may still start from the entity cache when the cache provably holds its answer: a
-get whose row is cached, a find on a materialized service, and an ordered `.all()` find pinned to
-ids that are all cached (the shape of a `one` relation's leaf). The seed is that query's own
-result, as fresh as the queries that loaded its rows, and `staleTime` decides whether it is
-revalidated. A find that asks which rows match, such as a `many` relation's leaf, is never
-answered from an incomplete cache.
+get whose row is cached, a find that narrows a complete `.all()` (see below), and an ordered
+`.all()` find pinned to ids that are all cached (the shape of a `one` relation's leaf). The seed
+is that query's own result, as fresh as the queries that loaded its rows, and `staleTime` decides
+whether it is revalidated. A find that asks which rows match, such as a `many` relation's leaf, is
+never answered from an incomplete cache.
 
 Realtime events are hints, not a complete correctness mechanism. An event can patch an entity,
 invalidate a query, trigger a window refill, or cause missing relation leaves to be fetched. If
@@ -896,10 +896,16 @@ we double-check).
   reads of the same filters must not share an entry. `explain()` reports `realtime: 'manual'`.
 - **`.all()`** (builder verb) — exhaustive fetch: drain every page of every matching row, so
   the server's default page cap never truncates the result. Filtered, it yields a complete
-  slice — complete for that exact query only, maintained by local realtime merges (an event
-  either matches the filter or doesn't); it does not materialize the service. Unfiltered, on
-  success the service is fully materialized: matcher-decidable finds — including sorted/limited
-  windows — are answered locally by a small local executor (matcher filter + `$sort` comparator
+  slice — complete for its own filter, maintained by local realtime merges (an event either
+  matches the filter or doesn't); it does not materialize the service. While the server last
+  answered it and no events may have been missed, the slice answers locally a get of any row it
+  holds, and any ordered, matcher-decidable find whose filter contains every condition of the
+  slice's filter unchanged, plus more (`{ status, teamId }` from `{ status }`, or a relation leaf
+  that adds `personId: { $in }` to `{ $asOf }`). Conditions are compared as written, not by
+  meaning: `{ status: { $in: ['a'] } }` does not narrow `{ status: { $in: ['a', 'b'] } }`. A
+  slice that refetches recomputes the finds it answers. Unfiltered, on success the service is
+  fully materialized: matcher-decidable finds — including sorted/limited windows — are
+  answered locally by a small local executor (matcher filter + `$sort` comparator
   - slice), realtime events maintain the set (windowed subsets recompute locally, no network),
     and the materialization root reconciles on reconnect even with no subscribers. Refuses
     `.limit()`/`.skip()` at the verb level (windowing contradicts "all"; `.orderBy()` is fine —
