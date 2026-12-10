@@ -1,6 +1,6 @@
 # Figbird Changelog
 
-## 0.26.0
+## 0.25.2
 
 - Queries the cache can already answer now render at once, with no loading state: `.get(id)`
   of a record a list has loaded, and `one` relations to loaded records. Within `staleTime`
