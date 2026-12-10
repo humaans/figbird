@@ -1,5 +1,12 @@
 # Figbird Changelog
 
+## 0.25.3
+
+- Cursor-paginated lists (`.paginate()` and `useWindowQuery`) update sooner after a change:
+  they no longer wait for requests that were already in flight.
+- A `.paginate()` list over cursor pages keeps only its first page in the cache once it
+  unmounts, so `loadMore()` after a remount fetches the page again.
+
 ## 0.25.2
 
 - Queries the cache can already answer now render at once, with no loading state: `.get(id)`

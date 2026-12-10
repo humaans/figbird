@@ -544,11 +544,6 @@ export class QueryStore<
     return this.#executions.get(queryId)?.fetchedRevision ?? 0
   }
 
-  /** @internal A request for this query is out, as opposed to a new query about to start one. */
-  hasRequestInFlight(queryId: string): boolean {
-    return this.#executions.get(queryId)?.inFlight !== undefined
-  }
-
   getQueryGeneration(queryId: string): number | undefined {
     return this.#executions.get(queryId)?.generation
   }

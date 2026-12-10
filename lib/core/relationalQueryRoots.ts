@@ -281,14 +281,16 @@ export class PagedQueryRoot<
           // A page refetch already in flight may have read its rows before this event,
           // and its response replaces the page, so fetch again once it lands. A row
           // shown on a settled page is the one case that response cannot carry; a row
-          // on no page yet may be arriving in it.
+          // on no page yet may be arriving in it. A rebuild refetches its pages as new
+          // queries.
+          const rebuilding = this.#reconcile.phase === 'running'
           let refetching = false
           let onSettledPage = false
           for (const page of this.#pages) {
             const state = page.ref.getSnapshot()
             const rows = page.ref.getRows()
             page.ref.applyVisibleEvent(event)
-            if (state?.isFetching) {
+            if (state?.isFetching && (rebuilding || state.status === 'success')) {
               refetching = true
             } else if (page.ref.getRows() !== rows) {
               onSettledPage = true
@@ -322,7 +324,7 @@ export class PagedQueryRoot<
     const chainRun =
       this.#sequential && pageIndex > 0 ? this.#pages[0]!.ref.fetchedRevision() : undefined
     const queryRef = this.#makePageRef(pageIndex, after, chainRun)
-    // A cached offset page older than the page it follows is shown and revalidated.
+    // A cached page fetched before the page it follows is shown and revalidated.
     const previousPage = this.#pages.at(-1)
     const continuesChain =
       !previousPage || queryRef.fetchedRevision() > previousPage.ref.fetchedRevision()

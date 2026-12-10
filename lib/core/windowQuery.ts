@@ -93,7 +93,7 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   lastUsed: number
   /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
-  /** Fetch-revision freshness guard for stale cache hits and stale in-flight requests. */
+  /** Hides the page's rows while it is refetched after a failure. */
   slot: PageChainSlot
 }
 
@@ -166,8 +166,8 @@ export class WindowQueryRef<
   #data: ReadonlyMap<number, T> = EMPTY_DATA
   #total: number | undefined
   // Set while a cursor chain rebuild replaces retired pages: their rows by index,
-  // shown until the rebuild settles. Pages the rebuild creates must not trust the
-  // query cache, which still holds rows fetched along the old chain.
+  // shown until the rebuild settles. The pages it creates are new queries of the new
+  // chain generation, so nothing fetched along the old chain reaches them.
   #retired: Map<number, T> | null = null
   #snapshotCache = new Map<string, { version: number; state: WindowQueryState<T> }>()
   readonly #pagerView: PagerView
@@ -348,7 +348,6 @@ export class WindowQueryRef<
     this.#lifetime.clearUnthrownFailure()
     const sentinel = this.#pager.sentinelStart
     for (const page of this.#pages.values()) {
-      if (page.slot.phase === 'awaiting-stale-flight') continue
       const failed = page.failure !== undefined || page.ref.getSnapshot().status === 'error'
       // A chain rebuilds every page after its sentinel once the sentinel's refetch
       // lands, so only that and the pages showing an error are fetched here.
@@ -604,19 +603,15 @@ export class WindowQueryRef<
     const page = this.#pages.get(start)
     if (!page || (expectedPage && page !== expectedPage)) return
     const state = page.ref.getSnapshot()
-    // Freshness is the root fetch's alone: a relation failing or loading says nothing
-    // about whether the page's rows belong to this chain.
+    // A retry settles with the root fetch alone: a relation failing or loading says
+    // nothing about whether the page's rows are the retried ones.
     const action = page.slot.observe(page.ref.rootState() ?? state, {
       currentRevision: page.ref.rootFetchedRevision(),
     })
-    if (action.kind === 'refetch') {
-      page.ref.refetch()
-      return
-    }
     if (action.kind === 'revalidation-failed') {
-      // Both chain-rebuild revalidations and protocol-error retries cannot trust
-      // stale cached rows when the refetch fails; surface the failure directly, even
-      // while a relation is still loading, since the slot is no longer pending.
+      // A retry that fails cannot fall back to the rows the first failure rejected;
+      // surface the failure directly, even while a relation is still loading, since
+      // the slot is no longer pending.
       page.failure = action.error
     } else if (action.kind === 'ready' && state.status === 'success') {
       const metadata = page.ref.rootMetadata()

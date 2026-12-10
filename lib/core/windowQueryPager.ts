@@ -62,7 +62,6 @@ export interface WindowPagerConfig {
 }
 
 export interface WindowPager {
-  readonly chainGeneration?: number
   /**
    * The page every other page's freshness hangs off, when there is one. A cursor chain
    * learns of changes only through page zero, so its failed refetch is every range's.
@@ -387,10 +386,6 @@ export class CursorWindowPager implements WindowPager {
   constructor(config: WindowPagerConfig, cursorStability: 'ordering' | undefined) {
     this.#config = config
     this.#chain = new CursorChain(cursorStability)
-  }
-
-  get chainGeneration(): number {
-    return this.#chain.generation
   }
 
   readonly sentinelStart = 0

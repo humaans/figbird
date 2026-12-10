@@ -69,7 +69,6 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
   clock: Clock
   queryStore: RelationalFilterInvalidationStore & {
     isObservabilityActive(): boolean
-    hasRequestInFlight(queryId: string): boolean
     getFetchedRevision(queryId: string): number
     readonly fetchRevision: number
     readonly boundaryFailures: BoundaryFailures
@@ -319,18 +318,6 @@ export class RelationalQueryRef<
         total: undefined,
       }
     )
-  }
-
-  /** @internal Cached QueryStore id for the underlying single root query. */
-  rootQueryId(): string | undefined {
-    if (this.#ast.kind === 'paginate') return undefined
-    return this.#singleRootQueryRef().hash()
-  }
-
-  /** @internal True when the underlying single root query already has a request in flight. */
-  rootHasRequestInFlight(): boolean {
-    if (this.#ast.kind === 'paginate') return false
-    return this.#host.queryStore.hasRequestInFlight(this.#singleRootQueryRef().hash())
   }
 
   /** @internal The underlying single root query's own state, apart from its relations. */
