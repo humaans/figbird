@@ -16,6 +16,7 @@ import { FetchEventJournal, planFetchRebase } from './fetchRebase.js'
 import {
   hasMaterializedFindSource,
   reapplyMaterializedFind,
+  seedGetFromCache,
   selectMaterializedFind,
   tryLocalGet,
   type LocalReadContext,
@@ -572,29 +573,36 @@ export class QueryStore<
         retryHolds: new Map(),
       })
 
+      const storedConfig = config as QueryConfig<unknown, unknown>
       const maintenance = compileQueryMaintenance({
         desc,
-        config: config as QueryConfig<unknown, unknown>,
+        config: storedConfig,
         defaultSort: this.#defaultSort,
         compare: this.#compare,
         localOperators: locallySupportedOperators(this.#adapter, desc.serviceName),
-        matcher: filters =>
-          this.#resolveMatcher(desc.serviceName, config as QueryConfig<unknown, unknown>, filters),
+        matcher: filters => this.#resolveMatcher(desc.serviceName, storedConfig, filters),
       })
 
-      if (!config.skip) this.#reconciliation.markPending(queryId)
+      const cached = seedGetFromCache(
+        { desc, config: storedConfig, maintenance },
+        this.#localReadContext,
+      )
+      // A seeded get owes no first fetch: `ensureFresh` revalidates it like any warm query.
+      if (!config.skip && !cached) this.#reconciliation.markPending(queryId)
       this.#transactOverService(queryId, service => {
         commitQuery(service, {
           queryId,
           desc,
-          config: config as QueryConfig<unknown, unknown>,
+          config: storedConfig,
           maintenance,
           pending: this.#reconciliation.isPending(queryId),
+          ...(cached?.fetchedAt === undefined ? {} : { fetchedAt: cached.fetchedAt }),
           state: {
-            status: 'loading' as const,
-            data: null,
+            ...(cached
+              ? { status: 'success' as const, data: cached.data }
+              : { status: 'loading' as const, data: null }),
             meta: this.#adapter.emptyMeta(),
-            isFetching: !config.skip,
+            isFetching: !config.skip && !cached,
             error: null,
           },
         })

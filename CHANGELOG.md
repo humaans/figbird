@@ -1,5 +1,13 @@
 # Figbird Changelog
 
+## Unreleased
+
+- `.get(id)` now starts from the cache when another query (a list, a relation) has already
+  loaded the record: no loading state, no Suspense fallback. The record is as fresh as the
+  query that loaded it, so within `staleTime` no request is made; past it, the cached record
+  is shown and revalidated in the background. `.server()`, `.snapshot()`, `$select` and
+  `network-only` gets load from the server as before.
+
 ## 0.25.1
 
 - `retry: Infinity` now keeps retrying for as long as the query is in use. Before, most
