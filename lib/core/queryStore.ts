@@ -587,8 +587,9 @@ export class QueryStore<
         { queryId, desc, config: storedConfig, maintenance },
         this.#localReadContext,
       )
-      // A seeded query owes no first fetch: `ensureFresh` revalidates it like any warm query.
-      if (!config.skip && !cached) this.#reconciliation.markPending(queryId)
+      // A seed a settled query vouches for owes no first fetch: `ensureFresh` revalidates
+      // it like any warm query. Any other query still owes one, whatever its fetch policy.
+      if (!config.skip && cached?.fetchedAt === undefined) this.#reconciliation.markPending(queryId)
       this.#transactOverService(queryId, service => {
         commitQuery(service, {
           queryId,

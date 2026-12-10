@@ -149,6 +149,30 @@ test('a snapshot does not vouch for the rows it loaded', async t => {
   t.is(people.counts.get, 1)
 })
 
+test('a cache-first read skips the request only for a row a query vouches for', async t => {
+  const { figbird, people } = createApp()
+  await load(t, figbird.query(q.people.where({ status: 'active' })))
+  await people.create({ id: 4, name: 'Edsger', status: 'archived', teamId: 2, managerId: 1 })
+  await flushTasks()
+  const cacheFirst = (resourceId: number) =>
+    figbird.queryDesc(
+      { serviceName: 'people', method: 'get', resourceId },
+      { fetchPolicy: 'cache-first' },
+    )
+
+  const vouched = cacheFirst(1)
+  t.teardown(vouched.subscribe(() => {}))
+  t.like(vouched.getSnapshot(), { status: 'success', isFetching: false, data: ada })
+
+  // No query fetched person 4, so the row still owes the fetch every new query makes.
+  const unvouched = cacheFirst(4)
+  t.teardown(unvouched.subscribe(() => {}))
+  t.like(unvouched.getSnapshot(), { status: 'success', isFetching: true, data: { id: 4 } })
+
+  await waitFor(() => !unvouched.getSnapshot()?.isFetching, 'the first fetch')
+  t.is(people.counts.get, 1)
+})
+
 test('get(id) on a materialized service starts from the cache', async t => {
   const { figbird, people } = createApp()
   await load(t, figbird.query(q.people.all()))
@@ -239,6 +263,72 @@ test('a cache-seeded get follows a failed optimistic patch back', async t => {
   await t.throwsAsync(patch, { message: 'rejected' })
   await flushTasks()
   t.like(detail.getSnapshot(), { status: 'success', data: ada, error: null })
+})
+
+test('cache-seeded reads end on the row a successful mutation returns', async t => {
+  const { figbird, people } = createApp()
+  await load(t, figbird.query(q.people.limit(2)))
+
+  const gate = deferred<Person>()
+  people.patch = (() => gate.promise) as never
+  const patch = figbird.m.people.patch(1, { name: 'Optimistic' })
+
+  const detail = figbird.query(q.people.get(1))
+  t.teardown(detail.subscribe(() => {}))
+  const pinned = figbird.query(
+    q.people
+      .where({ id: { $in: [1, 2] } })
+      .orderBy('id')
+      .all(),
+  )
+  t.teardown(pinned.subscribe(() => {}))
+  t.like(detail.getSnapshot(), { status: 'success', data: { name: 'Optimistic' } })
+  t.like(pinned.getSnapshot(), { status: 'success', data: [{ name: 'Optimistic' }, grace] })
+
+  // The server stores another value than the optimistic one.
+  const stored = { ...ada, name: 'Ada Lovelace' }
+  gate.resolve(stored)
+  await patch
+  await flushTasks()
+  t.like(detail.getSnapshot(), { status: 'success', data: stored })
+  t.like(pinned.getSnapshot(), { status: 'success', data: [stored, grace] })
+  t.is(people.counts.get, 0)
+})
+
+test('paged reads of a materialized service start from the local answer', async t => {
+  const { figbird, people } = createApp()
+  await load(t, figbird.query(q.people.all()))
+  const names = (rows: Iterable<Person | undefined> | null | undefined) =>
+    [...(rows ?? [])].map(person => person?.name)
+
+  const paged = figbird.query(q.people.orderBy('name').paginate({ pageSize: 2 }))
+  t.teardown(paged.subscribe(() => {}))
+  t.is(paged.getSnapshot().status, 'success')
+  t.deepEqual(names(paged.getSnapshot().data), ['Ada', 'Alan'])
+  paged.loadMore()
+  t.deepEqual(names(paged.getSnapshot().data), ['Ada', 'Alan', 'Grace'])
+
+  const windowed = figbird.window(q.people.orderBy('name'), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 4,
+  })
+  const range = { start: 0, end: 3 }
+  t.teardown(windowed.subscribe(() => {}, { range }))
+  const visible = () => {
+    const snapshot = windowed.getSnapshot(range)
+    return [0, 1, 2].map(index => snapshot.data.get(index)?.name)
+  }
+  t.is(windowed.getSnapshot(range).status, 'success')
+  t.deepEqual(visible(), ['Ada', 'Alan', 'Grace'])
+
+  // Realtime keeps moving rows through pages that never had a request of their own.
+  await people.create({ id: 4, name: 'Aaron', status: 'active', teamId: 1, managerId: null })
+  await people.remove(3)
+  await flushTasks()
+  t.deepEqual(names(paged.getSnapshot().data), ['Aaron', 'Ada', 'Grace'])
+  t.deepEqual(visible(), ['Aaron', 'Ada', 'Grace'])
+  t.is(people.counts.find, 1, 'only the .all() itself was fetched')
 })
 
 test('a find on a materialized service starts from the local answer', async t => {

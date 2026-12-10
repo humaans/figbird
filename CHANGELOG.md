@@ -15,9 +15,9 @@
 - `many` relations still ask the server which records belong. `.server()`, `.snapshot()`,
   `$select` and `network-only` queries load from the server as before. Records only a
   `.snapshot()` query loaded are shown from the cache and always revalidated.
-- Two request counts change as a result: a `cache-first` read the cache can answer no longer
-  makes its first request, and a `.get(id)` with conditions is served from the cache when the
-  cached record matches them.
+- Two request counts change as a result: a `cache-first` read of records another query has
+  fetched no longer makes its first request, and a `.get(id)` with conditions is served from
+  the cache when the cached record matches them.
 
 ## 0.25.1
 
