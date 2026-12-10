@@ -118,8 +118,10 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
       owner?.fetchedAt === undefined ||
       owner.state.status !== 'success' ||
       owner.state.error !== null ||
-      // A projection lists the row without ever writing its entity.
+      // A projection lists the row without ever writing its entity, and a snapshot is
+      // not reconciled after missed events: neither knows how current the row is.
       owner.maintenance.isProjection ||
+      queryPolicy(owner.maintenance).responseMode === 'snapshot' ||
       ctx.isReconciliationOwed(queryId)
     ) {
       continue
@@ -265,15 +267,17 @@ function seedMaterializedFind<TMeta extends Record<string, unknown>>(
 function pinnedIds<TMeta extends Record<string, unknown>>(
   query: LocalQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
-): ItemId[] | null {
+): { field: string; ids: ItemId[] } | null {
   const isId = (value: unknown): value is ItemId =>
     typeof value === 'string' || typeof value === 'number'
   for (const [field, value] of Object.entries(queryOfParams(query.desc.params) ?? {})) {
     if (!ctx.isIdField(query.desc.serviceName, field)) continue
-    if (isId(value)) return [value]
+    if (isId(value)) return { field, ids: [value] }
     if (value === null || typeof value !== 'object') return null
     const { $in, ...rest } = value as { $in?: unknown }
-    return Array.isArray($in) && $in.every(isId) && Object.keys(rest).length === 0 ? $in : null
+    return Array.isArray($in) && $in.every(isId) && Object.keys(rest).length === 0
+      ? { field, ids: $in }
+      : null
   }
   return null
 }
@@ -288,15 +292,16 @@ function seedPinnedFind<TMeta extends Record<string, unknown>>(
   if (!compare || !service || !(query.config as FindQueryConfig<unknown, unknown>).allPages) {
     return null
   }
-  const ids = pinnedIds(query, ctx)
+  const pinned = pinnedIds(query, ctx)
+  if (!pinned) return null
+  const { field, ids } = pinned
   // A missing row may not exist at all; only the server can say. Nor can local state
-  // answer for a row cached under another spelling of its id (`'1'` for `1`): the
-  // server may match it, but the query's own id filter would not.
-  const isCached = (id: ItemId) => {
-    const entity = service.entities.get(entityKey(id))
-    return entity !== undefined && service.getId(entity) === id
-  }
-  if (!ids?.every(isCached)) return null
+  // answer when the row cached under an id is not the one the filter pins: it holds
+  // another spelling of the id (`1` for `'1'`), or is keyed by another field (`id`
+  // for `_id`). The server may match a row there that the cache cannot find.
+  const isCached = (id: ItemId) =>
+    (service.entities.get(entityKey(id)) as Record<string, unknown> | undefined)?.[field] === id
+  if (!ids.every(isCached)) return null
 
   const selected = selectFind(
     query,

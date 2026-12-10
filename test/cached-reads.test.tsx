@@ -136,6 +136,19 @@ test('a cached row no query vouches for is shown and revalidated', async t => {
   t.is(people.counts.get, 1)
 })
 
+test('a snapshot does not vouch for the rows it loaded', async t => {
+  const { figbird, people } = createApp()
+  // A snapshot is not reconciled after missed events, so its row may be out of date.
+  await load(t, figbird.query(q.people.limit(2).snapshot()))
+
+  const detail = figbird.query(q.people.get(1))
+  t.teardown(detail.subscribe(() => {}))
+  t.like(detail.getSnapshot(), { status: 'success', isFetching: true, data: { id: 1 } })
+
+  await waitFor(() => !detail.getSnapshot().isFetching, 'the revalidation')
+  t.is(people.counts.get, 1)
+})
+
 test('get(id) on a materialized service starts from the cache', async t => {
   const { figbird, people } = createApp()
   await load(t, figbird.query(q.people.all()))
@@ -350,6 +363,13 @@ test('a find pinned to ids starts from the cache only when its answer is knowabl
     figbird.query(
       q.teams
         .where({ id: { $in: ['1', '2'] } } as never)
+        .orderBy('id')
+        .all(),
+    ),
+    // The rows are cached by `id`, so the cache cannot find rows by another id-like field.
+    figbird.query(
+      q.teams
+        .where({ _id: { $in: [1, 2] } } as never)
         .orderBy('id')
         .all(),
     ),
