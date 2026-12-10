@@ -1039,12 +1039,15 @@ export class QueryStore<
       }
       for (const holderId of holderIds) {
         const holder = service.queries.get(holderId)
-        // The row changed while the service missed events. A holder whose request went
+        // The row changed while the service missed events (a reconnect or
+        // `refetch(service)` since this list last synced). A holder whose request went
         // out since then already asks the server for it.
-        const trustedFrom = service.trustedFrom ?? 0
+        const trustedFrom = service.trustedFrom
         const sentAt = this.#executions.get(holderId)?.attemptSyncedAt
         if (
-          (previousSyncedAt ?? -1) < trustedFrom &&
+          trustedFrom !== undefined &&
+          previousSyncedAt !== undefined &&
+          previousSyncedAt < trustedFrom &&
           sentAt !== undefined &&
           sentAt >= trustedFrom
         ) {

@@ -129,3 +129,62 @@ for (const trigger of ['reconnect', 'refetch(service)'] as const) {
     t.is(calls.length, 1, calls.join(' | '))
   })
 }
+
+test('a list refetch that drops a row asks a holder whose older request is still out', async t => {
+  const { people, mount } = app(t)
+  const active = await mount(q.people.where({ status: 'active' }).all())
+  const person = await mount(q.people.get(1))
+
+  // The get's request reads the row before it changes, and lands after the list's.
+  let release!: () => void
+  const held = new Promise<void>(resolve => (release = resolve))
+  const get = people.get
+  people.get = (async (id: number, params: never) => {
+    const result = await get(id, params)
+    await held
+    return result
+  }) as never
+  person.refetch()
+  await sleep(10)
+  people.get = get
+
+  people.data[1] = { id: 1, name: 'a', status: 'archived', teamId: 2 }
+  active.refetch()
+  await waitFor(() => !active.getSnapshot().isFetching, 'the list refetch')
+  release()
+  await waitFor(
+    () => (person.getSnapshot().data as Person | null)?.status === 'archived',
+    'the get to follow the server',
+  )
+  t.pass()
+})
+
+test('a seeded ids list that drops a row asks a holder whose older request is still out', async t => {
+  const { people, mount } = app(t)
+  await mount(q.people.where({ status: 'active' }).all())
+  const person = await mount(q.people.get(1))
+
+  let release!: () => void
+  const held = new Promise<void>(resolve => (release = resolve))
+  const get = people.get
+  people.get = (async (id: number, params: never) => {
+    const result = await get(id, params)
+    await held
+    return result
+  }) as never
+  person.refetch()
+  await sleep(10)
+  people.get = get
+
+  // Answered from the cached rows, so never synced; its first response drops row 1.
+  const pinned = await mount(q.people.where({ id: { $in: [1, 2] }, teamId: 2 }).all())
+  people.data[1] = { id: 1, name: 'a', status: 'active', teamId: 3 }
+  pinned.refetch()
+  await waitFor(() => !pinned.getSnapshot().isFetching, 'the ids list')
+  release()
+  await waitFor(
+    () => (person.getSnapshot().data as Person | null)?.teamId === 3,
+    'the get to follow the server',
+  )
+  t.pass()
+})
