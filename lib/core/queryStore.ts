@@ -1227,7 +1227,18 @@ export class QueryStore<
       if (!query) return
 
       shouldRefetch = this.#executions.get(queryId)?.followup !== undefined
-      if (isLocallyMaintainedAllQuery(query) && query.fetchedFromServer === true) {
+      if (service.materialized?.queryId === queryId) {
+        // The root vouches for reads while it refetches, so any of them may have been
+        // settled against rows its failed refetch would have corrected.
+        derivedQueryIds = [...service.queries.values()]
+          .filter(
+            other =>
+              other.queryId !== queryId &&
+              other.state.status === 'success' &&
+              queryPolicy(other.maintenance).mergeEvents,
+          )
+          .map(other => other.queryId)
+      } else if (isLocallyMaintainedAllQuery(query) && query.fetchedFromServer === true) {
         derivedQueryIds = cacheAnsweredQueryIds(service, queryId)
       }
 

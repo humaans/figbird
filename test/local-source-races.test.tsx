@@ -347,3 +347,41 @@ test('query.refetch() of a get a filtered list holds makes no request', async t 
   t.is(people.counts.get, 0)
   t.like(detail.getSnapshot().data, { name: 'Alan' })
 })
+
+test('a narrower find is revalidated when the unfiltered root fails its reconnect refetch', async t => {
+  const { figbird, io, people } = reconnectApp(t)
+  const find = people.find.bind(people)
+  let failNext = false
+  let failed = false
+  people.find = async (params: { query?: Record<string, unknown> }) => {
+    if (params?.query?.teamId === undefined) {
+      if (failNext) {
+        failNext = false
+        failed = true
+        throw new Error('offline')
+      }
+      // The root answers later than the narrower find.
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    return find(params)
+  }
+  const root = figbird.query(q.people.all())
+  const team = figbird.query(q.people.where({ teamId: 2 }).orderBy('id').all())
+  t.teardown(root.subscribe(() => {}))
+  t.teardown(team.subscribe(() => {}))
+  await waitFor(
+    () => root.getSnapshot().status === 'success' && team.getSnapshot().status === 'success',
+    'load',
+  )
+  await flushTasks()
+
+  people.data[3] = { ...alan, name: 'Alan T.' }
+  failNext = true
+  io.emit('reconnect')
+  await waitFor(() => failed, 'the root refetch to fail')
+  await waitFor(
+    () => (team.getSnapshot() as { data?: Person[] }).data?.[0]?.name === 'Alan T.',
+    'the narrower find to follow the server',
+  )
+  t.pass()
+})
