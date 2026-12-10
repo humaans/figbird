@@ -493,7 +493,7 @@ test('a find answered from a filtered .all() follows it when it refetches', asyn
   await waitFor(() => team.getSnapshot().data?.length === 2, 'the refetched list')
   t.deepEqual(team.getSnapshot().data, [ada, { ...alan, teamId: 1 }])
   await flushTasks()
-  t.is(people.counts.find, finds + 2, 'refetch(service) asks the server for every read')
+  t.is(people.counts.find, finds + 1, 'the narrower list waits for the list it narrows')
 
   // A row deleted with no event is simply missing from the list's response, so only
   // recomputing from the list's new rows drops it when the list alone refetches.
@@ -501,7 +501,7 @@ test('a find answered from a filtered .all() follows it when it refetches', asyn
   active.refetch()
   await waitFor(() => team.getSnapshot().data?.length === 1, 'the deleted row to go')
   t.deepEqual(team.getSnapshot().data, [ada])
-  t.is(people.counts.find, finds + 3)
+  t.is(people.counts.find, finds + 2)
 })
 
 test('a get answered from a filtered .all() asks the server for a row the list dropped', async t => {
@@ -647,7 +647,8 @@ test('reads answered from a filtered .all() ask the server when its reconnect re
       team.getSnapshot().data?.[0]?.name === 'Alan T.',
     'the reads to follow the server',
   )
-  t.is(people.counts.get, 1)
+  // The get waited for the narrower list's own refetch rather than asking too.
+  t.is(people.counts.get, 0)
 })
 
 test('a find pinned to ids is as fresh as its oldest row', async t => {

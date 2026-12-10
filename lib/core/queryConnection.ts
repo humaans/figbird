@@ -6,6 +6,7 @@ import type { QueryTelemetry } from './queryTelemetry.js'
 import type { Query, ServiceState } from './queryTypes.js'
 import type { ReconcileScheduler } from './reconcileScheduler.js'
 import { isWithinStaleTime } from './staleTime.js'
+import { isLocallyMaintainedAllQuery } from './windowMaintenance.js'
 
 /**
  * Where the store learns whether the tab is visible. Injectable for tests and
@@ -77,6 +78,8 @@ export interface QueryConnectionHost<TMeta extends Record<string, unknown>> {
   isDisposed(): boolean
   getState(): Map<string, ServiceState<TMeta>>
   listenerCount(queryId: string): number
+  /** Events may have been missed: no cached rows vouch for others until refetched. */
+  missedEvents(): void
 }
 
 /**
@@ -322,6 +325,7 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
 
   #activePendingReconciliationQueries(): Array<{ queryId: string; force: boolean }> {
     const queryIds = new Map<string, boolean>()
+    const lists = new Set<string>()
     for (const service of this.#host.getState().values()) {
       // Materialization roots reconcile even with no subscribers — every local read
       // depends on their completeness, and events may have been missed while offline.
@@ -331,6 +335,7 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
         const root = service.queries.get(service.materialized.queryId)
         if (root && this.#host.reconciliation.isOwed(root.queryId)) {
           queryIds.set(root.queryId, true)
+          lists.add(root.queryId)
         }
       }
       for (const query of service.queries.values()) {
@@ -341,10 +346,14 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
           this.#host.listenerCount(query.queryId) > 0
         ) {
           queryIds.set(query.queryId, false)
+          if (isLocallyMaintainedAllQuery(query)) lists.add(query.queryId)
         }
       }
     }
-    return [...queryIds].map(([queryId, force]) => ({ queryId, force }))
+    // Lists go first, so the reads they will answer can wait for them.
+    return [...queryIds]
+      .map(([queryId, force]) => ({ queryId, force }))
+      .sort((a, b) => Number(lists.has(b.queryId)) - Number(lists.has(a.queryId)))
   }
 
   #refetchActiveQueries(
@@ -368,8 +377,10 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
   ): void {
     // Missed events leave every maintained query owing a reconcile. Without them,
     // only reconciliations already owed run, such as a refetch that gave up.
-    if (missedEvents) this.#markReconciliationPending()
-    else if (this.#activePendingReconciliationQueries().length === 0) return
+    if (missedEvents) {
+      this.#host.missedEvents()
+      this.#markReconciliationPending()
+    } else if (this.#activePendingReconciliationQueries().length === 0) return
     if (this.#reconnectSweepTimer) return
     const [min, max] = this.#reconnectJitter
     const delay = min === max ? min : min + Math.floor(Math.random() * (max - min + 1))

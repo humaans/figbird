@@ -897,13 +897,9 @@ we double-check).
 - **`.all()`** (builder verb) — exhaustive fetch: drain every page of every matching row, so
   the server's default page cap never truncates the result. Filtered, it yields a complete
   slice — complete for its own filter, maintained by local realtime merges (an event either
-  matches the filter or doesn't); it does not materialize the service. While the server last
-  answered it, no events may have been missed, and it is not refetching, the slice answers
-  locally a get of any row it holds (a row a refetch drops is missing from the response, so no
-  slice vouches for it until the server writes it again, and the queries holding it ask the
-  server; reads answered from the cache also ask the server when the slice fails to refetch,
-  and `figbird.refetch(service)` owes unmounted slices a refetch and refetches mounted ones
-  before other reads, so no read is answered from rows about to change), and any matcher-decidable find whose filter keeps every condition of the slice's
+  matches the filter or doesn't); it does not materialize the service. While it is current (see
+  "When a list vouches" below), the slice answers locally a get of any row it holds, and any
+  matcher-decidable find whose filter keeps every condition of the slice's
   filter, or narrows a plain value or bare `$in` list to a subset of its values, and may add
   more (`{ status: 'a', teamId }` from `{ status: { $in: ['a', 'b'] } }`, or a relation leaf
   that adds `personId: { $in }` to `{ $asOf }`). Other operators must match exactly. A slice
@@ -1917,3 +1913,29 @@ Apps do not mount a component or expose an enable/disable preference API.
 
 Status: **implemented** — shared panel, Chrome Manifest V3 package, and Firefox Manifest
 V2 package, with repository builds for unpacked QA and store-ready zip archives.
+
+## When a list vouches
+
+A locally maintained `.all()` answers other reads only while its rows are known current. Each
+service counts the moments its cached rows may have stopped matching the server (`syncSeq`):
+
+- `trustedFrom`: a reconnect that may have missed events, or `figbird.refetch(service)`. Rows
+  no query holds leave the cache then, since nothing would refetch them.
+- `requiredAt` per query: the query was asked to reconcile, for any reason (an event it could
+  not apply, a failed refetch, a row another list's refetch dropped while this query held it).
+
+A server answer is current as of the count read when its request was sent (the fetch journal
+replays events that arrive meanwhile); an answer read from a list is current as of that list.
+A list vouches when it settled with no error and is current as of both its service's
+`trustedFrom` and its own `requiredAt`. There is no other rule: a list revalidating for
+`staleTime` keeps vouching, and one refetching because it may be stale does not until an answer
+requested after that moment lands.
+
+A reconcile whose answer a list now refetching will vouch for waits for that list rather than
+asking the server too, so reconnecting or calling `figbird.refetch(service)` costs one request
+per list, as before. When the list lands, fails, is discarded, or goes away, the waiting reads
+plan again: answered locally, or from the server.
+
+A row a refetched list drops is missing from its response, so the other queries holding it are
+asked to reconcile (and stop vouching until answered); a dropped row nothing else holds leaves
+the cache.

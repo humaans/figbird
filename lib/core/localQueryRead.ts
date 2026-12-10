@@ -16,7 +16,8 @@ import { isLocallyMaintainedAllQuery, windowLimit } from './windowMaintenance.js
 
 export interface LocalReadContext<TMeta extends Record<string, unknown>> {
   service(serviceName: string): ServiceState<TMeta> | undefined
-  isReconciliationOwed(queryId: string): boolean
+  /** The `syncSeq` the query's fetch in flight read when it started, if one is in flight. */
+  inFlightSyncedAt(queryId: string): number | undefined
   hasOptimisticCreate(serviceName: string, id: ItemId): boolean
   /** Whether `field` holds the id the service's entity cache is keyed by. */
   isIdField(serviceName: string, field: string): boolean
@@ -32,6 +33,21 @@ type LocalQuery<TMeta extends Record<string, unknown>> = Pick<
 
 type Compare = NonNullable<Query['maintenance']['compare']>
 
+/** A read answered from local state, and the `syncSeq` it is known current as of. */
+export interface LocalAnswer<TMeta> {
+  response: QueryResponse<unknown, TMeta | undefined>
+  syncedAt: number | undefined
+}
+
+/**
+ * How a reconcile can be answered: from a list now, from a list whose fetch in flight
+ * will make it current, or only by the server.
+ */
+export type ReconcilePlan<TMeta> =
+  | { kind: 'local'; answer: LocalAnswer<TMeta> }
+  | { kind: 'wait'; sourceId: string }
+  | { kind: 'network' }
+
 /** How a query starts when local state already holds its answer. */
 export interface CacheSeed<TMeta> {
   data: unknown
@@ -39,6 +55,8 @@ export interface CacheSeed<TMeta> {
   meta?: TMeta
   /** When the seeded rows were last fetched; undefined when no settled query vouches for them. */
   fetchedAt: number | undefined
+  /** The `syncSeq` the rows are current as of, when a trusted list answered them. */
+  syncedAt?: number | undefined
 }
 
 /**
@@ -99,9 +117,7 @@ export function seedFromCache<TMeta extends Record<string, unknown>>(
   if (query.config.skip || queryPolicy(query.maintenance).rowSource !== 'entities') return null
   if (query.desc.method === 'get') {
     const cached = cachedGetRow(query, ctx)
-    return (
-      cached && { data: cached.entity, fetchedAt: rowFetchedAt(cached.service, cached.id, ctx) }
-    )
+    return cached && { data: cached.entity, fetchedAt: rowFetchedAt(cached.service, cached.id) }
   }
   return seedMaterializedFind(query, ctx) ?? seedPinnedFind(query, ctx)
 }
@@ -110,10 +126,7 @@ export function seedFromCache<TMeta extends Record<string, unknown>>(
 function rowFetchedAt<TMeta extends Record<string, unknown>>(
   service: ServiceState<TMeta>,
   id: ItemId,
-  ctx: LocalReadContext<TMeta>,
 ): number | undefined {
-  // A row a refetched list dropped may be outdated wherever it is held.
-  if (service.suspectIds?.has(entityKey(id))) return undefined
   let fetchedAt: number | undefined
   for (const queryId of service.itemQueryIndex.get(entityKey(id)) ?? []) {
     const owner = service.queries.get(queryId)
@@ -125,7 +138,7 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
       // not reconciled after missed events: neither knows how current the row is.
       owner.maintenance.isProjection ||
       queryPolicy(owner.maintenance).responseMode === 'snapshot' ||
-      ctx.isReconciliationOwed(queryId)
+      !isSynced(owner, service)
     ) {
       continue
     }
@@ -135,36 +148,127 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
 }
 
 /**
- * Answer a get's fetch without a roundtrip when local state is authoritative for
- * its row. Pending optimistic creates are readable before the server acknowledges
- * them. Otherwise the row must belong to a complete query (see `isCompleteSource`),
- * filtered or not: realtime events and reconciliation keep that query's rows
- * current, the same soundness argument local finds rely on. A row a refetch drops
- * from such a query sends this get back to the server, and no query vouches for it
- * until the server returns it (see `ServiceState.suspectIds`).
+ * Answer a read without a roundtrip when local state is authoritative for it: a get
+ * of a row a trusted list holds, or a find whose filter narrows a trusted list's (see
+ * `isTrustedList`). Pending optimistic creates are readable before the server
+ * acknowledges them.
  */
-export function tryLocalGet<TMeta extends Record<string, unknown>>(
+export function readLocal<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
   ctx: LocalReadContext<TMeta>,
-): QueryResponse<unknown, TMeta | undefined> | null {
+  sources?: readonly Query<unknown, TMeta, unknown>[],
+): LocalAnswer<TMeta> | null {
+  if (query.desc.method === 'get') return readLocalGet(query, ctx)
+  const source = materializedFindSource(query, ctx, sources)
+  if (!source) return null
+  const selected = selectFind(
+    query,
+    { ...source, ids: source.root.rows.ids },
+    windowLimit(query),
+    ctx,
+  )
+  return selected && { response: selected, syncedAt: source.root.syncedAt }
+}
+
+function readLocalGet<TMeta extends Record<string, unknown>>(
+  query: Query<unknown, TMeta, unknown>,
+  ctx: LocalReadContext<TMeta>,
+): LocalAnswer<TMeta> | null {
   const cached = cachedGetRow(query, ctx)
   if (!cached) return null
   const { service, id, entity } = cached
-  let inCompleteSource = false
+  const response = { data: entity } as QueryResponse<unknown, TMeta | undefined>
+  let syncedAt: number | undefined
   for (const ownerId of service.itemQueryIndex.get(entityKey(id)) ?? []) {
     const owner = service.queries.get(ownerId)
-    if (!owner || !isCompleteSource(owner, ctx)) continue
-    inCompleteSource = true
-    break
+    if (!owner || !isTrustedList(owner, service)) continue
+    syncedAt = Math.max(syncedAt ?? -Infinity, owner.syncedAt!)
   }
+  if (syncedAt !== undefined) return { response, syncedAt }
   if (
-    !inCompleteSource &&
-    (!queryPolicy(query.maintenance).mergeEvents ||
-      !ctx.hasOptimisticCreate(query.desc.serviceName, id))
+    queryPolicy(query.maintenance).mergeEvents &&
+    ctx.hasOptimisticCreate(query.desc.serviceName, id)
   ) {
-    return null
+    return { response, syncedAt: undefined }
   }
-  return { data: entity } as QueryResponse<unknown, TMeta | undefined>
+  return null
+}
+
+/**
+ * How a reconcile of `query` can be settled. A list whose request now out was sent
+ * after every moment its rows may have gone stale will vouch when the answer lands,
+ * so the read waits for it rather than asking the server too.
+ */
+export function planReconcile<TMeta extends Record<string, unknown>>(
+  query: Query<unknown, TMeta, unknown>,
+  ctx: LocalReadContext<TMeta>,
+): ReconcilePlan<TMeta> {
+  const answer = readLocal(query, ctx)
+  if (answer) return { kind: 'local', answer }
+  const service = ctx.service(query.desc.serviceName)
+  if (!service) return { kind: 'network' }
+  const landsTrusted = (list: Query<unknown, TMeta, unknown>): boolean => {
+    const startedAt = ctx.inFlightSyncedAt(list.queryId)
+    return (
+      startedAt !== undefined &&
+      list.queryId !== query.queryId &&
+      isLocallyMaintainedAllQuery(list) &&
+      !list.config.skip &&
+      startedAt >= requiredSync(list, service)
+    )
+  }
+  if (query.desc.method === 'get') {
+    const cached = cachedGetRow(query, ctx)
+    if (!cached) return { kind: 'network' }
+    for (const ownerId of service.itemQueryIndex.get(entityKey(cached.id)) ?? []) {
+      const owner = service.queries.get(ownerId)
+      if (owner && landsTrusted(owner)) return { kind: 'wait', sourceId: ownerId }
+    }
+    return { kind: 'network' }
+  }
+  if (!localFindOrder(query)) return { kind: 'network' }
+  for (const list of service.queries.values()) {
+    if (landsTrusted(list) && narrows(service, query, list)) {
+      return { kind: 'wait', sourceId: list.queryId }
+    }
+  }
+  return { kind: 'network' }
+}
+
+/**
+ * Write a local answer as the query's rows, which are then current as of the list
+ * they were read from. A list read from a trusted list is complete for its own
+ * filter, so it can vouch in turn.
+ */
+export function commitLocalAnswer<TMeta extends Record<string, unknown>>(
+  service: ServiceState<TMeta>,
+  query: Query<unknown, TMeta, unknown>,
+  answer: LocalAnswer<TMeta>,
+): 'changed' | 'unchanged' {
+  const { data, meta } = answer.response as { data: unknown; meta?: TMeta }
+  const previous = query.state.data
+  const same =
+    query.state.status === 'success' &&
+    (Array.isArray(previous) && Array.isArray(data)
+      ? previous.length === data.length && previous.every((row, index) => row === data[index])
+      : previous === data) &&
+    (meta === undefined || sameValue(query.state.meta, meta))
+  service.requiredAt?.delete(query.queryId)
+  if (same && query.syncedAt === answer.syncedAt) return 'unchanged'
+  commitQuery(service, {
+    ...query,
+    syncedAt: answer.syncedAt,
+    state: same
+      ? query.state
+      : {
+          status: 'success',
+          data,
+          meta: meta ?? query.state.meta,
+          isFetching: query.state.isFetching,
+          error: null,
+        },
+  })
+  return same ? 'unchanged' : 'changed'
 }
 
 export function hasMaterializedFindSource<TMeta extends Record<string, unknown>>(
@@ -176,69 +280,56 @@ export function hasMaterializedFindSource<TMeta extends Record<string, unknown>>
 }
 
 /**
- * A settled `.all()` query the server answered, holding every row its filter
- * matches and kept so by realtime: the materialized root is the unfiltered case, and
- * a filtered `.all()` is complete for its own filter. Local reads may trust such a
- * query until it fails, misses events, or (if filtered) refetches. A query answered
- * from local state is derived, not a source.
+ * The one test of whether a query's rows may answer other reads. A list vouches when
+ * it holds every row its filter matches and realtime keeps it so, and its rows are
+ * current as of every moment since which the service or the list itself may have
+ * missed changes (see `ServiceState.syncSeq`).
  */
-function isCompleteSource<TMeta extends Record<string, unknown>>(
+function isTrustedList<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
-  ctx: LocalReadContext<TMeta>,
+  service: ServiceState<TMeta>,
 ): boolean {
   return (
     isLocallyMaintainedAllQuery(query) &&
     !query.config.skip &&
     query.state.status === 'success' &&
     query.state.error === null &&
-    query.fetchedFromServer === true &&
-    !ctx.isReconciliationOwed(query.queryId) &&
-    !(query.state.isFetching && !isMaterializedRoot(query, ctx)) &&
-    !holdsSuspectRow(query, ctx)
+    isSynced(query, service)
   )
 }
 
-/**
- * The unfiltered root's refetch diffs every row, so it stays trusted while in flight.
- * A filtered list's refetch may change rows other reads would take from it, so reads
- * settled against it meanwhile would miss what it lands, or never see it if it fails.
- */
-function isMaterializedRoot<TMeta extends Record<string, unknown>>(
+/** Whether a query's rows are current as of every moment they may have gone stale. */
+function isSynced<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
-  ctx: LocalReadContext<TMeta>,
+  service: ServiceState<TMeta>,
 ): boolean {
-  return ctx.service(query.desc.serviceName)?.materialized?.queryId === query.queryId
+  return query.syncedAt !== undefined && query.syncedAt >= requiredSync(query, service)
 }
 
-function holdsSuspectRow<TMeta extends Record<string, unknown>>(
+/** The `syncSeq` a query's rows must be current as of to vouch for other reads. */
+function requiredSync<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
-  ctx: LocalReadContext<TMeta>,
-): boolean {
-  const service = ctx.service(query.desc.serviceName)
-  if (!service?.suspectIds?.size) return false
-  for (const id of service.suspectIds) {
-    if (service.itemQueryIndex.get(id)?.has(query.queryId)) return true
-  }
-  return false
+  service: ServiceState<TMeta>,
+): number {
+  return Math.max(service.trustedFrom ?? 0, service.requiredAt?.get(query.queryId) ?? 0)
 }
 
 /**
- * The complete queries local finds derive from: every complete query that no other
- * complete query covers. Derived finds recompute from these on each event, so a
- * source must be maintained by events itself rather than derived from another
- * source. Of two queries with the same filter, the one with the lower id is the source.
+ * The trusted lists local finds derive from: every trusted list that no other covers.
+ * Derived finds recompute from these on each event, so a source must be maintained
+ * by events itself rather than derived from another source. Of two lists with the
+ * same filter, the one with the lower id is the source.
  */
 export function localFindSources<TMeta extends Record<string, unknown>>(
   service: ServiceState<TMeta>,
-  ctx: LocalReadContext<TMeta>,
 ): Query<unknown, TMeta, unknown>[] {
-  const complete: Query<unknown, TMeta, unknown>[] = []
+  const trusted: Query<unknown, TMeta, unknown>[] = []
   for (const query of service.queries.values()) {
-    if (isCompleteSource(query, ctx)) complete.push(query)
+    if (isTrustedList(query, service)) trusted.push(query)
   }
-  return complete.filter(
+  return trusted.filter(
     query =>
-      !complete.some(
+      !trusted.some(
         other =>
           other !== query &&
           narrows(service, query, other) &&
@@ -364,7 +455,7 @@ function materializedFindSource<TMeta extends Record<string, unknown>>(
   const compare = localFindOrder(query)
   const service = ctx.service(query.desc.serviceName)
   if (!compare || !service) return null
-  const source = (sources ?? localFindSources(service, ctx)).find(
+  const source = (sources ?? localFindSources(service)).find(
     candidate => candidate.queryId !== query.queryId && narrows(service, query, candidate),
   )
   // A list of sources may be held across commits, which replace query objects; the
@@ -406,20 +497,6 @@ function selectFind<TMeta extends Record<string, unknown>>(
   }
 }
 
-/** Select a deterministically ordered find from a complete local service. */
-export function selectMaterializedFind<TMeta extends Record<string, unknown>>(
-  query: Query<unknown, TMeta, unknown>,
-  ctx: LocalReadContext<TMeta>,
-  sources?: readonly Query<unknown, TMeta, unknown>[],
-): { data: unknown[]; meta: TMeta } | null {
-  const source = materializedFindSource(query, ctx, sources)
-  // The root owns exhaustive membership. The entity cache may also contain rows
-  // discovered by sibling queries, which must not widen derived local finds.
-  return (
-    source && selectFind(query, { ...source, ids: source.root.rows.ids }, windowLimit(query), ctx)
-  )
-}
-
 function seedMaterializedFind<TMeta extends Record<string, unknown>>(
   query: LocalQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
@@ -430,7 +507,9 @@ function seedMaterializedFind<TMeta extends Record<string, unknown>>(
   // What `windowLimit` reports for a query with no served page yet.
   const limit = config.allPages ? undefined : query.maintenance.limit
   const selected = selectFind(query, { ...source, ids: source.root.rows.ids }, limit, ctx)
-  return selected && { ...selected, fetchedAt: source.root.fetchedAt }
+  return (
+    selected && { ...selected, fetchedAt: source.root.fetchedAt, syncedAt: source.root.syncedAt }
+  )
 }
 
 /**
@@ -487,13 +566,14 @@ function seedPinnedFind<TMeta extends Record<string, unknown>>(
   // is as old as its oldest row, and unvouched for when any row is.
   let fetchedAt = ids.length === 0 ? ctx.now() : undefined
   for (const id of ids) {
-    const rowAt = rowFetchedAt(service, id, ctx)
+    const rowAt = rowFetchedAt(service, id)
     if (rowAt === undefined) return { ...selected, fetchedAt: undefined }
     fetchedAt = Math.min(fetchedAt ?? rowAt, rowAt)
   }
   return { ...selected, fetchedAt }
 }
 
+/** Recompute a find from the list it narrows, when one vouches for it. */
 export function reapplyMaterializedFind<TMeta extends Record<string, unknown>>(
   service: ServiceState<TMeta>,
   query: Query<unknown, TMeta>,
@@ -503,20 +583,6 @@ export function reapplyMaterializedFind<TMeta extends Record<string, unknown>>(
   if (!queryPolicy(query.maintenance).mergeEvents || query.state.status !== 'success') {
     return 'unavailable'
   }
-  const local = selectMaterializedFind(query, ctx, sources)
-  if (!local) return 'unavailable'
-  const previous = query.state.data
-  if (
-    Array.isArray(previous) &&
-    previous.length === local.data.length &&
-    previous.every((row, index) => row === local.data[index]) &&
-    sameValue(query.state.meta, local.meta)
-  ) {
-    return 'unchanged'
-  }
-  commitQuery(service, {
-    ...query,
-    state: { ...query.state, data: local.data, meta: local.meta },
-  })
-  return 'changed'
+  const answer = query.desc.method === 'find' ? readLocal(query, ctx, sources) : null
+  return answer ? commitLocalAnswer(service, query, answer) : 'unavailable'
 }

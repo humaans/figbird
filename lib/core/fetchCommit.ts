@@ -57,6 +57,7 @@ export function buildFetchCommit<TMeta>({
   isItemStale,
   meta,
   fetchedAt,
+  syncedAt,
   cause,
 }: EntityAccess & {
   service: ServiceState<TMeta>
@@ -67,6 +68,8 @@ export function buildFetchCommit<TMeta>({
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
   fetchedAt: number
+  /** The `syncSeq` the answer is current as of; see `ServiceState.syncSeq`. */
+  syncedAt: number | undefined
   cause?: TraceCause
 }): FetchCommitPlan<TMeta> {
   const policy = queryPolicy(query.maintenance)
@@ -162,7 +165,7 @@ export function buildFetchCommit<TMeta>({
       ...query,
       observedPageCap,
       fetchedAt,
-      fetchedFromServer: source === 'server',
+      syncedAt,
       state: {
         status: 'success',
         data: rebased.data,

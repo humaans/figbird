@@ -7,8 +7,12 @@
   relations that filter by the same condition. Before, only an unfiltered `.all()` did. Like
   the list itself, these reads are kept current by realtime events rather than `staleTime` or
   a query's own `refetch()`, so they need a service that sends events; use `.server()` to
-  always ask the server. `figbird.refetch(service)` still asks the server for every read, and
-  a filtered list does not answer other reads while it refetches.
+  always ask the server. A list stops answering other reads from the moment it may have missed
+  changes (a reconnect, `figbird.refetch(service)`, or a reconcile) until its refetch lands;
+  reads it will answer wait for that refetch rather than asking the server too.
+- After a reconnect or `figbird.refetch(service)`, records no query holds leave the cache, and so
+  does a record a list's refetch drops when nothing else holds it. A window or a rolled-back
+  optimistic mutation no longer brings back such a record's outdated copy.
 - An `.all()` find with no `.orderBy()` is now answered from a loaded list too. It keeps the
   order it shows, with new rows in the list's order. Before, only sorted finds were.
 
