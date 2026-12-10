@@ -126,11 +126,11 @@ query result, not the whole entity cache, otherwise broader cached data can leak
 relations.
 
 A query result may still start from the entity cache when the cache provably holds its answer: a
-get whose row is cached, a find on a materialized service, and an ordered `.all()` find pinned to
-ids that are all cached (the shape of a `one` relation's leaf). The seed is that query's own
-result, as fresh as the queries that loaded its rows, and `staleTime` decides whether it is
-revalidated. A find that asks which rows match, such as a `many` relation's leaf, is never
-answered from an incomplete cache.
+get whose row is cached, a find that narrows a complete `.all()` (see below), and an `.all()`
+find pinned to ids that are all cached (the shape of a `one` relation's leaf). The seed is that
+query's own result, as fresh as the queries that loaded its rows, and `staleTime` decides whether
+it is revalidated. A find that asks which rows match, such as a `many` relation's leaf, is
+never answered from an incomplete cache.
 
 Realtime events are hints, not a complete correctness mechanism. An event can patch an entity,
 invalidate a query, trigger a window refill, or cause missing relation leaves to be fetched. If
@@ -338,7 +338,7 @@ set, so they make the root server-authoritative (`relational-filter` in `explain
 Open questions:
 
 - Cross-relation filters that span sibling relations (`'assignee.teamId': X AND
-'reviewer.role': 'admin'`). Should work by extension of the same matcher rules; document
+  'reviewer.role': 'admin'`). Should work by extension of the same matcher rules; document
   explicitly when implemented.
 
 ## Ordering And Completeness
@@ -896,16 +896,23 @@ we double-check).
   reads of the same filters must not share an entry. `explain()` reports `realtime: 'manual'`.
 - **`.all()`** (builder verb) — exhaustive fetch: drain every page of every matching row, so
   the server's default page cap never truncates the result. Filtered, it yields a complete
-  slice — complete for that exact query only, maintained by local realtime merges (an event
-  either matches the filter or doesn't); it does not materialize the service. Unfiltered, on
-  success the service is fully materialized: matcher-decidable finds — including sorted/limited
-  windows — are answered locally by a small local executor (matcher filter + `$sort` comparator
-  - slice), realtime events maintain the set (windowed subsets recompute locally, no network),
-    and the materialization root reconciles on reconnect even with no subscribers. Refuses
-    `.limit()`/`.skip()` at the verb level (windowing contradicts "all"; `.orderBy()` is fine —
-    order doesn't affect completeness); server-only predicates still go to the server. The
-    unfiltered form is the one deliberate step toward a local database, scoped to services the
-    author explicitly opted in.
+  slice — complete for its own filter, maintained by local realtime merges (an event either
+  matches the filter or doesn't); it does not materialize the service. While it is current (see
+  "When a list vouches" below), the slice answers locally a get of any row it holds, and any
+  matcher-decidable find whose filter keeps every condition of the slice's
+  filter, or narrows a plain value or bare `$in` list to a subset of its values, and may add
+  more (`{ status: 'a', teamId }` from `{ status: { $in: ['a', 'b'] } }`, or a relation leaf
+  that adds `personId: { $in }` to `{ $asOf }`). Other operators must match exactly. A slice
+  that refetches recomputes the finds it answers. Unfiltered, on success the service is
+  fully materialized: matcher-decidable finds — including sorted/limited windows — are
+  answered locally (a window needs a sort to know its rows; an unsorted `.all()` keeps the
+  order of the rows it is read from) by a small local executor (matcher filter + `$sort`
+  comparator + slice), realtime events maintain the set (windowed subsets recompute locally, no network),
+  and the materialization root reconciles on reconnect even with no subscribers. Refuses
+  `.limit()`/`.skip()` at the verb level (windowing contradicts "all"; `.orderBy()` is fine —
+  order doesn't affect completeness); server-only predicates still go to the server. The
+  unfiltered form is the one deliberate step toward a local database, scoped to services the
+  author explicitly opted in.
 
 The recipe table:
 
@@ -1906,3 +1913,42 @@ Apps do not mount a component or expose an enable/disable preference API.
 
 Status: **implemented** — shared panel, Chrome Manifest V3 package, and Firefox Manifest
 V2 package, with repository builds for unpacked QA and store-ready zip archives.
+
+## When a list vouches
+
+A locally maintained `.all()` answers other reads only while its rows are known current. Each
+service counts the moments its cached rows may have stopped matching the server (`syncSeq`):
+
+- `trustedFrom`: a reconnect that may have missed events, or `figbird.refetch(service)`. Rows
+  no query holds leave the cache then, since nothing would refetch them.
+- `requiredAt` per query: the query was asked to reconcile, for any reason (an event it could
+  not apply, a failed refetch, a row another list's refetch dropped while this query held it).
+
+A server answer is current as of the count read when its request was sent (the fetch journal
+replays events that arrive meanwhile); an answer read from a list is current as of that list.
+A list vouches when it settled with no error and is current as of both its service's
+`trustedFrom` and its own `requiredAt`. There is no other rule: a list revalidating for
+`staleTime` keeps vouching, and one refetching because it may be stale does not until an answer
+requested after that moment lands.
+
+A read whose answer a list now refetching will vouch for waits for that list rather than
+asking the server too, so reconnecting or calling `figbird.refetch(service)` costs one request
+per list, as before. That covers reconciles, a read mounted meanwhile (it starts from the list's
+current rows, unvouched, as it would from a list revalidating), and a second subscriber. A list
+on its first load is not waited for. A queued follow-up counts as refetching. When the list
+lands, fails an attempt, is discarded, or goes away, the waiting reads plan again: answered
+locally, or from the server. A get already showing its row was removed, which the trusted
+materialized root confirms, is settled without a request.
+
+Reconciles requested together are owed before any is planned, so none is answered from a list
+that is about to be asked again, and lists are planned first. A refetched list's journaled
+events are replayed before the reads derived from it recompute.
+
+A row a refetched list drops is missing from its response, so the other queries holding it are
+asked to reconcile (and stop vouching until answered); a dropped row nothing else holds leaves
+the cache.
+
+A list's filter must mean what it says. A server that fills in a condition when a query leaves
+it out (people's `status` defaulting to active, say) returns fewer rows than the filter admits,
+and a read adding that condition would be answered from them wrongly. Send such a condition
+explicitly on every query of that service, or mark the service's reads `.server()`.

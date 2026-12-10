@@ -62,16 +62,29 @@ export function isCompleteSetQuery<TMeta>(query: Query<unknown, TMeta, unknown>)
 }
 
 /**
+ * Whether an `.all()` query holds every row its filter matches and realtime keeps it
+ * so: unpaged, matched locally, merging events, and holding whole rows. Filtered or
+ * not, such a query can answer narrower reads of the rows it holds.
+ */
+export function isLocallyMaintainedAllQuery<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
+  return (
+    query.desc.method === 'find' &&
+    !query.desc.page &&
+    'allPages' in query.config &&
+    query.config.allPages === true &&
+    query.maintenance.classification === 'local-exact' &&
+    !query.maintenance.isProjection &&
+    queryPolicy(query.maintenance).mergeEvents &&
+    !query.config.matcher
+  )
+}
+
+/**
  * Whether an unfiltered `.all()` query is realtime-maintained and may become the
  * service's materialized source of truth for local derived reads.
  */
 export function canMaterializeService<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
-  return (
-    isCompleteSetQuery(query) &&
-    query.maintenance.classification === 'local-exact' &&
-    queryPolicy(query.maintenance).mergeEvents &&
-    !query.config.matcher
-  )
+  return isCompleteSetQuery(query) && isLocallyMaintainedAllQuery(query)
 }
 
 /**

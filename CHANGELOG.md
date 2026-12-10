@@ -1,5 +1,24 @@
 # Figbird Changelog
 
+## 0.25.4
+
+- A filtered `.all()` list now answers, with no request, `.get(id)` of any record it holds and
+  finds that narrow its filter: that add conditions, or keep some of its `$in` values, such as
+  relations that filter by the same condition. Before, only an unfiltered `.all()` did. Like
+  the list itself, these reads are kept current by realtime events rather than `staleTime` or
+  a query's own `refetch()`, so they need a service that sends events; use `.server()` to
+  always ask the server. A list stops answering other reads from the moment it may have missed
+  changes (a reconnect, `figbird.refetch(service)`, or a reconcile) until its refetch lands;
+  reads it will answer, including ones mounted meanwhile, wait for that refetch rather than
+  asking the server too.
+  A list's filter must be everything the server applies: if the server fills in a condition
+  the query leaves out, send it explicitly, or use `.server()`.
+- After a reconnect or `figbird.refetch(service)`, records no query holds leave the cache, and so
+  does a record a list's refetch drops when nothing else holds it. A window or a rolled-back
+  optimistic mutation no longer brings back such a record's outdated copy.
+- An `.all()` find with no `.orderBy()` is now answered from a loaded list too. It keeps the
+  order it shows, with new rows in the list's order. Before, only sorted finds were.
+
 ## 0.25.3
 
 - Cursor-paginated lists (`.paginate()` and `useWindowQuery`) update sooner after a change:
