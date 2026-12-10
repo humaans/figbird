@@ -899,7 +899,8 @@ we double-check).
   slice — complete for its own filter, maintained by local realtime merges (an event either
   matches the filter or doesn't); it does not materialize the service. While the server last
   answered it and no events may have been missed, the slice answers locally a get of any row it
-  holds, and any matcher-decidable find whose filter keeps every condition of the slice's
+  holds (except while it refetches, since a row that left its filter is missing from the response
+  and would not be corrected), and any matcher-decidable find whose filter keeps every condition of the slice's
   filter, or narrows a plain value or bare `$in` list to a subset of its values, and may add
   more (`{ status: 'a', teamId }` from `{ status: { $in: ['a', 'b'] } }`, or a relation leaf
   that adds `personId: { $in }` to `{ $asOf }`). Other operators must match exactly. A slice

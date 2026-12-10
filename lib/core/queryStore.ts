@@ -1532,7 +1532,7 @@ export class QueryStore<
       for (const queryId of selectedQueries) {
         const query = service.queries.get(queryId)
         if (!query) continue
-        const result = this.#reapplyMaterializedFind(service, query)
+        const result = reapplyMaterializedFind(service, query, this.#localReadContext, sources)
         if (result === 'unavailable') {
           // A row local state can't decide made the local answer unprovable.
           reconcileQueryIds.add(queryId)

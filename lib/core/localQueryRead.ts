@@ -136,8 +136,8 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
  * Answer a get's fetch without a roundtrip when local state is authoritative for
  * its row. Pending optimistic creates are readable before the server acknowledges
  * them. Otherwise the row must belong to a complete query (see `isCompleteSource`),
- * filtered or not: realtime events and reconciliation keep that query's rows
- * current, the same soundness argument local finds rely on.
+ * filtered or not, that is not refetching: realtime events and reconciliation keep
+ * that query's rows current, the same soundness argument local finds rely on.
  */
 export function tryLocalGet<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
@@ -149,10 +149,13 @@ export function tryLocalGet<TMeta extends Record<string, unknown>>(
   let inCompleteSource = false
   for (const ownerId of service.itemQueryIndex.get(entityKey(id)) ?? []) {
     const owner = service.queries.get(ownerId)
-    if (owner && isCompleteSource(owner, ctx)) {
-      inCompleteSource = true
-      break
-    }
+    if (!owner || !isCompleteSource(owner, ctx)) continue
+    // A refetching list may be about to drop this row: one that left its filter
+    // while events were missed is not in its response, so nothing would correct
+    // the old row. The materialized root diffs every row, so it stays trusted.
+    if (owner.state.isFetching && service.materialized?.queryId !== ownerId) continue
+    inCompleteSource = true
+    break
   }
   if (
     !inCompleteSource &&
@@ -309,9 +312,12 @@ function materializedFindSource<TMeta extends Record<string, unknown>>(
   const compare = localFindOrder(query)
   const service = ctx.service(query.desc.serviceName)
   if (!compare || !service) return null
-  const root = (sources ?? localFindSources(service, ctx)).find(
-    source => source.queryId !== query.queryId && narrows(service, query, source),
+  const source = (sources ?? localFindSources(service, ctx)).find(
+    candidate => candidate.queryId !== query.queryId && narrows(service, query, candidate),
   )
+  // A list of sources may be held across commits, which replace query objects; the
+  // rows to read are the live query's.
+  const root = source && service.queries.get(source.queryId)
   return root ? { service, root, compare } : null
 }
 

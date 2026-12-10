@@ -493,6 +493,32 @@ test('a find answered from a filtered .all() follows it when it refetches', asyn
   t.deepEqual(team.getSnapshot().data, [ada, { ...alan, teamId: 1 }])
   await flushTasks()
   t.is(people.counts.find, finds + 1, 'only the list itself was refetched')
+
+  // A row deleted with no event is simply missing from the response, so only
+  // recomputing from the list's new rows drops it.
+  delete people.data[3]
+  figbird.refetch('people')
+  await waitFor(() => team.getSnapshot().data?.length === 1, 'the deleted row to go')
+  t.deepEqual(team.getSnapshot().data, [ada])
+  t.is(people.counts.find, finds + 2)
+})
+
+test('a get answered from a filtered .all() asks the server while the list refetches', async t => {
+  const { figbird, people } = createApp()
+  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const detail = await load(t, figbird.query(q.people.get(3)))
+  t.is(people.counts.get, 0)
+
+  // Alan leaves the list's filter with no event, as while disconnected. The list's
+  // response will not include him, so only the server can show the change.
+  people.data[3] = { ...alan, status: 'archived' }
+  figbird.refetch('people')
+  await waitFor(
+    () => !active.getSnapshot().isFetching && !detail.getSnapshot().isFetching,
+    'the refetches',
+  )
+  t.like(detail.getSnapshot().data, { status: 'archived' })
+  t.is(people.counts.get, 1)
 })
 
 test('a find pinned to ids is as fresh as its oldest row', async t => {
