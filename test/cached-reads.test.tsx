@@ -346,6 +346,13 @@ test('a find pinned to ids starts from the cache only when its answer is knowabl
         .orderBy('id')
         .all(),
     ),
+    // The rows are cached under numeric ids, which the query's own filter would not match.
+    figbird.query(
+      q.teams
+        .where({ id: { $in: ['1', '2'] } } as never)
+        .orderBy('id')
+        .all(),
+    ),
   ]
   for (const ref of refs) {
     t.teardown(ref.subscribe(() => {}))
@@ -359,6 +366,18 @@ test('a find pinned to ids starts from the cache only when its answer is knowabl
   const narrowed = figbird.query(pinned().where({ name: 'Compilers' }).orderBy('id').all())
   t.teardown(narrowed.subscribe(() => {}))
   t.like(narrowed.getSnapshot(), { status: 'success', data: [compilers] })
+
+  // No ids ask for no rows: a complete answer, with nothing left to fetch.
+  const none = figbird.query(
+    q.teams
+      .where({ id: { $in: [] } })
+      .orderBy('id')
+      .all(),
+  )
+  t.teardown(none.subscribe(() => {}))
+  t.like(none.getSnapshot(), { status: 'success', isFetching: false, data: [] })
+  await flushTasks()
+  t.is(teams.counts.find, finds + refs.length)
 })
 
 test('cache-seeded finds follow a failed optimistic mutation back', async t => {

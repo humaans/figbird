@@ -942,6 +942,7 @@ export class QueryStore<
     hasOptimisticCreate: (serviceName, id) =>
       this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
     isIdField: (serviceName, field) => this.#adapter.isIdField?.(serviceName, field) ?? false,
+    now: () => this.#clock.now(),
     findMeta: window => this.#adapter.findMeta(window),
   }
 

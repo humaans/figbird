@@ -20,6 +20,7 @@ export interface LocalReadContext<TMeta extends Record<string, unknown>> {
   hasOptimisticCreate(serviceName: string, id: ItemId): boolean
   /** Whether `field` holds the id the service's entity cache is keyed by. */
   isIdField(serviceName: string, field: string): boolean
+  now(): number
   findMeta(window: { total: number; limit: number; skip: number }): TMeta
 }
 
@@ -288,8 +289,14 @@ function seedPinnedFind<TMeta extends Record<string, unknown>>(
     return null
   }
   const ids = pinnedIds(query, ctx)
-  // A missing row may not exist at all; only the server can say.
-  if (!ids?.every(id => service.entities.has(entityKey(id)))) return null
+  // A missing row may not exist at all; only the server can say. Nor can local state
+  // answer for a row cached under another spelling of its id (`'1'` for `1`): the
+  // server may match it, but the query's own id filter would not.
+  const isCached = (id: ItemId) => {
+    const entity = service.entities.get(entityKey(id))
+    return entity !== undefined && service.getId(entity) === id
+  }
+  if (!ids?.every(isCached)) return null
 
   const selected = selectFind(
     query,
@@ -298,8 +305,9 @@ function seedPinnedFind<TMeta extends Record<string, unknown>>(
     ctx,
   )
   if (!selected) return null
-  // The seed is as old as its oldest row, and unvouched for when any row is.
-  let fetchedAt: number | undefined
+  // No ids ask for no rows, which is the whole answer as of now. Otherwise the seed
+  // is as old as its oldest row, and unvouched for when any row is.
+  let fetchedAt = ids.length === 0 ? ctx.now() : undefined
   for (const id of ids) {
     const rowAt = rowFetchedAt(service, id, ctx)
     if (rowAt === undefined) return { ...selected, fetchedAt: undefined }
