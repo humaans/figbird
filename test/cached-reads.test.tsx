@@ -6,11 +6,12 @@
  * query.
  */
 import test from 'ava'
+import { EventEmitter } from 'node:events'
 import { Suspense } from 'react'
-import { createHooks, createSchema, service } from '../lib'
+import { createHooks, createSchema, FeathersAdapter, Figbird, service } from '../lib'
 import { TestClock, flushTasks } from './clock.js'
 import { dom, it } from './dom.js'
-import { createTestApp, waitFor, type TestItem } from './helpers'
+import { createTestApp, mockFeathers, waitFor, type TestItem } from './helpers'
 import { deferred } from './mutation-test-helpers'
 
 interface Person extends TestItem {
@@ -503,7 +504,7 @@ test('a find answered from a filtered .all() follows it when it refetches', asyn
   t.is(people.counts.find, finds + 2)
 })
 
-test('a get answered from a filtered .all() asks the server while the list refetches', async t => {
+test('a get answered from a filtered .all() asks the server for a row the list dropped', async t => {
   const { figbird, people } = createApp()
   const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
   const detail = await load(t, figbird.query(q.people.get(3)))
@@ -518,6 +519,72 @@ test('a get answered from a filtered .all() asks the server while the list refet
     'the refetches',
   )
   t.like(detail.getSnapshot().data, { status: 'archived' })
+  t.is(people.counts.get, 1)
+})
+
+test('a get created before its filtered .all() also asks the server for a dropped row', async t => {
+  const { figbird, people } = createApp()
+  // The get refetches first, from the list's old row, before the list's own refetch.
+  const detail = await load(t, figbird.query(q.people.get(3)))
+  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const gets = people.counts.get
+
+  people.data[3] = { ...alan, status: 'archived' }
+  figbird.refetch('people')
+  await waitFor(
+    () =>
+      !active.getSnapshot().isFetching &&
+      !detail.getSnapshot().isFetching &&
+      detail.getSnapshot().data?.status === 'archived',
+    'the get to follow the server',
+  )
+  t.is(people.counts.get, gets + 1)
+})
+
+test('reads answered from a filtered .all() ask the server when its reconnect refetch fails', async t => {
+  const feathers = mockFeathers(
+    { people: { data: { 1: ada, 2: grace, 3: alan } } },
+    { queryAwareFind: true },
+  )
+  const io = new EventEmitter()
+  ;(feathers as unknown as { io: EventEmitter }).io = io
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+    eventBatchInterval: 0,
+    reconcileCooldown: 0,
+    reconnectJitter: 0,
+    retry: false,
+  })
+  t.teardown(() => figbird.dispose())
+  const people = feathers.service('people')
+  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const team = await load(
+    t,
+    figbird.query(q.people.where({ status: 'active', teamId: 2 }).orderBy('id').all()),
+  )
+  const detail = await load(t, figbird.query(q.people.get(3)))
+  t.is(people.counts.get, 0)
+
+  // Missed while disconnected; then the list's own refetch fails.
+  people.data[3] = { ...alan, name: 'Alan T.' }
+  const find = people.find.bind(people)
+  let failed = false
+  people.find = async (params: { query?: Record<string, unknown> }) => {
+    const query = params?.query ?? {}
+    if (!failed && query.status === 'active' && query.teamId === undefined) {
+      failed = true
+      throw new Error('offline')
+    }
+    return find(params)
+  }
+  io.emit('reconnect')
+  await waitFor(
+    () =>
+      detail.getSnapshot().data?.name === 'Alan T.' &&
+      team.getSnapshot().data?.[0]?.name === 'Alan T.',
+    'the reads to follow the server',
+  )
   t.is(people.counts.get, 1)
 })
 

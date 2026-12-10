@@ -136,8 +136,10 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
  * Answer a get's fetch without a roundtrip when local state is authoritative for
  * its row. Pending optimistic creates are readable before the server acknowledges
  * them. Otherwise the row must belong to a complete query (see `isCompleteSource`),
- * filtered or not, that is not refetching: realtime events and reconciliation keep
- * that query's rows current, the same soundness argument local finds rely on.
+ * filtered or not: realtime events and reconciliation keep that query's rows
+ * current, the same soundness argument local finds rely on. A row a refetch drops
+ * from that query sends this get back to the server (see the store's
+ * `#followRefetchedSource`).
  */
 export function tryLocalGet<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
@@ -150,10 +152,6 @@ export function tryLocalGet<TMeta extends Record<string, unknown>>(
   for (const ownerId of service.itemQueryIndex.get(entityKey(id)) ?? []) {
     const owner = service.queries.get(ownerId)
     if (!owner || !isCompleteSource(owner, ctx)) continue
-    // A refetching list may be about to drop this row: one that left its filter
-    // while events were missed is not in its response, so nothing would correct
-    // the old row. The materialized root diffs every row, so it stays trusted.
-    if (owner.state.isFetching && service.materialized?.queryId !== ownerId) continue
     inCompleteSource = true
     break
   }
@@ -236,11 +234,13 @@ function narrows<TMeta extends Record<string, unknown>>(
   const { query: sourceFilter, ...sourceParams } = paramsOf(source)
   const { query: filter, ...params } = paramsOf(query)
   if (!sameValue(params, sourceParams)) return false
-  return Object.entries(sourceFilter ?? {}).every(
-    ([key, value]) =>
-      key === '$sort' ||
-      (filter !== undefined && Object.hasOwn(filter, key) && implies(filter[key], value)),
-  )
+  return Object.entries(sourceFilter ?? {}).every(([key, value]) => {
+    if (key === '$sort') return true
+    if (filter === undefined || !Object.hasOwn(filter, key)) return false
+    // Only a field condition's values are known to Figbird; an operator such as
+    // `$or` or an app's custom one must match exactly.
+    return key.startsWith('$') ? sameValue(filter[key], value) : implies(filter[key], value)
+  })
 }
 
 /**

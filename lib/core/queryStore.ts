@@ -964,12 +964,16 @@ export class QueryStore<
   /**
    * A refetched source can gain or lose rows that no event announced, such as a row
    * that left its filter while events were missed. Finds answered from it recompute
-   * from its new rows.
+   * from its new rows. A row it dropped is missing from its response, so the source
+   * cannot correct it: other queries that took that row from the cache rather than
+   * the server ask the server again.
    */
-  #reapplyFindsDerivedFrom(
+  #followRefetchedSource(
     service: ServiceState<TMeta>,
     sourceId: string,
+    previousIds: readonly EntityKey[],
     touch: (queryId: string) => void,
+    revalidateQueryIds: Set<string>,
   ): void {
     const fetched = service.queries.get(sourceId)
     if (!fetched || !isLocallyMaintainedAllQuery(fetched)) return
@@ -978,8 +982,17 @@ export class QueryStore<
     for (const query of service.queries.values()) {
       if (query.queryId === sourceId) continue
       if (!hasMaterializedFindSource(query, this.#localReadContext, sources)) continue
-      if (reapplyMaterializedFind(service, query, this.#localReadContext, sources) === 'changed') {
-        touch(query.queryId)
+      const result = reapplyMaterializedFind(service, query, this.#localReadContext, sources)
+      // A row local state can't decide made the local answer unprovable.
+      if (result === 'unavailable') revalidateQueryIds.add(query.queryId)
+      if (result === 'changed') touch(query.queryId)
+    }
+    const kept = new Set(fetched.rows.ids)
+    for (const id of previousIds) {
+      if (kept.has(id)) continue
+      for (const holderId of service.itemQueryIndex.get(id) ?? []) {
+        const holder = service.queries.get(holderId)
+        if (holder && isCacheAnswered(holder)) revalidateQueryIds.add(holderId)
       }
     }
   }
@@ -1036,10 +1049,12 @@ export class QueryStore<
     const execution = this.#executions.get(queryId)
     if (!execution) return
     const serviceName = execution.serviceName
+    const revalidateQueryIds = new Set<string>()
     const touched = this.#transactOverServiceByName(serviceName, (service, touch) => {
       const query = service.queries.get(queryId)
       if (!query) return
       touch(queryId)
+      const previousIds = query.rows.ids
 
       const getId = this.#getIdReader(query.desc.serviceName)
       const data = result.data
@@ -1133,7 +1148,7 @@ export class QueryStore<
           itemRemoved: meta => this.#adapter.itemRemoved(meta),
         })
       }
-      this.#reapplyFindsDerivedFrom(service, queryId, touch)
+      this.#followRefetchedSource(service, queryId, previousIds, touch, revalidateQueryIds)
     })
     // Discovering a row in another query does not establish that it was created
     // during this fetch. Only revisions of already-known entities belong in replay.
@@ -1151,6 +1166,7 @@ export class QueryStore<
     // trigger refetch-mode queries: a refetch-on-diff would cycle.
     const publishedEffects = this.#publishServiceEventEffects(serviceName, eventEffects, 'none')
     const serverMaintainedQueriesToRefetch = publishedEffects.reconcileQueryIds
+    for (const id of revalidateQueryIds) serverMaintainedQueriesToRefetch.add(id)
 
     const query = this.#getQuery(queryId)
     const service = serviceName === undefined ? undefined : this.#state.get(serviceName)
@@ -1194,11 +1210,15 @@ export class QueryStore<
 
   #fetchFailed({ queryId, error }: { queryId: string; error: Error }): void {
     let shouldRefetch = false
+    let derivedQueryIds: string[] = []
 
     const touched = this.#transactOverService(queryId, (service, query) => {
       if (!query) return
 
       shouldRefetch = this.#executions.get(queryId)?.followup !== undefined
+      if (isLocallyMaintainedAllQuery(query) && query.fetchedFromServer === true) {
+        derivedQueryIds = cacheAnsweredQueryIds(service, queryId)
+      }
 
       commitQuery(service, {
         ...query!,
@@ -1223,6 +1243,9 @@ export class QueryStore<
     }
     this.#notify(touched)
     if (this.#disposed) return
+    // A list that failed to refetch, such as after a reconnect, no longer vouches
+    // for its rows, so reads answered from it ask the server themselves.
+    for (const id of derivedQueryIds) this.#reconciliation.request(id)
 
     const serviceName = this.#executions.get(queryId)?.serviceName
     const isMaterializedRoot =
@@ -2236,4 +2259,26 @@ export class QueryStore<
   #listenerCount(queryId: string): number {
     return this.#executions.get(queryId)?.listeners.size ?? 0
   }
+}
+
+/** Queries of a service, other than `exceptId`, last answered from the cache. */
+function cacheAnsweredQueryIds<TMeta extends Record<string, unknown>>(
+  service: ServiceState<TMeta>,
+  exceptId: string,
+): string[] {
+  const ids: string[] = []
+  for (const query of service.queries.values()) {
+    if (query.queryId !== exceptId && isCacheAnswered(query)) ids.push(query.queryId)
+  }
+  return ids
+}
+
+function isCacheAnswered<TMeta extends Record<string, unknown>>(
+  query: Query<unknown, TMeta, unknown>,
+): boolean {
+  return (
+    query.state.status === 'success' &&
+    query.fetchedFromServer !== true &&
+    queryPolicy(query.maintenance).mergeEvents
+  )
 }
