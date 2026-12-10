@@ -183,6 +183,9 @@ export function applyEventsToService<TMeta>({
       if (event.type !== 'created') continue
       event = { ...event, item: previousItem, membershipOnly: true }
     }
+    // The server's current row, from a fetch or an event, settles a row a refetched
+    // list dropped (see `ServiceState.suspectIds`).
+    if (event.mode === 'server' && !event.membershipOnly) service.suspectIds?.delete(itemId)
     if (event.mode === 'server' && event.source === 'fetch' && sameValue(previousItem, event.item))
       continue
 

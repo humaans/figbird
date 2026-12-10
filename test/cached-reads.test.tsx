@@ -479,7 +479,7 @@ test('a find that drops or changes a condition of a filtered .all() still fetche
 
 test('a find answered from a filtered .all() follows it when it refetches', async t => {
   const { figbird, people } = createApp()
-  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
   const team = await load(
     t,
     figbird.query(q.people.where({ status: 'active', teamId: 1 }).orderBy('id').all()),
@@ -493,15 +493,15 @@ test('a find answered from a filtered .all() follows it when it refetches', asyn
   await waitFor(() => team.getSnapshot().data?.length === 2, 'the refetched list')
   t.deepEqual(team.getSnapshot().data, [ada, { ...alan, teamId: 1 }])
   await flushTasks()
-  t.is(people.counts.find, finds + 1, 'only the list itself was refetched')
+  t.is(people.counts.find, finds + 2, 'refetch(service) asks the server for every read')
 
-  // A row deleted with no event is simply missing from the response, so only
-  // recomputing from the list's new rows drops it.
+  // A row deleted with no event is simply missing from the list's response, so only
+  // recomputing from the list's new rows drops it when the list alone refetches.
   delete people.data[3]
-  figbird.refetch('people')
+  active.refetch()
   await waitFor(() => team.getSnapshot().data?.length === 1, 'the deleted row to go')
   t.deepEqual(team.getSnapshot().data, [ada])
-  t.is(people.counts.find, finds + 2)
+  t.is(people.counts.find, finds + 3)
 })
 
 test('a get answered from a filtered .all() asks the server for a row the list dropped', async t => {

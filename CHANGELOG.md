@@ -6,10 +6,11 @@
   finds that narrow its filter: that add conditions, or keep some of its `$in` values, such as
   relations that filter by the same condition. Before, only an unfiltered `.all()` did. Like
   the list itself, these reads are kept current by realtime events rather than `staleTime` or
-  `refetch()`, so they need a service that sends events; use `.server()` to always ask the
-  server.
-- An `.all()` find with no `.orderBy()` is now answered from a loaded list too, in that list's
-  order. Before, only sorted finds were.
+  a query's own `refetch()`, so they need a service that sends events; use `.server()` to
+  always ask the server. `figbird.refetch(service)` still asks the server for every read, and
+  a filtered list does not answer other reads while it refetches.
+- An `.all()` find with no `.orderBy()` is now answered from a loaded list too. It keeps the
+  order it shows, with new rows in the list's order. Before, only sorted finds were.
 
 ## 0.25.3
 

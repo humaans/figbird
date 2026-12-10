@@ -179,8 +179,8 @@ export function hasMaterializedFindSource<TMeta extends Record<string, unknown>>
  * A settled `.all()` query the server answered, holding every row its filter
  * matches and kept so by realtime: the materialized root is the unfiltered case, and
  * a filtered `.all()` is complete for its own filter. Local reads may trust such a
- * query until it fails or misses events. A query answered from local state is
- * derived, not a source.
+ * query until it fails, misses events, or (if filtered) refetches. A query answered
+ * from local state is derived, not a source.
  */
 function isCompleteSource<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
@@ -193,8 +193,21 @@ function isCompleteSource<TMeta extends Record<string, unknown>>(
     query.state.error === null &&
     query.fetchedFromServer === true &&
     !ctx.isReconciliationOwed(query.queryId) &&
+    !(query.state.isFetching && !isMaterializedRoot(query, ctx)) &&
     !holdsSuspectRow(query, ctx)
   )
+}
+
+/**
+ * The unfiltered root's refetch diffs every row, so it stays trusted while in flight.
+ * A filtered list's refetch may change rows other reads would take from it, so reads
+ * settled against it meanwhile would miss what it lands, or never see it if it fails.
+ */
+function isMaterializedRoot<TMeta extends Record<string, unknown>>(
+  query: Query<unknown, TMeta, unknown>,
+  ctx: LocalReadContext<TMeta>,
+): boolean {
+  return ctx.service(query.desc.serviceName)?.materialized?.queryId === query.queryId
 }
 
 function holdsSuspectRow<TMeta extends Record<string, unknown>>(
@@ -275,10 +288,15 @@ function implies(condition: unknown, other: unknown): boolean {
 
 /** The values a condition admits, when it is a plain value or a bare `$in` list. */
 function allowedValues(condition: unknown): readonly unknown[] | undefined {
-  if (condition === null || typeof condition !== 'object') return [condition]
+  // SQL's `IN (NULL, ...)` never matches a null, while `= NULL` becomes `IS NULL`: a
+  // null is only ever the same condition, never a subset.
+  if (condition === null) return undefined
+  if (typeof condition !== 'object') return [condition]
   const keys = Object.keys(condition)
   const values = (condition as { $in?: unknown }).$in
-  return keys.length === 1 && keys[0] === '$in' && Array.isArray(values) ? values : undefined
+  return keys.length === 1 && keys[0] === '$in' && Array.isArray(values) && !values.includes(null)
+    ? values
+    : undefined
 }
 
 function paramsOf(query: LocalQuery<Record<string, unknown>>): {
@@ -308,6 +326,25 @@ function localFindOrder<TMeta extends Record<string, unknown>>(
   if (query.maintenance.classification === 'server-authoritative') return null
   if (query.maintenance.compare) return query.maintenance.compare
   return config.allPages ? keepOrder : null
+}
+
+/**
+ * An unordered `.all()` keeps the order it already shows, so its rows do not jump when
+ * the list it is read from changes; rows it did not show follow in that list's order.
+ */
+function keepShownOrder<TMeta extends Record<string, unknown>>(
+  query: LocalQuery<TMeta>,
+  service: ServiceState<TMeta>,
+  rows: unknown[],
+): void {
+  const shown = 'rows' in query ? (query as Query<unknown, TMeta, unknown>).rows.ids : []
+  if (shown.length === 0) return
+  const position = new Map(shown.map((id, index) => [id, index]))
+  const rank = (row: unknown): number => {
+    const id = service.getId(row)
+    return (id === undefined ? undefined : position.get(entityKey(id))) ?? shown.length
+  }
+  rows.sort((a, b) => rank(a) - rank(b))
 }
 
 /** A comparator that leaves rows in place: `Array.prototype.sort` is stable. */
@@ -359,6 +396,7 @@ function selectFind<TMeta extends Record<string, unknown>>(
     if (match) rows.push(entity)
   }
   rows.sort(source.compare)
+  if (source.compare === keepOrder) keepShownOrder(query, source.service, rows)
   const total = rows.length
   const data = rows.slice(skip, limit !== undefined ? skip + limit : undefined)
   // The adapter owns the meta envelope — the store only knows the window numbers.

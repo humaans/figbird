@@ -1135,12 +1135,6 @@ export class QueryStore<
         getId,
         isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       })
-      // Only a row the server response wrote to the cache is current again: a
-      // projection, or a row a pending mutation protects, leaves the old copy.
-      for (const event of plan.entityEvents) {
-        const itemId = getId(event.item)
-        if (itemId !== undefined) service.suspectIds?.delete(entityKey(itemId))
-      }
       execution.fetchedRevision = ++this.#fetchRevision
       eventEffects.push(
         ...this.#updateQueriesForEvents({
@@ -1968,18 +1962,25 @@ export class QueryStore<
   refetchQueries(serviceName?: string): void {
     for (const [name, service] of this.getState()) {
       if (serviceName !== undefined && name !== serviceName) continue
+      const lists: string[] = []
+      const others: string[] = []
       for (const query of service.queries.values()) {
         if (query.config.skip) continue
         const active = this.#listenerCount(query.queryId) > 0
         const isMaterializedRoot = query.queryId === service.materialized?.queryId
-        if (active || isMaterializedRoot) {
-          // `refetch()` records an in-flight follow-up, guaranteeing exactly one
-          // follow-up instead of dispatching a second fetch in the same generation.
-          this.refetch(query.queryId)
-        } else {
+        if (!active && !isMaterializedRoot) {
           this.#reconciliation.markPending(query.queryId)
+        } else if (isLocallyMaintainedAllQuery(query)) {
+          lists.push(query.queryId)
+        } else {
+          others.push(query.queryId)
         }
       }
+      // Every read is asked again, so no list may answer one from its old rows: the
+      // unmounted ones are owed first, and the mounted ones refetch before the rest.
+      // `refetch()` records an in-flight follow-up, guaranteeing exactly one follow-up
+      // instead of dispatching a second fetch in the same generation.
+      for (const queryId of [...lists, ...others]) this.refetch(queryId)
     }
   }
 

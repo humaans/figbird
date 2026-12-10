@@ -898,10 +898,12 @@ we double-check).
   the server's default page cap never truncates the result. Filtered, it yields a complete
   slice — complete for its own filter, maintained by local realtime merges (an event either
   matches the filter or doesn't); it does not materialize the service. While the server last
-  answered it and no events may have been missed, the slice answers locally a get of any row it
-  holds (a row a refetch drops is missing from the response, so no slice vouches for it until
-  the server returns it again, and the queries holding it ask the server; reads answered from
-  the cache also ask the server when the slice fails to refetch), and any matcher-decidable find whose filter keeps every condition of the slice's
+  answered it, no events may have been missed, and it is not refetching, the slice answers
+  locally a get of any row it holds (a row a refetch drops is missing from the response, so no
+  slice vouches for it until the server writes it again, and the queries holding it ask the
+  server; reads answered from the cache also ask the server when the slice fails to refetch,
+  and `figbird.refetch(service)` owes unmounted slices a refetch and refetches mounted ones
+  before other reads, so no read is answered from rows about to change), and any matcher-decidable find whose filter keeps every condition of the slice's
   filter, or narrows a plain value or bare `$in` list to a subset of its values, and may add
   more (`{ status: 'a', teamId }` from `{ status: { $in: ['a', 'b'] } }`, or a relation leaf
   that adds `personId: { $in }` to `{ $asOf }`). Other operators must match exactly. A slice
