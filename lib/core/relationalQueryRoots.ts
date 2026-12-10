@@ -278,26 +278,24 @@ export class PagedQueryRoot<
       this.#cursorReconnectUnsub = this.#pages[0]?.ref.registerReconnectReconciliation() ?? null
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
         if (cursorRealtime.canKeepPrefix(event)) {
-          // A page refetch already in flight may have read its rows before this event,
-          // and its response replaces the page, so fetch again once it lands. A row
-          // shown on a settled page is the one case that response cannot carry; a row
-          // on no page yet may be arriving in it. A rebuild refetches its pages as new
-          // queries.
-          const rebuilding = this.#reconcile.phase === 'running'
-          let refetching = false
+          // A page request already in flight, a first fetch as much as a refetch, may
+          // have read its rows before this event, and its response replaces the page,
+          // so fetch again once it lands. A row shown on a settled page is the one case
+          // that response cannot carry; a row on no page yet may be arriving in it.
+          let fetching = false
           let onSettledPage = false
           for (const page of this.#pages) {
             const state = page.ref.getSnapshot()
             const rows = page.ref.getRows()
             page.ref.applyVisibleEvent(event)
-            if (state?.isFetching && (rebuilding || state.status === 'success')) {
-              refetching = true
+            if (state?.isFetching) {
+              fetching = true
             } else if (page.ref.getRows() !== rows) {
               onSettledPage = true
             }
           }
           if (
-            refetching &&
+            fetching &&
             !onSettledPage &&
             !(event.mode === 'server' && event.source === 'fetch')
           ) {

@@ -1308,9 +1308,9 @@ test('cursor pagination: a page response from before a refetch is not used by th
   )
 })
 
-test('cursor paginate: a patch to a row outside the list during a first loadMore makes no request', async t => {
-  const initialRows = makeRows(9).map(row => ({ ...row, title: `Item ${row.id}` }))
-  const { figbird, calls, replaceRows, holdNextCursor, emit } = createCursorApp(initialRows)
+test('cursor paginate: a patch to a row arriving in a first loadMore survives the older response', async t => {
+  const initialRows = makeRows(6).map(row => ({ ...row, title: `Item ${row.id}` }))
+  const { figbird, replaceRows, holdNextCursor, emit } = createCursorApp(initialRows)
   t.teardown(() => figbird.dispose())
   const ref = figbird.query(figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 }))
   t.teardown(ref.subscribe(() => {}))
@@ -1319,20 +1319,19 @@ test('cursor paginate: a patch to a row outside the list during a first loadMore
   t.teardown(all.subscribe(() => {}))
   await settle()
 
-  // The second page's response is held in flight.
+  // The second page reads its rows, then its response is held in flight.
   const release = holdNextCursor('cursor:3')
   ref.loadMore()
   await settle()
-  const callsDuringLoadMore = calls.length
-  const renamed = { ...initialRows[7]!, title: 'Renamed' }
+  const renamed = { ...initialRows[4]!, title: 'Renamed' }
   replaceRows(initialRows.map(row => (row.id === renamed.id ? renamed : row)))
   emit('patched', renamed)
   await settle()
   release()
   await settle()
 
-  t.is(calls.length, callsDuringLoadMore)
-  t.is(ref.getSnapshot().data?.length, 6)
+  t.false(ref.getSnapshot().isFetching)
+  t.is(ref.getSnapshot().data?.[4]?.title, 'Renamed')
 })
 
 test('cursor paginate: loadMore after a remount within staleTime is served from cache', async t => {

@@ -4,6 +4,8 @@
 
 - Cursor-paginated lists (`.paginate()` and `useWindowQuery`) update sooner after a change:
   they no longer wait for requests that were already in flight.
+- Fixed a realtime update being lost from a cursor-paginated list when it arrived while
+  `loadMore()` was in flight.
 
 ## 0.25.2
 
