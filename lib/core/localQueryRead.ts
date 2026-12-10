@@ -112,6 +112,8 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
   id: ItemId,
   ctx: LocalReadContext<TMeta>,
 ): number | undefined {
+  // A row a refetched list dropped may be outdated wherever it is held.
+  if (service.suspectIds?.has(entityKey(id))) return undefined
   let fetchedAt: number | undefined
   for (const queryId of service.itemQueryIndex.get(entityKey(id)) ?? []) {
     const owner = service.queries.get(queryId)

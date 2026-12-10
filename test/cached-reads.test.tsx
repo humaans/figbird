@@ -561,6 +561,30 @@ test('a row a filtered .all() dropped is not served from another list holding it
   t.like(team.getSnapshot().data, [{ id: 3, status: 'archived' }])
 })
 
+test('a $select response does not make a dropped row trusted again', async t => {
+  const { figbird, people } = createApp()
+  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  await load(t, figbird.query(q.people.where({ teamId: 2 }).all()))
+
+  // Hold the team list's own refetch, so only the projection reaches the server.
+  const release = deferred<void>()
+  const find = people.find.bind(people)
+  people.find = async (params: { query?: Record<string, unknown> }) => {
+    if (params?.query?.teamId === 2 && !params.query.$select) await release.promise
+    return find(params)
+  }
+  t.teardown(() => release.resolve())
+
+  people.data[3] = { ...alan, status: 'archived' }
+  active.refetch()
+  await waitFor(() => !active.getSnapshot().isFetching, 'the list refetch')
+  await load(t, figbird.query(q.people.get(3).where({ $select: ['id', 'name'] })))
+
+  const detail = await load(t, figbird.query(q.people.get(3)))
+  await waitFor(() => !detail.getSnapshot().isFetching, 'the get')
+  t.like(detail.getSnapshot().data, { status: 'archived' })
+})
+
 test('a snapshot is not refetched when a list it could be answered from refetches', async t => {
   const { figbird, people } = createApp()
   const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))

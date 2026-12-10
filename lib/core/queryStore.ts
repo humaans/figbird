@@ -1070,12 +1070,6 @@ export class QueryStore<
       const getId = this.#getIdReader(query.desc.serviceName)
       const data = result.data
       const responseItems = Array.isArray(data) ? data : data == null ? [] : [data]
-      if (source === 'server' && service.suspectIds?.size) {
-        for (const item of responseItems) {
-          const itemId = getId(item)
-          if (itemId !== undefined) service.suspectIds.delete(entityKey(itemId))
-        }
-      }
       const responseMode = queryPolicy(query.maintenance).responseMode
       const rebasePlan = planFetchRebase({
         responseItems,
@@ -1141,6 +1135,12 @@ export class QueryStore<
         getId,
         isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       })
+      // Only a row the server response wrote to the cache is current again: a
+      // projection, or a row a pending mutation protects, leaves the old copy.
+      for (const event of plan.entityEvents) {
+        const itemId = getId(event.item)
+        if (itemId !== undefined) service.suspectIds?.delete(entityKey(itemId))
+      }
       execution.fetchedRevision = ++this.#fetchRevision
       eventEffects.push(
         ...this.#updateQueriesForEvents({
