@@ -16,6 +16,7 @@ import { FetchEventJournal, planFetchRebase } from './fetchRebase.js'
 import {
   hasMaterializedFindSource,
   reapplyMaterializedFind,
+  seedFromCache,
   selectMaterializedFind,
   tryLocalGet,
   type LocalReadContext,
@@ -572,29 +573,37 @@ export class QueryStore<
         retryHolds: new Map(),
       })
 
+      const storedConfig = config as QueryConfig<unknown, unknown>
       const maintenance = compileQueryMaintenance({
         desc,
-        config: config as QueryConfig<unknown, unknown>,
+        config: storedConfig,
         defaultSort: this.#defaultSort,
         compare: this.#compare,
         localOperators: locallySupportedOperators(this.#adapter, desc.serviceName),
-        matcher: filters =>
-          this.#resolveMatcher(desc.serviceName, config as QueryConfig<unknown, unknown>, filters),
+        matcher: filters => this.#resolveMatcher(desc.serviceName, storedConfig, filters),
       })
 
-      if (!config.skip) this.#reconciliation.markPending(queryId)
+      const cached = seedFromCache(
+        { queryId, desc, config: storedConfig, maintenance },
+        this.#localReadContext,
+      )
+      // A seed a settled query vouches for owes no first fetch: `ensureFresh` revalidates
+      // it like any warm query. Any other query still owes one, whatever its fetch policy.
+      if (!config.skip && cached?.fetchedAt === undefined) this.#reconciliation.markPending(queryId)
       this.#transactOverService(queryId, service => {
         commitQuery(service, {
           queryId,
           desc,
-          config: config as QueryConfig<unknown, unknown>,
+          config: storedConfig,
           maintenance,
           pending: this.#reconciliation.isPending(queryId),
+          ...(cached?.fetchedAt === undefined ? {} : { fetchedAt: cached.fetchedAt }),
           state: {
-            status: 'loading' as const,
-            data: null,
-            meta: this.#adapter.emptyMeta(),
-            isFetching: !config.skip,
+            ...(cached
+              ? { status: 'success' as const, data: cached.data }
+              : { status: 'loading' as const, data: null }),
+            meta: cached?.meta ?? this.#adapter.emptyMeta(),
+            isFetching: !config.skip && !cached,
             error: null,
           },
         })
@@ -933,6 +942,8 @@ export class QueryStore<
     isReconciliationOwed: queryId => this.#reconciliation.isOwed(queryId),
     hasOptimisticCreate: (serviceName, id) =>
       this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
+    isIdField: (serviceName, field) => this.#adapter.isIdField?.(serviceName, field) ?? false,
+    now: () => this.#clock.now(),
     findMeta: window => this.#adapter.findMeta(window),
   }
 

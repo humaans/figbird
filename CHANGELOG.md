@@ -1,5 +1,11 @@
 # Figbird Changelog
 
+## 0.25.2
+
+- Queries the cache can already answer now render at once, with no loading state: `.get(id)`
+  of a record a list has loaded, and `one` relations to loaded records. Within `staleTime`
+  they make no request; use `.server()` to always ask the server.
+
 ## 0.25.1
 
 - `retry: Infinity` now keeps retrying for as long as the query is in use. Before, most

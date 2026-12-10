@@ -125,6 +125,13 @@ Query result membership must be first-class. Relation assembly must use the rele
 query result, not the whole entity cache, otherwise broader cached data can leak into refined
 relations.
 
+A query result may still start from the entity cache when the cache provably holds its answer: a
+get whose row is cached, a find on a materialized service, and an ordered `.all()` find pinned to
+ids that are all cached (the shape of a `one` relation's leaf). The seed is that query's own
+result, as fresh as the queries that loaded its rows, and `staleTime` decides whether it is
+revalidated. A find that asks which rows match, such as a `many` relation's leaf, is never
+answered from an incomplete cache.
+
 Realtime events are hints, not a complete correctness mechanism. An event can patch an entity,
 invalidate a query, trigger a window refill, or cause missing relation leaves to be fetched. If
 events may have been missed, active queries need reconciliation with the server.
@@ -1216,7 +1223,10 @@ useQuery(figbird.q.people.get(personId))
 Expected behavior:
 
 - Fetch a single missing entity for labels, avatars, pills, audit rows, or foreign-key display.
-- Reuse cached entities when present.
+- Reuse cached entities when present: a row a list or relation already loaded is the row the
+  get would fetch, so the get starts from it with no loading state. It is as fresh as the query
+  that fetched the row, and `staleTime` decides whether to revalidate in the background. Gets
+  that do not read the entity cache (`.server()`, `.snapshot()`, `$select`) still load.
 - Update labels from realtime patches.
 - This is a key ergonomic replacement for `peopleById[id]` from globally preloaded core data.
 
