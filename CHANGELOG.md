@@ -3,8 +3,10 @@
 ## 0.25.4
 
 - A filtered `.all()` list now answers, with no request, `.get(id)` of any record it holds and
-  ordered finds that add conditions to its filter, such as relations that filter by the same
-  condition. Before, only an unfiltered `.all()` did.
+  finds that narrow its filter: that add conditions, or keep some of its `$in` values, such as
+  relations that filter by the same condition. Before, only an unfiltered `.all()` did.
+- An `.all()` find with no `.orderBy()` is now answered from a loaded list too, in that list's
+  order. Before, only sorted finds were.
 
 ## 0.25.3
 

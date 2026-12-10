@@ -437,6 +437,29 @@ test('a find that narrows a filtered .all() is answered from it', async t => {
   t.is(people.counts.find, finds)
 })
 
+test("a find that keeps some of a filtered .all() list's values is answered from it", async t => {
+  const { figbird, people } = createApp()
+  await load(t, figbird.query(q.people.where({ status: { $in: ['active', 'archived'] } }).all()))
+  const finds = people.counts.find
+
+  for (const [filter, expected] of [
+    [{ status: 'archived' }, [grace]],
+    [{ status: { $in: ['active'] } }, [ada, alan]],
+    [{ status: { $in: ['archived', 'active'] }, teamId: 2 }, [alan]],
+  ] as const) {
+    const ref = figbird.query(q.people.where(filter).all())
+    t.teardown(ref.subscribe(() => {}))
+    t.like(ref.getSnapshot(), { status: 'success', data: expected }, JSON.stringify(filter))
+  }
+
+  // A value outside the list's is not narrower, so the server is asked.
+  const wider = figbird.query(q.people.where({ status: { $in: ['active', 'invited'] } }).all())
+  t.teardown(wider.subscribe(() => {}))
+  t.is(wider.getSnapshot().status, 'loading')
+  await flushTasks()
+  t.is(people.counts.find, finds + 1)
+})
+
 test('a find that drops or changes a condition of a filtered .all() still fetches', async t => {
   const { figbird, people } = createApp()
   await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
@@ -509,9 +532,12 @@ test('a find pinned to ids starts from the cache only when its answer is knowabl
   const finds = teams.counts.find
   const pinned = () => q.teams.where({ id: { $in: [1, 2] } })
 
+  // An `.all()` holds the same rows in any order, so it needs no sort.
+  const unsorted = figbird.query(pinned().all())
+  t.teardown(unsorted.subscribe(() => {}))
+  t.like(unsorted.getSnapshot(), { status: 'success', data: [engines, compilers] })
+
   const refs = [
-    // The server's order is unknown without a sort.
-    figbird.query(pinned().all()),
     // The server may cap a page that is not drained.
     figbird.query(pinned().orderBy('id')),
     // Team 3 is not cached.

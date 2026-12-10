@@ -220,8 +220,9 @@ export function localFindSources<TMeta extends Record<string, unknown>>(
 
 /**
  * Whether every row `query` can match is a row `source` matches: the same params,
- * with `query`'s filter adding conditions to `source`'s. Order is not a condition.
- * The materialized root holds the whole service, so it covers every find.
+ * and `query`'s filter keeps each condition of `source`'s, or narrows it to a subset
+ * of its values, and may add more. Order is not a condition. The materialized root
+ * holds the whole service, so it covers every find.
  */
 function narrows<TMeta extends Record<string, unknown>>(
   service: ServiceState<TMeta>,
@@ -235,8 +236,31 @@ function narrows<TMeta extends Record<string, unknown>>(
   return Object.entries(sourceFilter ?? {}).every(
     ([key, value]) =>
       key === '$sort' ||
-      (filter !== undefined && Object.hasOwn(filter, key) && sameValue(filter[key], value)),
+      (filter !== undefined && Object.hasOwn(filter, key) && implies(filter[key], value)),
   )
+}
+
+/**
+ * Whether a field condition admits only values another admits: the same condition,
+ * or values that are all among the other's. `v` means `{ $in: [v] }`.
+ */
+function implies(condition: unknown, other: unknown): boolean {
+  if (sameValue(condition, other)) return true
+  const values = allowedValues(condition)
+  const otherValues = allowedValues(other)
+  return (
+    values !== undefined &&
+    otherValues !== undefined &&
+    values.every(value => otherValues.some(otherValue => sameValue(value, otherValue)))
+  )
+}
+
+/** The values a condition admits, when it is a plain value or a bare `$in` list. */
+function allowedValues(condition: unknown): readonly unknown[] | undefined {
+  if (condition === null || typeof condition !== 'object') return [condition]
+  const keys = Object.keys(condition)
+  const values = (condition as { $in?: unknown }).$in
+  return keys.length === 1 && keys[0] === '$in' && Array.isArray(values) ? values : undefined
 }
 
 function paramsOf(query: LocalQuery<Record<string, unknown>>): {
@@ -252,8 +276,10 @@ function paramsOf(query: LocalQuery<Record<string, unknown>>): {
 }
 
 /**
- * The comparator of a find local state may answer: unpaged, matched locally, and
- * ordered, so the local rows come out in the server's order.
+ * The comparator of a find local state may answer: unpaged and matched locally. A
+ * window needs the server's order to know which rows it holds, so a windowed find
+ * must be ordered. An unordered `.all()` holds the same rows in any order, so it
+ * keeps the order of the rows it is read from.
  */
 function localFindOrder<TMeta extends Record<string, unknown>>(
   query: LocalQuery<TMeta>,
@@ -262,7 +288,13 @@ function localFindOrder<TMeta extends Record<string, unknown>>(
   const config = query.config as FindQueryConfig<unknown, unknown>
   if (config.fetchPolicy === 'network-only') return null
   if (query.maintenance.classification === 'server-authoritative') return null
-  return query.maintenance.compare ?? null
+  if (query.maintenance.compare) return query.maintenance.compare
+  return config.allPages ? keepOrder : null
+}
+
+/** A comparator that leaves rows in place: `Array.prototype.sort` is stable. */
+function keepOrder(): number {
+  return 0
 }
 
 /**

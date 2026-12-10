@@ -126,10 +126,10 @@ query result, not the whole entity cache, otherwise broader cached data can leak
 relations.
 
 A query result may still start from the entity cache when the cache provably holds its answer: a
-get whose row is cached, a find that narrows a complete `.all()` (see below), and an ordered
-`.all()` find pinned to ids that are all cached (the shape of a `one` relation's leaf). The seed
-is that query's own result, as fresh as the queries that loaded its rows, and `staleTime` decides
-whether it is revalidated. A find that asks which rows match, such as a `many` relation's leaf, is
+get whose row is cached, a find that narrows a complete `.all()` (see below), and an `.all()`
+find pinned to ids that are all cached (the shape of a `one` relation's leaf). The seed is that
+query's own result, as fresh as the queries that loaded its rows, and `staleTime` decides whether
+it is revalidated. A find that asks which rows match, such as a `many` relation's leaf, is
 never answered from an incomplete cache.
 
 Realtime events are hints, not a complete correctness mechanism. An event can patch an entity,
@@ -899,14 +899,15 @@ we double-check).
   slice — complete for its own filter, maintained by local realtime merges (an event either
   matches the filter or doesn't); it does not materialize the service. While the server last
   answered it and no events may have been missed, the slice answers locally a get of any row it
-  holds, and any ordered, matcher-decidable find whose filter contains every condition of the
-  slice's filter unchanged, plus more (`{ status, teamId }` from `{ status }`, or a relation leaf
-  that adds `personId: { $in }` to `{ $asOf }`). Conditions are compared as written, not by
-  meaning: `{ status: { $in: ['a'] } }` does not narrow `{ status: { $in: ['a', 'b'] } }`. A
-  slice that refetches recomputes the finds it answers. Unfiltered, on success the service is
+  holds, and any matcher-decidable find whose filter keeps every condition of the slice's
+  filter, or narrows a plain value or bare `$in` list to a subset of its values, and may add
+  more (`{ status: 'a', teamId }` from `{ status: { $in: ['a', 'b'] } }`, or a relation leaf
+  that adds `personId: { $in }` to `{ $asOf }`). Other operators must match exactly. A slice
+  that refetches recomputes the finds it answers. Unfiltered, on success the service is
   fully materialized: matcher-decidable finds — including sorted/limited windows — are
-  answered locally by a small local executor (matcher filter + `$sort` comparator
-  - slice), realtime events maintain the set (windowed subsets recompute locally, no network),
+  answered locally (a window needs a sort to know its rows; an unsorted `.all()` keeps the
+  order of the rows it is read from) by a small local executor (matcher filter + `$sort`
+  comparator + slice), realtime events maintain the set (windowed subsets recompute locally, no network),
     and the materialization root reconciles on reconnect even with no subscribers. Refuses
     `.limit()`/`.skip()` at the verb level (windowing contradicts "all"; `.orderBy()` is fine —
     order doesn't affect completeness); server-only predicates still go to the server. The
