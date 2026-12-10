@@ -1,4 +1,5 @@
 import type { QueryResponse } from '../adapters/adapter.js'
+import { isItemRemovedError } from './errors.js'
 import { queryPolicy } from './queryMaintenance.js'
 import { commitQuery } from './queryRows.js'
 import {
@@ -37,6 +38,8 @@ type Compare = NonNullable<Query['maintenance']['compare']>
 export interface LocalAnswer<TMeta> {
   response: QueryResponse<unknown, TMeta | undefined>
   syncedAt: number | undefined
+  /** The list the answer was read from, for a find. */
+  sourceId?: string
 }
 
 /**
@@ -59,6 +62,7 @@ export interface CacheSeed<TMeta> {
   fetchedAt: number | undefined
   /** The `syncSeq` the rows are current as of, when a trusted list answered them. */
   syncedAt?: number | undefined
+  sourceId?: string
 }
 
 /**
@@ -169,7 +173,13 @@ export function readLocal<TMeta extends Record<string, unknown>>(
     windowLimit(query),
     ctx,
   )
-  return selected && { response: selected, syncedAt: source.root.syncedAt }
+  return (
+    selected && {
+      response: selected,
+      syncedAt: source.root.syncedAt,
+      sourceId: source.root.queryId,
+    }
+  )
 }
 
 function readLocalGet<TMeta extends Record<string, unknown>>(
@@ -207,7 +217,7 @@ export function planReconcile<TMeta extends Record<string, unknown>>(
 ): ReconcilePlan<TMeta> {
   const answer = readLocal(query, ctx)
   if (answer) return { kind: 'local', answer }
-  if (query.desc.method === 'get' && query.state.error !== null) {
+  if (query.desc.method === 'get' && isItemRemovedError(query.state.error)) {
     const service = ctx.service(query.desc.serviceName)
     const root = service?.materialized && service.queries.get(service.materialized.queryId)
     if (
@@ -278,10 +288,16 @@ export function commitLocalAnswer<TMeta extends Record<string, unknown>>(
       : previous === data) &&
     (meta === undefined || sameValue(query.state.meta, meta))
   service.requiredAt?.delete(query.queryId)
-  if (same && query.syncedAt === answer.syncedAt) return 'unchanged'
+  if (answer.sourceId !== undefined) {
+    ;(service.derivedFrom ??= new Map()).set(query.queryId, answer.sourceId)
+  }
+  // Read from a list that vouches now, so current as of now: an older request of
+  // this query still out must not replace it.
+  const syncedAt = answer.syncedAt === undefined ? undefined : (service.syncSeq ?? 0)
+  if (same && query.syncedAt === syncedAt) return 'unchanged'
   commitQuery(service, {
     ...query,
-    syncedAt: answer.syncedAt,
+    syncedAt,
     state: same
       ? query.state
       : {
@@ -480,7 +496,11 @@ function materializedFindSource<TMeta extends Record<string, unknown>>(
   const service = ctx.service(query.desc.serviceName)
   if (!compare || !service) return null
   const source = (sources ?? localFindSources(service)).find(
-    candidate => candidate.queryId !== query.queryId && narrows(service, query, candidate),
+    candidate =>
+      candidate.queryId !== query.queryId &&
+      narrows(service, query, candidate) &&
+      // Rows read from `query` itself can't vouch for it.
+      service.derivedFrom?.get(candidate.queryId) !== query.queryId,
   )
   // A list of sources may be held across commits, which replace query objects; the
   // rows to read are the live query's.
@@ -532,7 +552,12 @@ function seedMaterializedFind<TMeta extends Record<string, unknown>>(
   if (source) {
     const selected = selectFind(query, { ...source, ids: source.root.rows.ids }, limit, ctx)
     return (
-      selected && { ...selected, fetchedAt: source.root.fetchedAt, syncedAt: source.root.syncedAt }
+      selected && {
+        ...selected,
+        fetchedAt: source.root.fetchedAt,
+        syncedAt: source.root.syncedAt,
+        sourceId: source.root.queryId,
+      }
     )
   }
   // A list refetching after it may have gone stale: start from its rows, as one

@@ -213,6 +213,8 @@ export interface ServiceState<TMeta = Record<string, unknown>> {
    * vouch for other reads until it is synced again as of that count.
    */
   requiredAt?: Map<string, number>
+  /** The list each query's rows were last read from, until the server answers it. */
+  derivedFrom?: Map<string, string>
   /**
    * Set when an unfiltered allPages fetch (a filterless `.all()`) succeeded: the
    * root query owns the complete row membership, realtime maintains it, and

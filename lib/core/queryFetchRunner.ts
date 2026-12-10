@@ -109,6 +109,7 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
     result: StoreResponse<TMeta>
     source: 'cache' | 'server'
     syncedAt: number | undefined
+    localSourceId?: string | undefined
     journalEvents: readonly ProcessedCacheEvent[]
     cause?: TraceCause
   }): void
@@ -303,6 +304,7 @@ export class QueryFetchRunner<
             result: refreshedLocal?.response ?? answered,
             source: local ? 'cache' : 'server',
             syncedAt: refreshedLocal ? refreshedLocal.syncedAt : syncedAt,
+            localSourceId: refreshedLocal?.sourceId,
             journalEvents: journal.events,
             ...(cacheCause === undefined ? {} : { cause: cacheCause }),
           })

@@ -332,7 +332,20 @@ export class QueryStore<
         readLocal: query => readLocal(query, this.#localReadContext),
         syncSeq: serviceName => this.#state.get(serviceName)?.syncSeq ?? 0,
         markFetching: queryId => this.#fetching({ queryId }),
-        commitResponse: input => this.#fetched(input),
+        commitResponse: input => {
+          const current = this.#getQuery(input.queryId)
+          // An answer older than the one the query already holds never replaces it.
+          if (
+            input.source === 'server' &&
+            current?.syncedAt !== undefined &&
+            input.syncedAt !== undefined &&
+            input.syncedAt < current.syncedAt
+          ) {
+            this.#discardFetchedResponse(input.queryId)
+          } else {
+            this.#fetched(input)
+          }
+        },
         discardResponse: queryId => this.#discardFetchedResponse(queryId),
         markFailed: (queryId, error) => this.#fetchFailed({ queryId, error }),
         attemptFailed: queryId => this.#sourceSettled(queryId),
@@ -606,6 +619,9 @@ export class QueryStore<
       // it like any warm query. Any other query still owes one, whatever its fetch policy.
       if (!config.skip && cached?.fetchedAt === undefined) this.#reconciliation.markPending(queryId)
       this.#transactOverService(queryId, service => {
+        if (cached?.sourceId !== undefined) {
+          ;(service.derivedFrom ??= new Map()).set(queryId, cached.sourceId)
+        }
         commitQuery(service, {
           queryId,
           desc,
@@ -613,7 +629,7 @@ export class QueryStore<
           maintenance,
           pending: this.#reconciliation.isPending(queryId),
           ...(cached?.fetchedAt === undefined ? {} : { fetchedAt: cached.fetchedAt }),
-          ...(cached?.syncedAt === undefined ? {} : { syncedAt: cached.syncedAt }),
+          ...(cached?.syncedAt === undefined ? {} : { syncedAt: service.syncSeq ?? 0 }),
           state: {
             ...(cached
               ? { status: 'success' as const, data: cached.data }
@@ -966,7 +982,7 @@ export class QueryStore<
     inFlightSyncedAt: queryId => {
       const execution = this.#executions.get(queryId)
       // A queued follow-up is sent after now, so its answer is current as of now.
-      if (execution?.inFlight !== undefined && execution.followup) return Infinity
+      if (execution?.attemptSyncedAt !== undefined && execution.followup) return Infinity
       return execution?.attemptSyncedAt
     },
     hasOptimisticCreate: (serviceName, id) =>
@@ -1091,6 +1107,7 @@ export class QueryStore<
     result,
     source,
     syncedAt,
+    localSourceId,
     journalEvents,
     cause,
   }: {
@@ -1098,6 +1115,7 @@ export class QueryStore<
     result: StoreResponse<TMeta>
     source: 'cache' | 'server'
     syncedAt: number | undefined
+    localSourceId?: string | undefined
     journalEvents: readonly ProcessedCacheEvent[]
     cause?: TraceCause
   }): void {
@@ -1116,6 +1134,8 @@ export class QueryStore<
       const previousIds = query.rows.ids
       // A trusted list's answer is a whole, current answer, as a server one would be.
       if (source === 'cache') service.requiredAt?.delete(queryId)
+      if (localSourceId === undefined) service.derivedFrom?.delete(queryId)
+      else (service.derivedFrom ??= new Map()).set(queryId, localSourceId)
 
       const getId = this.#getIdReader(query.desc.serviceName)
       const data = result.data
@@ -1168,7 +1188,7 @@ export class QueryStore<
         isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
         meta: ('meta' in result ? result.meta : undefined) || this.#adapter.emptyMeta(),
         fetchedAt: this.#clock.now(),
-        syncedAt,
+        syncedAt: source === 'cache' && syncedAt !== undefined ? (service.syncSeq ?? 0) : syncedAt,
         ...(cause === undefined ? {} : { cause }),
       })
       for (const laneKey of plan.deferredMutationLaneKeys) {
@@ -2214,6 +2234,7 @@ export class QueryStore<
         removed = true
         deleteQuery(service, queryId)
         service.requiredAt?.delete(queryId)
+        service.derivedFrom?.delete(queryId)
         if (service.materialized?.queryId === queryId) {
           delete service.materialized
         }
