@@ -338,7 +338,7 @@ set, so they make the root server-authoritative (`relational-filter` in `explain
 Open questions:
 
 - Cross-relation filters that span sibling relations (`'assignee.teamId': X AND
-'reviewer.role': 'admin'`). Should work by extension of the same matcher rules; document
+  'reviewer.role': 'admin'`). Should work by extension of the same matcher rules; document
   explicitly when implemented.
 
 ## Ordering And Completeness
@@ -908,11 +908,11 @@ we double-check).
   answered locally (a window needs a sort to know its rows; an unsorted `.all()` keeps the
   order of the rows it is read from) by a small local executor (matcher filter + `$sort`
   comparator + slice), realtime events maintain the set (windowed subsets recompute locally, no network),
-    and the materialization root reconciles on reconnect even with no subscribers. Refuses
-    `.limit()`/`.skip()` at the verb level (windowing contradicts "all"; `.orderBy()` is fine —
-    order doesn't affect completeness); server-only predicates still go to the server. The
-    unfiltered form is the one deliberate step toward a local database, scoped to services the
-    author explicitly opted in.
+  and the materialization root reconciles on reconnect even with no subscribers. Refuses
+  `.limit()`/`.skip()` at the verb level (windowing contradicts "all"; `.orderBy()` is fine —
+  order doesn't affect completeness); server-only predicates still go to the server. The
+  unfiltered form is the one deliberate step toward a local database, scoped to services the
+  author explicitly opted in.
 
 The recipe table:
 
@@ -1931,10 +1931,18 @@ A list vouches when it settled with no error and is current as of both its servi
 `staleTime` keeps vouching, and one refetching because it may be stale does not until an answer
 requested after that moment lands.
 
-A reconcile whose answer a list now refetching will vouch for waits for that list rather than
+A read whose answer a list now refetching will vouch for waits for that list rather than
 asking the server too, so reconnecting or calling `figbird.refetch(service)` costs one request
-per list, as before. When the list lands, fails, is discarded, or goes away, the waiting reads
-plan again: answered locally, or from the server.
+per list, as before. That covers reconciles, a read mounted meanwhile (it starts from the list's
+current rows, unvouched, as it would from a list revalidating), and a second subscriber. A list
+on its first load is not waited for. A queued follow-up counts as refetching. When the list
+lands, fails an attempt, is discarded, or goes away, the waiting reads plan again: answered
+locally, or from the server. A get already showing its row was removed, which the trusted
+materialized root confirms, is settled without a request.
+
+Reconciles requested together are owed before any is planned, so none is answered from a list
+that is about to be asked again, and lists are planned first. A refetched list's journaled
+events are replayed before the reads derived from it recompute.
 
 A row a refetched list drops is missing from its response, so the other queries holding it are
 asked to reconcile (and stop vouching until answered); a dropped row nothing else holds leaves

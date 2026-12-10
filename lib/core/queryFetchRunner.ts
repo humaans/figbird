@@ -114,6 +114,8 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   }): void
   discardResponse(queryId: string): void
   markFailed(queryId: string, error: Error): void
+  /** An attempt failed and will be retried after a backoff. */
+  attemptFailed(queryId: string): void
   afterFetchAttempt(serviceName: string): void
 }
 
@@ -207,6 +209,8 @@ export class QueryFetchRunner<
           return
         }
 
+        // Reads waiting for this answer stop waiting while it backs off.
+        this.#host.attemptFailed(queryId)
         retryAttempt++
         const configuredDelay = query.config.retryDelay ?? this.#retryDelay
         const delay = computeRetryDelay(configuredDelay, retryAttempt, outcome.error)

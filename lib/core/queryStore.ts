@@ -290,7 +290,7 @@ export class QueryStore<
         flush: () => this.#processQueuedEvents(),
         release: effects => {
           if (effects.projection) this.#emitProjectionSettlement(effects.projection)
-          for (const queryId of effects.queryIds) this.#reconciliation.request(queryId)
+          this.#requestAll(new Map([...effects.queryIds].map(queryId => [queryId, {}])))
         },
         prune: serviceName => this.#pruneService(serviceName),
       },
@@ -335,6 +335,7 @@ export class QueryStore<
         commitResponse: input => this.#fetched(input),
         discardResponse: queryId => this.#discardFetchedResponse(queryId),
         markFailed: (queryId, error) => this.#fetchFailed({ queryId, error }),
+        attemptFailed: queryId => this.#sourceSettled(queryId),
         afterFetchAttempt: serviceName => {
           const service = this.#state.get(serviceName)
           if (service && service.queries.size === 0) {
@@ -778,6 +779,14 @@ export class QueryStore<
         ...this.#causeContext('subscription'),
         ...(options.graph ? { graph: [options.graph] } : {}),
       }
+      // An owed read that a list now refetching will answer waits for it.
+      if (this.#reconciliation.isPending(queryId)) {
+        const plan = this.#planWait(q)
+        if (plan?.kind === 'wait') {
+          this.#addWaiter(plan.sourceId, queryId)
+          return
+        }
+      }
       // A pending reconcile can coincide with an in-flight fetch (reconnect jitter,
       // hidden tab); #dispatch makes it that fetch's follow-up.
       this.#dispatch(queryId, context)
@@ -956,7 +965,9 @@ export class QueryStore<
     service: serviceName => this.#state.get(serviceName),
     inFlightSyncedAt: queryId => {
       const execution = this.#executions.get(queryId)
-      return execution?.inFlight === undefined ? undefined : execution.attemptSyncedAt
+      // A queued follow-up is sent after now, so its answer is current as of now.
+      if (execution?.inFlight !== undefined && execution.followup) return Infinity
+      return execution?.attemptSyncedAt
     },
     hasOptimisticCreate: (serviceName, id) =>
       this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
@@ -999,11 +1010,12 @@ export class QueryStore<
     const serviceName = fetched.desc.serviceName
     const kept = new Set(fetched.rows.ids)
     const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
+    const mayDelete = !this.#dependencyOwners.has(serviceName)
     for (const id of previousIds) {
       if (kept.has(id)) continue
       const holderIds = service.itemQueryIndex.get(id)
       if (!holderIds?.size) {
-        if (this.#isUnreferenced(service, serviceName, id) && !journaled.has(id)) {
+        if (mayDelete && this.#isUnreferenced(service, serviceName, id) && !journaled.has(id)) {
           service.entities.delete(id)
         }
         continue
@@ -1175,6 +1187,18 @@ export class QueryStore<
         isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       })
       execution.fetchedRevision = ++this.#fetchRevision
+      // Replay first: reads derived from this query recompute from its replayed rows.
+      if (plan.replayEvents.length > 0) {
+        replayFetchedQueryFromEvents({
+          service,
+          queryId,
+          events: plan.replayEvents,
+          touch,
+          getId,
+          itemAdded: meta => this.#adapter.itemAdded(meta),
+          itemRemoved: meta => this.#adapter.itemRemoved(meta),
+        })
+      }
       eventEffects.push(
         ...this.#updateQueriesForEvents({
           service,
@@ -1187,17 +1211,6 @@ export class QueryStore<
           excludeQueryId: queryId,
         }),
       )
-      if (plan.replayEvents.length > 0) {
-        replayFetchedQueryFromEvents({
-          service,
-          queryId,
-          events: plan.replayEvents,
-          touch,
-          getId,
-          itemAdded: meta => this.#adapter.itemAdded(meta),
-          itemRemoved: meta => this.#adapter.itemRemoved(meta),
-        })
-      }
       this.#followRefetchedSource(service, queryId, previousIds, touch, revalidateQueryIds)
     })
     // Discovering a row in another query does not establish that it was created
@@ -1248,14 +1261,19 @@ export class QueryStore<
       serverMaintainedQueriesToRefetch.add(queryId)
     }
 
-    for (const id of serverMaintainedQueriesToRefetch) {
-      this.#reconciliation.request(id, {
-        force: id === service?.materialized?.queryId,
-        ...(publishedEffects.reconcileCauses.has(id)
-          ? { causes: publishedEffects.reconcileCauses.get(id)! }
-          : {}),
-      })
-    }
+    this.#requestAll(
+      new Map(
+        [...serverMaintainedQueriesToRefetch].map(id => [
+          id,
+          {
+            force: id === service?.materialized?.queryId,
+            ...(publishedEffects.reconcileCauses.has(id)
+              ? { causes: publishedEffects.reconcileCauses.get(id)! }
+              : {}),
+          },
+        ]),
+      ),
+    )
     this.#sourceSettled(queryId)
   }
 
@@ -1289,7 +1307,6 @@ export class QueryStore<
     }
     this.#notify(touched)
     if (this.#disposed) return
-    this.#sourceSettled(queryId)
 
     const serviceName = this.#executions.get(queryId)?.serviceName
     const isMaterializedRoot =
@@ -1304,6 +1321,7 @@ export class QueryStore<
         this.#reconciliation.markPending(queryId)
       }
     }
+    this.#sourceSettled(queryId)
   }
 
   /** Discard an unsafe response and reconcile from a fresh journal cursor. */
@@ -1810,13 +1828,16 @@ export class QueryStore<
           // Server-maintained queries can't merge events locally: reconcile active
           // ones through the gate (cooldown + hidden-tab deferral); the gate marks
           // inactive cached ones pending so their next subscription reconciles.
-          for (const queryId of publishedEffects.reconcileQueryIds) {
-            this.#reconciliation.request(queryId, {
-              ...(publishedEffects.reconcileCauses.has(queryId)
-                ? { causes: publishedEffects.reconcileCauses.get(queryId)! }
-                : {}),
-            })
-          }
+          this.#requestAll(
+            new Map(
+              [...publishedEffects.reconcileQueryIds].map(queryId => [
+                queryId,
+                publishedEffects.reconcileCauses.has(queryId)
+                  ? { causes: publishedEffects.reconcileCauses.get(queryId)! }
+                  : {},
+              ]),
+            ),
+          )
           this.#publishRealtimeInvalidations(serviceName, invalidations)
         }
 
@@ -1876,12 +1897,7 @@ export class QueryStore<
       }
     }
 
-    for (const [queryId, request] of requests) {
-      this.#reconciliation.request(queryId, {
-        force: request.force,
-        ...(request.causes ? { causes: request.causes } : {}),
-      })
-    }
+    this.#requestAll(requests)
 
     // Give cache-owning reconciliations the first opportunity to refresh the
     // entity before dependent query graphs react to the invalidation.
@@ -1947,6 +1963,8 @@ export class QueryStore<
       if (plan?.kind === 'local') {
         const changed = commitLocalAnswer(service, query!, plan.answer) === 'changed'
         preparation = { kind: 'local', changed }
+      } else if (plan?.kind === 'removed') {
+        preparation = { kind: 'local', changed: false }
       } else if (plan?.kind === 'wait') {
         this.#addWaiter(plan.sourceId, queryId)
         preparation = { kind: 'wait' }
@@ -1957,10 +1975,28 @@ export class QueryStore<
 
   /** How a settled query maintained by events can be brought current, if not by the server. */
   #planWait(query: Query<unknown, TMeta, unknown>): ReconcilePlan<TMeta> | null {
-    if (query.state.status !== 'success' || !queryPolicy(query.maintenance).mergeEvents) {
-      return null
-    }
+    if (!queryPolicy(query.maintenance).mergeEvents) return null
+    // A get's error may be the answer: its row was removed.
+    if (query.state.status !== 'success' && query.desc.method !== 'get') return null
+    if (query.state.status === 'loading') return null
     return planReconcile(query, this.#localReadContext)
+  }
+
+  /**
+   * Request several reconciles as one: every query is owed before any is planned, so
+   * none is answered from another that is about to be asked again, and lists are
+   * planned first, so the reads they will answer can wait for them.
+   */
+  #requestAll(
+    requests: ReadonlyMap<string, { force?: boolean; causes?: readonly TraceCause[] }>,
+  ): void {
+    for (const queryId of requests.keys()) this.#require(queryId)
+    const isList = (queryId: string) => {
+      const query = this.#getQuery(queryId)
+      return query !== undefined && isLocallyMaintainedAllQuery(query)
+    }
+    const ordered = [...requests].sort(([a], [b]) => Number(isList(b)) - Number(isList(a)))
+    for (const [queryId, options] of ordered) this.#reconciliation.request(queryId, options)
   }
 
   #addWaiter(sourceId: string, queryId: string): void {

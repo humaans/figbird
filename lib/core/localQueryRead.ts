@@ -46,6 +46,8 @@ export interface LocalAnswer<TMeta> {
 export type ReconcilePlan<TMeta> =
   | { kind: 'local'; answer: LocalAnswer<TMeta> }
   | { kind: 'wait'; sourceId: string }
+  /** A get already showing that its row is gone, which the materialized root confirms. */
+  | { kind: 'removed' }
   | { kind: 'network' }
 
 /** How a query starts when local state already holds its answer. */
@@ -205,34 +207,56 @@ export function planReconcile<TMeta extends Record<string, unknown>>(
 ): ReconcilePlan<TMeta> {
   const answer = readLocal(query, ctx)
   if (answer) return { kind: 'local', answer }
+  if (query.desc.method === 'get' && query.state.error !== null) {
+    const service = ctx.service(query.desc.serviceName)
+    const root = service?.materialized && service.queries.get(service.materialized.queryId)
+    if (
+      root &&
+      isTrustedList(root, service!) &&
+      !service!.entities.has(entityKey(query.desc.resourceId))
+    ) {
+      return { kind: 'removed' }
+    }
+  }
+  const source = landingSource(query, ctx)
+  return source ? { kind: 'wait', sourceId: source.queryId } : { kind: 'network' }
+}
+
+/**
+ * A list whose request now out was sent after every moment its rows may have gone
+ * stale, and that will vouch for `query` when its answer lands.
+ */
+function landingSource<TMeta extends Record<string, unknown>>(
+  query: LocalQuery<TMeta>,
+  ctx: LocalReadContext<TMeta>,
+): Query<unknown, TMeta, unknown> | null {
   const service = ctx.service(query.desc.serviceName)
-  if (!service) return { kind: 'network' }
-  const landsTrusted = (list: Query<unknown, TMeta, unknown>): boolean => {
+  if (!service) return null
+  const lands = (list: Query<unknown, TMeta, unknown>): boolean => {
     const startedAt = ctx.inFlightSyncedAt(list.queryId)
     return (
       startedAt !== undefined &&
       list.queryId !== query.queryId &&
       isLocallyMaintainedAllQuery(list) &&
       !list.config.skip &&
+      // A list on its first load is not waited for: reads mounted with it load too.
+      list.state.status === 'success' &&
       startedAt >= requiredSync(list, service)
     )
   }
   if (query.desc.method === 'get') {
     const cached = cachedGetRow(query, ctx)
-    if (!cached) return { kind: 'network' }
-    for (const ownerId of service.itemQueryIndex.get(entityKey(cached.id)) ?? []) {
+    for (const ownerId of cached ? (service.itemQueryIndex.get(entityKey(cached.id)) ?? []) : []) {
       const owner = service.queries.get(ownerId)
-      if (owner && landsTrusted(owner)) return { kind: 'wait', sourceId: ownerId }
+      if (owner && lands(owner)) return owner
     }
-    return { kind: 'network' }
+    return null
   }
-  if (!localFindOrder(query)) return { kind: 'network' }
+  if (!localFindOrder(query)) return null
   for (const list of service.queries.values()) {
-    if (landsTrusted(list) && narrows(service, query, list)) {
-      return { kind: 'wait', sourceId: list.queryId }
-    }
+    if (lands(list) && narrows(service, query, list)) return list
   }
-  return { kind: 'network' }
+  return null
 }
 
 /**
@@ -501,15 +525,24 @@ function seedMaterializedFind<TMeta extends Record<string, unknown>>(
   query: LocalQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
 ): CacheSeed<TMeta> | null {
-  const source = materializedFindSource(query, ctx)
-  if (!source) return null
   const config = query.config as FindQueryConfig<unknown, unknown>
   // What `windowLimit` reports for a query with no served page yet.
   const limit = config.allPages ? undefined : query.maintenance.limit
-  const selected = selectFind(query, { ...source, ids: source.root.rows.ids }, limit, ctx)
-  return (
-    selected && { ...selected, fetchedAt: source.root.fetchedAt, syncedAt: source.root.syncedAt }
-  )
+  const source = materializedFindSource(query, ctx)
+  if (source) {
+    const selected = selectFind(query, { ...source, ids: source.root.rows.ids }, limit, ctx)
+    return (
+      selected && { ...selected, fetchedAt: source.root.fetchedAt, syncedAt: source.root.syncedAt }
+    )
+  }
+  // A list refetching after it may have gone stale: start from its rows, as one
+  // revalidating would, but unvouched, so the read waits for the list to land.
+  const landing = landingSource(query, ctx)
+  const compare = localFindOrder(query)
+  const service = ctx.service(query.desc.serviceName)
+  if (!landing || !compare || !service) return null
+  const selected = selectFind(query, { service, ids: landing.rows.ids, compare }, limit, ctx)
+  return selected && { ...selected, fetchedAt: undefined }
 }
 
 /**

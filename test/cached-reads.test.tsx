@@ -580,9 +580,14 @@ test('a $select response does not make a dropped row trusted again', async t => 
   await waitFor(() => !active.getSnapshot().isFetching, 'the list refetch')
   await load(t, figbird.query(q.people.get(3).where({ $select: ['id', 'name'] })))
 
+  // The get waits for the team list, which still holds the row, to answer it.
   const detail = await load(t, figbird.query(q.people.get(3)))
-  await waitFor(() => !detail.getSnapshot().isFetching, 'the get')
-  t.like(detail.getSnapshot().data, { status: 'archived' })
+  release.resolve()
+  await waitFor(
+    () => (detail.getSnapshot().data as { status?: string } | null)?.status === 'archived',
+    'the get to follow the server',
+  )
+  t.pass()
 })
 
 test('a snapshot is not refetched when a list it could be answered from refetches', async t => {

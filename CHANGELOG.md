@@ -9,7 +9,8 @@
   a query's own `refetch()`, so they need a service that sends events; use `.server()` to
   always ask the server. A list stops answering other reads from the moment it may have missed
   changes (a reconnect, `figbird.refetch(service)`, or a reconcile) until its refetch lands;
-  reads it will answer wait for that refetch rather than asking the server too.
+  reads it will answer, including ones mounted meanwhile, wait for that refetch rather than
+  asking the server too.
 - After a reconnect or `figbird.refetch(service)`, records no query holds leave the cache, and so
   does a record a list's refetch drops when nothing else holds it. A window or a rolled-back
   optimistic mutation no longer brings back such a record's outdated copy.
