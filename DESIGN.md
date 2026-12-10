@@ -1947,3 +1947,8 @@ events are replayed before the reads derived from it recompute.
 A row a refetched list drops is missing from its response, so the other queries holding it are
 asked to reconcile (and stop vouching until answered); a dropped row nothing else holds leaves
 the cache.
+
+A list's filter must mean what it says. A server that fills in a condition when a query leaves
+it out (people's `status` defaulting to active, say) returns fewer rows than the filter admits,
+and a read adding that condition would be answered from them wrongly. Send such a condition
+explicitly on every query of that service, or mark the service's reads `.server()`.

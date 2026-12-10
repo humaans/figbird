@@ -155,6 +155,19 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
         return get(id, params)
       }
     }
+    // A read waiting for a list in flight shows no fetch of its own: settle on requests.
+    let inflight = 0
+    for (const method of ['find', 'get'] as const) {
+      const call = people[method].bind(people) as (...args: unknown[]) => Promise<unknown>
+      ;(people as unknown as Record<string, unknown>)[method] = async (...args: unknown[]) => {
+        inflight++
+        try {
+          return await call(...args)
+        } finally {
+          inflight--
+        }
+      }
+    }
     const pool = specs().filter(s => !(NO_UNFILTERED && s.label === 'all'))
     const mounted = new Map<number, { ref: ReturnType<typeof figbird.query>; unsub: () => void }>()
     const log: string[] = []
@@ -164,7 +177,7 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
       for (let round = 0; round < 200; round++) {
         await waitForEmissions()
         await new Promise(resolve => setTimeout(resolve, 3))
-        let busy = false
+        let busy = inflight > 0
         for (const { ref } of mounted.values()) {
           const s = ref.getSnapshot()
           if (s.isFetching || s.status === 'loading') busy = true

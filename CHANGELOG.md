@@ -11,6 +11,8 @@
   changes (a reconnect, `figbird.refetch(service)`, or a reconcile) until its refetch lands;
   reads it will answer, including ones mounted meanwhile, wait for that refetch rather than
   asking the server too.
+  A list's filter must be everything the server applies: if the server fills in a condition
+  the query leaves out, send it explicitly, or use `.server()`.
 - After a reconnect or `figbird.refetch(service)`, records no query holds leave the cache, and so
   does a record a list's refetch drops when nothing else holds it. A window or a rolled-back
   optimistic mutation no longer brings back such a record's outdated copy.

@@ -367,9 +367,17 @@ export function localFindSources<TMeta extends Record<string, unknown>>(
   for (const query of service.queries.values()) {
     if (isTrustedList(query, service)) trusted.push(query)
   }
-  return trusted.filter(
+  return uncovered(service, trusted)
+}
+
+/** The lists no other list among them covers; of two with the same filter, the lower id. */
+function uncovered<TMeta extends Record<string, unknown>>(
+  service: ServiceState<TMeta>,
+  lists: Query<unknown, TMeta, unknown>[],
+): Query<unknown, TMeta, unknown>[] {
+  return lists.filter(
     query =>
-      !trusted.some(
+      !lists.some(
         other =>
           other !== query &&
           narrows(service, query, other) &&
@@ -390,6 +398,20 @@ function narrows<TMeta extends Record<string, unknown>>(
   source: LocalQuery<TMeta>,
 ): boolean {
   if (service.materialized?.queryId === source.queryId) return true
+  // A query's params never change, so neither does whether one filter narrows another.
+  let known = narrowsCache.get(query.desc)
+  if (!known) narrowsCache.set(query.desc, (known = new WeakMap()))
+  let result = known.get(source.desc)
+  if (result === undefined) known.set(source.desc, (result = filterNarrows(query, source)))
+  return result
+}
+
+const narrowsCache = new WeakMap<object, WeakMap<object, boolean>>()
+
+function filterNarrows<TMeta extends Record<string, unknown>>(
+  query: LocalQuery<TMeta>,
+  source: LocalQuery<TMeta>,
+): boolean {
   const { query: sourceFilter, ...sourceParams } = paramsOf(source)
   const { query: filter, ...params } = paramsOf(query)
   if (!sameValue(params, sourceParams)) return false
@@ -495,7 +517,20 @@ function materializedFindSource<TMeta extends Record<string, unknown>>(
   const compare = localFindOrder(query)
   const service = ctx.service(query.desc.serviceName)
   if (!compare || !service) return null
-  const source = (sources ?? localFindSources(service)).find(
+  // Narrowing is transitive, so a list covering one of the query's candidates is
+  // itself a candidate: the sources among the candidates are the ones it can use.
+  const candidates =
+    sources ??
+    uncovered(
+      service,
+      [...service.queries.values()].filter(
+        list =>
+          list.queryId !== query.queryId &&
+          narrows(service, query, list) &&
+          isTrustedList(list, service),
+      ),
+    )
+  const source = candidates.find(
     candidate =>
       candidate.queryId !== query.queryId &&
       narrows(service, query, candidate) &&

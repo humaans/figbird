@@ -1,0 +1,131 @@
+// Request counts on reconnect / refetch(service) when a row silently left one list
+// while another query still holds it.
+import test from 'ava'
+import { EventEmitter } from 'node:events'
+import { createHooks, createSchema, FeathersAdapter, Figbird, service } from '../lib'
+import { mockFeathers, waitFor, type TestItem } from './helpers'
+
+interface Person extends TestItem {
+  id: number
+  name: string
+  status: string
+  teamId: number
+}
+const schema = createSchema({ services: { people: service<{ item: Person }>() } })
+const { q } = createHooks(schema)
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+function app(t: { teardown(fn: () => void): void }, delay = 5) {
+  const feathers = mockFeathers(
+    {
+      people: {
+        data: {
+          1: { id: 1, name: 'a', status: 'active', teamId: 2 },
+          2: { id: 2, name: 'b', status: 'active', teamId: 2 },
+          3: { id: 3, name: 'c', status: 'active', teamId: 1 },
+        },
+      },
+    },
+    { queryAwareFind: true },
+  )
+  const io = new EventEmitter()
+  ;(feathers as unknown as { io: EventEmitter }).io = io
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+    eventBatchInterval: 0,
+    reconcileCooldown: 0,
+    reconnectJitter: 0,
+    retry: false,
+  })
+  t.teardown(() => figbird.dispose())
+  const people = feathers.service('people')
+  const find = people.find.bind(people)
+  const get = people.get.bind(people)
+  const calls: string[] = []
+  people.find = (async (params: { query?: Record<string, unknown> }) => {
+    calls.push('find ' + JSON.stringify(params?.query ?? {}))
+    const result = await find(params as never)
+    await sleep(delay)
+    return result
+  }) as never
+  people.get = (async (id: number, params: never) => {
+    calls.push('get ' + id)
+    const result = await get(id, params)
+    await sleep(delay)
+    return result
+  }) as never
+  const mount = async (query: unknown) => {
+    const ref = figbird.query(query as Parameters<typeof figbird.query>[0])
+    t.teardown(ref.subscribe(() => {}))
+    await waitFor(() => ref.getSnapshot().status === 'success', 'load')
+    return ref
+  }
+  return { figbird, io, people, calls, mount }
+}
+
+for (const trigger of ['reconnect', 'refetch(service)'] as const) {
+  test(`two overlapping lists, a row silently leaves one: ${trigger} costs one request per list`, async t => {
+    const { figbird, io, people, calls, mount } = app(t)
+    const active = await mount(q.people.where({ status: 'active' }).all())
+    const team2 = await mount(q.people.where({ teamId: 2 }).all())
+    await sleep(20)
+    calls.length = 0
+    people.data[1] = { id: 1, name: 'a', status: 'archived', teamId: 2 }
+    if (trigger === 'reconnect') io.emit('reconnect')
+    else figbird.refetch('people')
+    await sleep(80)
+    t.deepEqual(
+      (active.getSnapshot().data as Person[]).map(p => p.id),
+      [2, 3],
+    )
+    t.is((team2.getSnapshot().data as Person[]).find(p => p.id === 1)?.status, 'archived')
+    t.log(calls)
+    t.is(calls.length, 2, calls.join(' | '))
+  })
+
+  test(`a list and a window, a row silently leaves the list: ${trigger} costs one request each`, async t => {
+    const { figbird, io, people, calls, mount } = app(t)
+    await mount(q.people.where({ status: 'active' }).all())
+    await mount(q.people.where({ teamId: 2 }).orderBy('name').limit(5))
+    await sleep(20)
+    calls.length = 0
+    people.data[1] = { id: 1, name: 'a', status: 'archived', teamId: 2 }
+    if (trigger === 'reconnect') io.emit('reconnect')
+    else figbird.refetch('people')
+    await sleep(80)
+    t.log(calls)
+    t.is(calls.length, 2, calls.join(' | '))
+  })
+
+  test(`a list and a get of a row that silently left it: ${trigger} costs two requests`, async t => {
+    const { figbird, io, people, calls, mount } = app(t)
+    await mount(q.people.where({ status: 'active' }).all())
+    const detail = await mount(q.people.get(1))
+    await sleep(20)
+    calls.length = 0
+    people.data[1] = { id: 1, name: 'a', status: 'archived', teamId: 2 }
+    if (trigger === 'reconnect') io.emit('reconnect')
+    else figbird.refetch('people')
+    await sleep(80)
+    t.is((detail.getSnapshot().data as Person).status, 'archived')
+    t.log(calls)
+    t.is(calls.length, 2, calls.join(' | '))
+  })
+
+  test(`nothing changed, list + narrower find + get + window: ${trigger}`, async t => {
+    const { figbird, io, calls, mount } = app(t)
+    await mount(q.people.where({ status: 'active' }).all())
+    await mount(q.people.where({ status: 'active', teamId: 2 }).all())
+    await mount(q.people.get(1))
+    await mount(q.people.where({ status: 'active' }).orderBy('name').limit(2))
+    await sleep(20)
+    t.log('initial', calls)
+    calls.length = 0
+    if (trigger === 'reconnect') io.emit('reconnect')
+    else figbird.refetch('people')
+    await sleep(80)
+    t.log(calls)
+    t.is(calls.length, 1, calls.join(' | '))
+  })
+}

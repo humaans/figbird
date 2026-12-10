@@ -328,6 +328,26 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
       }
       return patch(id, d, p)
     }) as any
+    let rejectCreate = false
+    let rejectRemove = false
+    const create0 = people.create.bind(people)
+    const remove0 = people.remove.bind(people)
+    people.create = (async (d: any, p: any) => {
+      if (rejectCreate) {
+        rejectCreate = false
+        await new Promise(r => setTimeout(r, 2))
+        throw new Error('rejected')
+      }
+      return create0(d, p)
+    }) as any
+    people.remove = (async (id: any, p: any) => {
+      if (rejectRemove) {
+        rejectRemove = false
+        await new Promise(r => setTimeout(r, 2))
+        throw new Error('rejected')
+      }
+      return remove0(id, p)
+    }) as any
     const POOL = process.env.FUZZ_POOL ? new RegExp(process.env.FUZZ_POOL) : null
     const pool = specs()
       .filter(s => !(POOL && !POOL.test(s.label)))
@@ -478,16 +498,33 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
         }
       } else if (r < 59) {
         const p = newPerson()
-        log.push(`create ${JSON.stringify(p)}`)
-        await people.create(p)
+        if (process.env.FUZZ_OPT2 && rng.bool(0.6)) {
+          const fail = rng.bool(0.4)
+          rejectCreate = fail
+          log.push(`m.create ${JSON.stringify(p)}${fail ? ' REJECT' : ''}`)
+          if (fail) nextId--
+          await (figbird as any).m.people.create(p).catch(() => {})
+          rejectCreate = false
+        } else {
+          log.push(`create ${JSON.stringify(p)}`)
+          await people.create(p)
+        }
         await waitForEmissions()
         if (BATCH) await new Promise(r => setTimeout(r, BATCH + 3))
       } else if (r < 64) {
         const list = ids()
         if (list.length > 2) {
           const id = rng.pick(list)
-          log.push(`remove ${id}`)
-          await people.remove(id)
+          if (process.env.FUZZ_OPT2 && rng.bool(0.6)) {
+            const fail = rng.bool(0.4)
+            rejectRemove = fail
+            log.push(`m.remove ${id}${fail ? ' REJECT' : ''}`)
+            await (figbird as any).m.people.remove(id).catch(() => {})
+            rejectRemove = false
+          } else {
+            log.push(`remove ${id}`)
+            await people.remove(id)
+          }
           await waitForEmissions()
         }
       } else if (r < 84) {
@@ -495,7 +532,9 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
         for (let i = 0; i < n; i++) {
           const list = ids()
           const kind = rng.int(10)
-          if (kind < 6 && list.length) {
+          if (process.env.FUZZ_NOSILENT) {
+            // no silent change: only the reconnect / refetch below
+          } else if (kind < 6 && list.length) {
             const id = rng.pick(list)
             const change = randomChange()
             people.data[id] = { ...(people.data[id] as Person), ...change, updatedAt: Date.now() }
@@ -580,6 +619,11 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
     }
     if (hidden) setHidden(false)
     await settle()
+    if (process.env.FUZZ_TRACEFILE)
+      (await import('node:fs')).writeFileSync(
+        process.env.FUZZ_TRACEFILE + '.' + seed + '.' + process.pid,
+        trace.join('\n'),
+      )
     failBudget = 0
     failLists = 0
     if (dirty) {

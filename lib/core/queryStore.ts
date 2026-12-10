@@ -1018,6 +1018,7 @@ export class QueryStore<
     service: ServiceState<TMeta>,
     sourceId: string,
     previousIds: readonly EntityKey[],
+    previousSyncedAt: number | undefined,
     touch: (queryId: string) => void,
     revalidateQueryIds: Set<string>,
   ): void {
@@ -1038,6 +1039,17 @@ export class QueryStore<
       }
       for (const holderId of holderIds) {
         const holder = service.queries.get(holderId)
+        // The row changed while the service missed events. A holder whose request went
+        // out since then already asks the server for it.
+        const trustedFrom = service.trustedFrom ?? 0
+        const sentAt = this.#executions.get(holderId)?.attemptSyncedAt
+        if (
+          (previousSyncedAt ?? -1) < trustedFrom &&
+          sentAt !== undefined &&
+          sentAt >= trustedFrom
+        ) {
+          continue
+        }
         if (holder?.state.status === 'success' && queryPolicy(holder.maintenance).mergeEvents) {
           this.#require(holderId)
           revalidateQueryIds.add(holderId)
@@ -1132,6 +1144,7 @@ export class QueryStore<
       if (!query) return
       touch(queryId)
       const previousIds = query.rows.ids
+      const previousSyncedAt = query.syncedAt
       // A trusted list's answer is a whole, current answer, as a server one would be.
       if (source === 'cache') service.requiredAt?.delete(queryId)
       if (localSourceId === undefined) service.derivedFrom?.delete(queryId)
@@ -1231,7 +1244,14 @@ export class QueryStore<
           excludeQueryId: queryId,
         }),
       )
-      this.#followRefetchedSource(service, queryId, previousIds, touch, revalidateQueryIds)
+      this.#followRefetchedSource(
+        service,
+        queryId,
+        previousIds,
+        previousSyncedAt,
+        touch,
+        revalidateQueryIds,
+      )
     })
     // Discovering a row in another query does not establish that it was created
     // during this fetch. Only revisions of already-known entities belong in replay.
