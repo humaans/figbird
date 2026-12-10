@@ -1,6 +1,6 @@
 {
   "name": "figbird",
-  "version": "0.25.3",
+  "version": "0.25.4",
   "description": "Effortless realtime data management for React + Feathers applications.",
   "type": "module",
   "types": "./dist/esm/index.d.ts",
