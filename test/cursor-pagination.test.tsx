@@ -1334,3 +1334,25 @@ test('cursor paginate: a patch to a row outside the list during a first loadMore
   t.is(calls.length, callsDuringLoadMore)
   t.is(ref.getSnapshot().data?.length, 6)
 })
+
+test('cursor paginate: loadMore after a remount within staleTime is served from cache', async t => {
+  const { figbird, calls } = createCursorApp(makeRows(6))
+  t.teardown(() => figbird.dispose())
+  const query = figbird.q.items.orderBy('rank', 'asc').paginate({ pageSize: 3 })
+  const first = figbird.query(query)
+  const unsubscribe = first.subscribe(() => {}, { staleTime: 60_000 })
+  await settle()
+  first.loadMore()
+  await settle()
+  unsubscribe()
+  await settle()
+
+  const ref = figbird.query(query)
+  t.teardown(ref.subscribe(() => {}, { staleTime: 60_000 }))
+  await settle()
+  ref.loadMore()
+  await settle()
+
+  t.is(ref.getSnapshot().data?.length, 6)
+  t.is(calls.length, 2)
+})

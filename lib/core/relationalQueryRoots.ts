@@ -336,7 +336,7 @@ export class PagedQueryRoot<
     }
     this.#pages.push(page)
 
-    page.unsubscribe = queryRef.subscribe(
+    const unsubscribe = queryRef.subscribe(
       state => {
         this.#onPageState(page, state)
         this.#onChange()
@@ -347,6 +347,12 @@ export class PagedQueryRoot<
         holdsRetry: this.#holdsRetry,
       },
     )
+    page.unsubscribe = () => {
+      unsubscribe()
+      // A chain page let go mid-request takes that response with it: nothing may read
+      // its chain any more, and its rows would commit over newer ones.
+      if (chainRun !== undefined) queryRef.discardInFlight()
+    }
     this.#onPageState(page, queryRef.getSnapshot())
   }
 

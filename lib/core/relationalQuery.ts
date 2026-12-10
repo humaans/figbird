@@ -737,10 +737,8 @@ export class RelationalQueryRef<
               ...matcherConfig,
               // A follow-up cursor page belongs to the page-zero response its cursor
               // descends from: another response starts another chain of queries.
-              ...(chainRun === undefined
-                ? {}
-                : { [queryIdentityKey]: `chain/${chainRun}`, gcOnUnsubscribe: true }),
-            } as QueryConfig<unknown, unknown> & QueryLifecycleConfig,
+              ...(chainRun === undefined ? {} : { [queryIdentityKey]: `chain/${chainRun}` }),
+            },
           ),
         onRows,
         onChange,

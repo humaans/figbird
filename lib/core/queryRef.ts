@@ -19,6 +19,7 @@ type QueryRefStore<TMeta extends Record<string, unknown>> = Pick<
   | 'getQueryState'
   | 'getQueryRows'
   | 'getFetchedRevision'
+  | 'discardInFlight'
   | 'refetch'
   | 'reconcile'
   | 'applyVisibleEvent'
@@ -127,6 +128,11 @@ export class QueryRef<
   fetchedRevision(): number {
     this.#queryStore.materialize(this)
     return this.#queryStore.getFetchedRevision(this.#queryId)
+  }
+
+  /** Drop this query, and the response on its way, if nothing observes it. @internal */
+  discardInFlight(): void {
+    this.#queryStore.discardInFlight(this.#queryId)
   }
 
   /** Triggers a refetch for this query. */
