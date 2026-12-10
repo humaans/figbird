@@ -199,6 +199,13 @@ export interface ServiceState<TMeta = Record<string, unknown>> {
   /** IDs whose last query reference just dropped; drained into QueryStore's unreferenced LRU. */
   droppedEntityIds?: Set<EntityKey>
   /**
+   * Rows a refetched `.all()` dropped while other queries still held them. A row
+   * that left a list's filter while events were missed is missing from its response,
+   * so the cached copy may be outdated: no list vouches for these rows until a
+   * server response includes them again.
+   */
+  suspectIds?: Set<EntityKey>
+  /**
    * Set when an unfiltered allPages fetch (a filterless `.all()`) succeeded: the
    * root query owns the complete row membership, realtime maintains it, and
    * matcher-decidable finds are answered locally without a roundtrip. The entity

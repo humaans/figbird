@@ -541,6 +541,44 @@ test('a get created before its filtered .all() also asks the server for a droppe
   t.is(people.counts.get, gets + 1)
 })
 
+test('a row a filtered .all() dropped is not served from another list holding it', async t => {
+  const { figbird, people } = createApp()
+  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const team = await load(t, figbird.query(q.people.where({ teamId: 2 }).all()))
+  const detail = await load(t, figbird.query(q.people.get(3)))
+  t.is(people.counts.get, 0)
+
+  // Alan is archived with no event: still in his team's list, gone from the active one.
+  people.data[3] = { ...alan, status: 'archived' }
+  active.refetch()
+  await waitFor(
+    () =>
+      detail.getSnapshot().data?.status === 'archived' &&
+      !team.getSnapshot().isFetching &&
+      !detail.getSnapshot().isFetching,
+    'the get to follow the server',
+  )
+  t.like(team.getSnapshot().data, [{ id: 3, status: 'archived' }])
+})
+
+test('a snapshot is not refetched when a list it could be answered from refetches', async t => {
+  const { figbird, people } = createApp()
+  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const frozen = await load(
+    t,
+    figbird.query(q.people.where({ status: 'active', teamId: 2 }).all().snapshot()),
+  )
+  const before = frozen.getSnapshot().data
+  const finds = people.counts.find
+
+  people.data[3] = { ...alan, name: 'Alan T.' }
+  active.refetch()
+  await waitFor(() => !active.getSnapshot().isFetching, 'the list refetch')
+  await flushTasks()
+  t.is(people.counts.find, finds + 1, 'only the list itself was refetched')
+  t.is(frozen.getSnapshot().data, before)
+})
+
 test('reads answered from a filtered .all() ask the server when its reconnect refetch fails', async t => {
   const feathers = mockFeathers(
     { people: { data: { 1: ada, 2: grace, 3: alan } } },

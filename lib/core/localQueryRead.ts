@@ -138,8 +138,8 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
  * them. Otherwise the row must belong to a complete query (see `isCompleteSource`),
  * filtered or not: realtime events and reconciliation keep that query's rows
  * current, the same soundness argument local finds rely on. A row a refetch drops
- * from that query sends this get back to the server (see the store's
- * `#followRefetchedSource`).
+ * from such a query sends this get back to the server, and no query vouches for it
+ * until the server returns it (see `ServiceState.suspectIds`).
  */
 export function tryLocalGet<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
@@ -190,8 +190,21 @@ function isCompleteSource<TMeta extends Record<string, unknown>>(
     query.state.status === 'success' &&
     query.state.error === null &&
     query.fetchedFromServer === true &&
-    !ctx.isReconciliationOwed(query.queryId)
+    !ctx.isReconciliationOwed(query.queryId) &&
+    !holdsSuspectRow(query, ctx)
   )
+}
+
+function holdsSuspectRow<TMeta extends Record<string, unknown>>(
+  query: Query<unknown, TMeta, unknown>,
+  ctx: LocalReadContext<TMeta>,
+): boolean {
+  const service = ctx.service(query.desc.serviceName)
+  if (!service?.suspectIds?.size) return false
+  for (const id of service.suspectIds) {
+    if (service.itemQueryIndex.get(id)?.has(query.queryId)) return true
+  }
+  return false
 }
 
 /**

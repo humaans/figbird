@@ -962,11 +962,11 @@ export class QueryStore<
   }
 
   /**
-   * A refetched source can gain or lose rows that no event announced, such as a row
-   * that left its filter while events were missed. Finds answered from it recompute
-   * from its new rows. A row it dropped is missing from its response, so the source
-   * cannot correct it: other queries that took that row from the cache rather than
-   * the server ask the server again.
+   * A refetched `.all()` can gain or lose rows that no event announced, such as a
+   * row that left its filter while events were missed. Finds answered from it
+   * recompute from its new rows. A row it dropped is missing from its response, so
+   * the cached copy may be outdated wherever else it is held: no list vouches for it
+   * until the server returns it, and the queries holding it ask the server again.
    */
   #followRefetchedSource(
     service: ServiceState<TMeta>,
@@ -976,24 +976,35 @@ export class QueryStore<
     revalidateQueryIds: Set<string>,
   ): void {
     const fetched = service.queries.get(sourceId)
-    if (!fetched || !isLocallyMaintainedAllQuery(fetched)) return
+    if (!fetched || !isLocallyMaintainedAllQuery(fetched) || fetched.fetchedFromServer !== true) {
+      return
+    }
+    for (const id of service.suspectIds ?? []) {
+      if (!service.itemQueryIndex.get(id)?.size) service.suspectIds!.delete(id)
+    }
+    const kept = new Set(fetched.rows.ids)
+    for (const id of previousIds) {
+      if (kept.has(id)) continue
+      const holderIds = service.itemQueryIndex.get(id)
+      if (!holderIds?.size) continue
+      ;(service.suspectIds ??= new Set()).add(id)
+      for (const holderId of holderIds) {
+        const holder = service.queries.get(holderId)
+        if (holder?.state.status === 'success' && queryPolicy(holder.maintenance).mergeEvents) {
+          revalidateQueryIds.add(holderId)
+        }
+      }
+    }
+
     const sources = localFindSources(service, this.#localReadContext)
     if (!sources.includes(fetched)) return
     for (const query of service.queries.values()) {
-      if (query.queryId === sourceId) continue
+      if (query.queryId === sourceId || !queryPolicy(query.maintenance).mergeEvents) continue
       if (!hasMaterializedFindSource(query, this.#localReadContext, sources)) continue
       const result = reapplyMaterializedFind(service, query, this.#localReadContext, sources)
       // A row local state can't decide made the local answer unprovable.
       if (result === 'unavailable') revalidateQueryIds.add(query.queryId)
       if (result === 'changed') touch(query.queryId)
-    }
-    const kept = new Set(fetched.rows.ids)
-    for (const id of previousIds) {
-      if (kept.has(id)) continue
-      for (const holderId of service.itemQueryIndex.get(id) ?? []) {
-        const holder = service.queries.get(holderId)
-        if (holder && isCacheAnswered(holder)) revalidateQueryIds.add(holderId)
-      }
     }
   }
 
@@ -1059,6 +1070,12 @@ export class QueryStore<
       const getId = this.#getIdReader(query.desc.serviceName)
       const data = result.data
       const responseItems = Array.isArray(data) ? data : data == null ? [] : [data]
+      if (source === 'server' && service.suspectIds?.size) {
+        for (const item of responseItems) {
+          const itemId = getId(item)
+          if (itemId !== undefined) service.suspectIds.delete(entityKey(itemId))
+        }
+      }
       const responseMode = queryPolicy(query.maintenance).responseMode
       const rebasePlan = planFetchRebase({
         responseItems,
