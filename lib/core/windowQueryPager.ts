@@ -1,3 +1,4 @@
+import { queryIdentityKey } from './queryIdentity.js'
 import type { PageCursor } from '../adapters/adapter.js'
 import type { PageContinuation } from '../adapters/queryPage.js'
 import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
@@ -376,9 +377,12 @@ export class CursorChain {
   }
 }
 
+let nextCursorPagerId = 0
+
 export class CursorWindowPager implements WindowPager {
   #config: WindowPagerConfig
   #chain: CursorChain
+  readonly #id = ++nextCursorPagerId
 
   constructor(config: WindowPagerConfig, cursorStability: 'ordering' | undefined) {
     this.#config = config
@@ -484,7 +488,11 @@ export class CursorWindowPager implements WindowPager {
         fetchPolicy: 'swr',
         gcOnUnsubscribe: true,
         server: true,
-      },
+        // A follow-up page is a query of the chain generation that produced its cursor.
+        ...(start === 0
+          ? {}
+          : { [queryIdentityKey]: `chain/${this.#id}/${this.#chain.generation}` }),
+      } as NonNullable<RelationalRootOverride['config']>,
     }
   }
 
