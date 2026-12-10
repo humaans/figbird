@@ -1834,8 +1834,8 @@ test('window query: cursor chain rebuild does not expose revalidating warm cache
 })
 
 test('window query: cursor chain rebuild revalidates a warm root page whose relation is still cold', async t => {
-  // Every row has its own owner, so the page rebuilt at index 1 needs a relation
-  // query nothing has fetched yet.
+  // Every row has its own owner, and the rebuild moves item 1 to an owner no query has
+  // loaded, so the page rebuilt at index 1 needs a related row that is not cached.
   const rows = makeRows(12).map(row => ({ ...row, ownerId: row.id }))
   const app = createCursorWindowApp(rows)
   t.teardown(() => app.figbird.dispose())
@@ -1873,7 +1873,10 @@ test('window query: cursor chain rebuild revalidates a warm root page whose rela
   // rebuilt page reads warm root rows but stays loading on its relation.
   const callsBeforeRebuild = app.calls.filter(call => call.after === 'cursor:1').length
   const releaseOwners = app.holdOwners()
-  const shifted = [{ id: 99, rank: 0, title: 'New top', ownerId: 99 }, ...rows]
+  const shifted = [
+    { id: 99, rank: 0, title: 'New top', ownerId: 99 },
+    ...rows.map(row => (row.id === 1 ? { ...row, ownerId: 60 } : row)),
+  ]
   app.replaceRows(shifted)
   app.emit('created', shifted[0]!)
   await new Promise(resolve => setTimeout(resolve, 20))
@@ -1884,7 +1887,7 @@ test('window query: cursor chain rebuild revalidates a warm root page whose rela
   const settled = ref.getSnapshot({ start: 0, end: 2 })
   t.is(settled.status, 'success')
   t.is(settled.data.get(1)?.id, 1, 'the pre-rebuild row at cursor:1 must not be served')
-  t.is(settled.data.get(1)?.owner?.name, 'Owner 1')
+  t.is(settled.data.get(1)?.owner?.name, 'Owner 60')
   t.is(app.calls.filter(call => call.after === 'cursor:1').length, callsBeforeRebuild + 1)
   read.unsubscribe()
 })

@@ -294,7 +294,7 @@ function IssueDetail({ id }: { id: number }) {
 How states transition:
 
 1. **Cold mount** → suspends.
-2. **Warm mount** → renders cached data immediately; revalidates in the background if past `staleTime`. A `.get(id)` is warm whenever another query (a list, a relation) has already loaded its record: it renders that record without suspending and is as fresh as the query that loaded it.
+2. **Warm mount** → renders cached data immediately; revalidates in the background if past `staleTime`. Records other queries already loaded count as warm: a `.get(id)`, and a `one` relation whose target records are all cached, render without suspending and are as fresh as the queries that loaded them. A `many` relation still asks the server which records belong.
 3. **Refetch with data on screen** → never suspends, and a failed refetch never throws. Previous data stays visible; use `useQueryResult` if you want to show `isFetching`, a background `error` (including `ItemRemovedError` if a `.get(id)` record is deleted while on screen), or call `refetch()`.
 4. **Params change** → starts a new query key (suspends if cold). Wrap filter/tab state changes in React's `startTransition` to keep the current UI visible while loading — see [No-flash UI](#no-flash-ui).
 

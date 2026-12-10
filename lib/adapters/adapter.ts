@@ -186,9 +186,10 @@ export interface Adapter<
   /**
    * Optional: whether `field` of the service's rows holds the id `getId` reads.
    * Figbird follows a relation by entity key only when it targets the destination's
-   * id field: a write then waits for a pending create it references, and a
-   * relational filter finds the related row directly. Without it, writes don't wait
-   * and relational filters match related rows by field value.
+   * id field: a write then waits for a pending create it references, a relational
+   * filter finds the related row directly, and a relation whose rows are all cached
+   * starts from them. Without it, writes don't wait, relational filters match related
+   * rows by field value, and such relations always fetch.
    */
   isIdField?(serviceName: string, field: string): boolean
 

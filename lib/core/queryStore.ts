@@ -16,7 +16,7 @@ import { FetchEventJournal, planFetchRebase } from './fetchRebase.js'
 import {
   hasMaterializedFindSource,
   reapplyMaterializedFind,
-  seedGetFromCache,
+  seedFromCache,
   selectMaterializedFind,
   tryLocalGet,
   type LocalReadContext,
@@ -583,11 +583,11 @@ export class QueryStore<
         matcher: filters => this.#resolveMatcher(desc.serviceName, storedConfig, filters),
       })
 
-      const cached = seedGetFromCache(
-        { desc, config: storedConfig, maintenance },
+      const cached = seedFromCache(
+        { queryId, desc, config: storedConfig, maintenance },
         this.#localReadContext,
       )
-      // A seeded get owes no first fetch: `ensureFresh` revalidates it like any warm query.
+      // A seeded query owes no first fetch: `ensureFresh` revalidates it like any warm query.
       if (!config.skip && !cached) this.#reconciliation.markPending(queryId)
       this.#transactOverService(queryId, service => {
         commitQuery(service, {
@@ -601,7 +601,7 @@ export class QueryStore<
             ...(cached
               ? { status: 'success' as const, data: cached.data }
               : { status: 'loading' as const, data: null }),
-            meta: this.#adapter.emptyMeta(),
+            meta: cached?.meta ?? this.#adapter.emptyMeta(),
             isFetching: !config.skip && !cached,
             error: null,
           },
@@ -941,6 +941,7 @@ export class QueryStore<
     isReconciliationOwed: queryId => this.#reconciliation.isOwed(queryId),
     hasOptimisticCreate: (serviceName, id) =>
       this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
+    isIdField: (serviceName, field) => this.#adapter.isIdField?.(serviceName, field) ?? false,
     findMeta: window => this.#adapter.findMeta(window),
   }
 
