@@ -1,23 +1,10 @@
 # Figbird Changelog
 
-## Unreleased
+## 0.26.0
 
-- Queries now start from the cache when it already holds their answer: no loading state, no
-  Suspense fallback. The result is as fresh as the queries that loaded its records, so within
-  `staleTime` no request is made; past it, the cached result is shown and revalidated in the
-  background. This covers:
-  - `.get(id)` of a record another query (a list, a relation) has loaded.
-  - `one` relations whose target records are all cached, so a detail read such as
-    `q.people.get(id).related('manager')` renders at once after a list. More generally, any
-    sorted `.all()` find pinned to ids (`{ id: { $in: [...] } }`).
-  - Finds and gets on a service loaded with an unfiltered `.all()`, which made no request
-    before but still passed through a loading state.
-- `many` relations still ask the server which records belong. `.server()`, `.snapshot()`,
-  `$select` and `network-only` queries load from the server as before. Records only a
-  `.snapshot()` query loaded are shown from the cache and always revalidated.
-- Two request counts change as a result: a `cache-first` read of records another query has
-  fetched no longer makes its first request, and a `.get(id)` with conditions is served from
-  the cache when the cached record matches them.
+- Queries the cache can already answer now render at once, with no loading state: `.get(id)`
+  of a record a list has loaded, and `one` relations to loaded records. Within `staleTime`
+  they make no request; use `.server()` to always ask the server.
 
 ## 0.25.1
 

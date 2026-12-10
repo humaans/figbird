@@ -28,3 +28,7 @@ npx ava test/figbird-instance.test.ts
 Run `make release-devtools` from a clean `master` that matches `origin/master` (details in
 `extensions/RELEASING.md`). It can wait days for Mozilla approval, so run it in the background and
 report what it prints. If it stops, fix what it reports and run it again: it resumes where it left off.
+
+## Changelog
+
+Follow the changelog rules in `AGENTS.md`: short, consumer-facing entries with no implementation detail.
