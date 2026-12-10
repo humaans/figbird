@@ -15,6 +15,12 @@ const schema = createSchema({ services: { people: service<{ item: Person }>() } 
 const { q } = createHooks(schema)
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
+/** Waits for the expected requests, then a little longer to catch any extra. */
+async function settle(calls: string[], expected: number): Promise<void> {
+  await waitFor(() => calls.length >= expected, `${expected} requests`)
+  await sleep(60)
+}
+
 function app(t: { teardown(fn: () => void): void }, delay = 5) {
   const feathers = mockFeathers(
     {
@@ -74,7 +80,7 @@ for (const trigger of ['reconnect', 'refetch(service)'] as const) {
     people.data[1] = { id: 1, name: 'a', status: 'archived', teamId: 2 }
     if (trigger === 'reconnect') io.emit('reconnect')
     else figbird.refetch('people')
-    await sleep(80)
+    await settle(calls, 2)
     t.deepEqual(
       (active.getSnapshot().data as Person[]).map(p => p.id),
       [2, 3],
@@ -93,7 +99,7 @@ for (const trigger of ['reconnect', 'refetch(service)'] as const) {
     people.data[1] = { id: 1, name: 'a', status: 'archived', teamId: 2 }
     if (trigger === 'reconnect') io.emit('reconnect')
     else figbird.refetch('people')
-    await sleep(80)
+    await settle(calls, 2)
     t.log(calls)
     t.is(calls.length, 2, calls.join(' | '))
   })
@@ -107,8 +113,11 @@ for (const trigger of ['reconnect', 'refetch(service)'] as const) {
     people.data[1] = { id: 1, name: 'a', status: 'archived', teamId: 2 }
     if (trigger === 'reconnect') io.emit('reconnect')
     else figbird.refetch('people')
-    await sleep(80)
-    t.is((detail.getSnapshot().data as Person).status, 'archived')
+    await settle(calls, 2)
+    await waitFor(
+      () => (detail.getSnapshot().data as Person).status === 'archived',
+      'the get to follow the server',
+    )
     t.log(calls)
     t.is(calls.length, 2, calls.join(' | '))
   })
@@ -124,7 +133,7 @@ for (const trigger of ['reconnect', 'refetch(service)'] as const) {
     calls.length = 0
     if (trigger === 'reconnect') io.emit('reconnect')
     else figbird.refetch('people')
-    await sleep(80)
+    await settle(calls, 1)
     t.log(calls)
     t.is(calls.length, 1, calls.join(' | '))
   })
@@ -133,7 +142,7 @@ for (const trigger of ['reconnect', 'refetch(service)'] as const) {
 test('a list refetch that drops a row asks a holder whose older request is still out', async t => {
   const { people, mount } = app(t)
   const active = await mount(q.people.where({ status: 'active' }).all())
-  const person = await mount(q.people.get(1))
+  const person = await mount(q.people.get(1).server())
 
   // The get's request reads the row before it changes, and lands after the list's.
   let release!: () => void
@@ -145,7 +154,7 @@ test('a list refetch that drops a row asks a holder whose older request is still
     return result
   }) as never
   person.refetch()
-  await sleep(10)
+  await waitFor(() => person.getSnapshot().isFetching, 'the held get')
   people.get = get
 
   people.data[1] = { id: 1, name: 'a', status: 'archived', teamId: 2 }
@@ -162,7 +171,7 @@ test('a list refetch that drops a row asks a holder whose older request is still
 test('a seeded ids list that drops a row asks a holder whose older request is still out', async t => {
   const { people, mount } = app(t)
   await mount(q.people.where({ status: 'active' }).all())
-  const person = await mount(q.people.get(1))
+  const person = await mount(q.people.get(1).server())
 
   let release!: () => void
   const held = new Promise<void>(resolve => (release = resolve))
@@ -173,7 +182,7 @@ test('a seeded ids list that drops a row asks a holder whose older request is st
     return result
   }) as never
   person.refetch()
-  await sleep(10)
+  await waitFor(() => person.getSnapshot().isFetching, 'the held get')
   people.get = get
 
   // Answered from the cached rows, so never synced; its first response drops row 1.
