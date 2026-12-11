@@ -72,7 +72,8 @@ export interface QueryConnectionHost<TMeta extends Record<string, unknown>> {
   readonly telemetry: QueryTelemetry
   readonly reconciliation: ReconcileScheduler
   /** Dispatch one round of reconciles whose cause the store has already counted. */
-  owingOnce(dispatch: () => void): void
+  /** Record that a query's rows may have stopped matching the server. */
+  require(queryId: string): void
   readonly adapter: Pick<
     Adapter<unknown, TMeta, unknown>,
     'subscribeToConnectionEvents' | 'subscribeToReconnect'
@@ -306,15 +307,20 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
     for (const service of this.#host.getState().values()) {
       if (service.materialized) {
         const root = service.queries.get(service.materialized.queryId)
-        if (root && shouldMark(root)) this.#host.reconciliation.markPending(root.queryId)
+        if (root && shouldMark(root)) this.#owe(root.queryId)
       }
       for (const query of service.queries.values()) {
         if (query.queryId === service.materialized?.queryId) continue
         if (this.#reconcilesAfterMissedEvents(query) && shouldMark(query)) {
-          this.#host.reconciliation.markPending(query.queryId)
+          this.#owe(query.queryId)
         }
       }
     }
+  }
+
+  #owe(queryId: string): void {
+    this.#host.require(queryId)
+    this.#host.reconciliation.markPending(queryId)
   }
 
   #reconcilesAfterMissedEvents(query: Query<unknown, TMeta, unknown>): boolean {
@@ -363,14 +369,12 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
     cause?: TraceCause,
   ): void {
     // Every query here is already owed, or its service was just invalidated.
-    this.#host.owingOnce(() => {
-      for (const query of queries) {
-        this.#host.reconciliation.request(query.queryId, {
-          force: query.force,
-          ...(cause === undefined ? {} : { causes: [cause] }),
-        })
-      }
-    })
+    for (const query of queries) {
+      this.#host.reconciliation.request(query.queryId, {
+        force: query.force,
+        ...(cause === undefined ? {} : { causes: [cause] }),
+      })
+    }
   }
 
   #scheduleReconnectSweep(

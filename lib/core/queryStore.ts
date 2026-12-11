@@ -173,8 +173,6 @@ export class QueryStore<
   #executions = new Map<string, QueryExecution<TMeta>>()
   /** Standalone completeness ledger (slices, clocks, and waiter wakeup queues). */
   readonly #coverage = new CoverageLedger()
-  /** Set while a round of reconciles whose cause is already counted is dispatched. */
-  #owingRound = false
   #nextQueryGeneration = 1
   #fetchRevision = 0
 
@@ -306,9 +304,6 @@ export class QueryStore<
     this.#reconciliation = new ReconcileScheduler(
       reconcileCooldown,
       {
-        owe: queryId => {
-          if (!this.#owingRound) this.#require(queryId)
-        },
         prepare: (queryId, force) => this.#prepareReconcile(queryId, force),
         notify: queryId => this.#notify(new Set([queryId])),
         fetch: (queryId, causes) => {
@@ -389,7 +384,7 @@ export class QueryStore<
         staleTime: this.#staleTime,
         telemetry: this.#telemetry,
         reconciliation: this.#reconciliation,
-        owingOnce: dispatch => this.#owingOnce(dispatch),
+        require: queryId => this.#require(queryId),
         adapter: this.#adapter,
         isDisposed: () => this.#disposed,
         getState: () => this.#state,
@@ -644,7 +639,7 @@ export class QueryStore<
       )
       // A seed a settled query vouches for owes no first fetch: `ensureFresh` revalidates
       // it like any warm query. Any other query still owes one, whatever its fetch policy.
-      if (!config.skip && cached?.fetchedAt === undefined) this.#reconciliation.markPending(queryId)
+      if (!config.skip && cached?.fetchedAt === undefined) this.#owe(queryId)
       this.#transactOverService(queryId, service => {
         commitQuery(service, {
           queryId,
@@ -767,7 +762,7 @@ export class QueryStore<
     for (const laneKey of mutationLaneKeys) {
       deferred = this.#mutationExecutor.deferQueryIds(laneKey, [queryId]) || deferred
     }
-    if (!deferred) this.#reconciliation.request(queryId)
+    if (!deferred) this.reconcile(queryId)
   }
 
   /**
@@ -863,6 +858,7 @@ export class QueryStore<
 
   /** Route an event-driven refetch through cooldown and visibility handling. @internal */
   reconcile(queryId: string): void {
+    this.#require(queryId)
     this.#reconciliation.request(queryId)
   }
 
@@ -1054,6 +1050,12 @@ export class QueryStore<
    * Count a moment a query's rows (and its coverage slice, if any) may have
    * stopped matching the server: it was asked to reconcile.
    */
+  /** Record that a query's rows may have stopped matching the server, to reconcile later. */
+  #owe(queryId: string): void {
+    this.#require(queryId)
+    this.#reconciliation.markPending(queryId)
+  }
+
   #require(queryId: string): void {
     const serviceName = this.#executions.get(queryId)?.serviceName
     if (serviceName === undefined || !this.#state.has(serviceName)) return
@@ -1127,11 +1129,9 @@ export class QueryStore<
   /** Re-plan reads that were waiting on a slice's now-settled request. */
   #wakeWaiters(waiters: readonly string[]): void {
     // What a waiter owes was counted when it started waiting.
-    this.#owingOnce(() => {
-      for (const queryId of waiters) {
-        if (this.#reconciliation.isOwed(queryId)) this.#reconciliation.request(queryId)
-      }
-    })
+    for (const queryId of waiters) {
+      if (this.#reconciliation.isOwed(queryId)) this.#reconciliation.request(queryId)
+    }
   }
 
   #fetching({ queryId }: { queryId: string }): void {
@@ -1350,7 +1350,7 @@ export class QueryStore<
         !query.state.isFetching &&
         queryPolicy(query.maintenance).responseMode !== 'snapshot'
       ) {
-        this.#reconciliation.markPending(queryId)
+        this.#owe(queryId)
       }
     } else if (
       hadEffectiveJournalEvents &&
@@ -1408,7 +1408,7 @@ export class QueryStore<
     // Mark pending and invalidate the slice before #notify so a listener that
     // synchronously calls refetch() starts its attempt after this failure's seq.
     if (!this.#disposed && (this.#adapter.isRetryableError?.(error) ?? true)) {
-      this.#reconciliation.markPending(queryId)
+      this.#owe(queryId)
     }
     const waiters =
       !this.#disposed && serviceName !== undefined
@@ -1426,7 +1426,7 @@ export class QueryStore<
       if (liveHasFollowup) this.#takeFollowupFetchContext(queryId)
       const current = this.#getQuery(queryId)
       if (current && !current.state.isFetching) {
-        this.#reconciliation.markPending(queryId)
+        this.#owe(queryId)
       }
     }
     this.#wakeWaiters(waiters)
@@ -1445,6 +1445,7 @@ export class QueryStore<
     const serviceName = this.#executions.get(queryId)?.serviceName
     const isMaterializedRoot =
       serviceName !== undefined && this.#state.get(serviceName)?.materialized?.queryId === queryId
+    this.#require(queryId)
     this.#reconciliation.request(queryId, {
       force: isMaterializedRoot,
       ...this.#causeContext('fetch-rebase'),
@@ -2133,25 +2134,7 @@ export class QueryStore<
       return query !== undefined && isLocallyMaintainedAllQuery(query)
     }
     const ordered = [...requests].sort(([a], [b]) => Number(isList(b)) - Number(isList(a)))
-    this.#owingOnce(() => {
-      for (const [queryId, options] of ordered) this.#reconciliation.request(queryId, options)
-    })
-  }
-
-  /**
-   * Run the dispatch of one round of reconciles whose cause is already counted, by
-   * `#require` or `#invalidateService`. Counting it again per query, as the scheduler
-   * does when asked on its own, would date a later query's requirement after an
-   * earlier one's request, so twins sharing a slice could never share that request.
-   */
-  #owingOnce(dispatch: () => void): void {
-    const outer = this.#owingRound
-    this.#owingRound = true
-    try {
-      dispatch()
-    } finally {
-      this.#owingRound = outer
-    }
+    for (const [queryId, options] of ordered) this.#reconciliation.request(queryId, options)
   }
 
   #emitReconcileDecision(
@@ -2207,7 +2190,7 @@ export class QueryStore<
         ) {
           active.push(query)
         } else {
-          this.#reconciliation.markPending(query.queryId)
+          this.#owe(query.queryId)
         }
       }
       // The root, then other lists, go first, so the reads they will answer can wait
@@ -2220,17 +2203,15 @@ export class QueryStore<
             ? 1
             : 2
       active.sort((a, b) => rank(a) - rank(b))
-      this.#owingOnce(() => {
-        for (const query of active) {
-          const plan = this.#planWait(service.queries.get(query.queryId) ?? query)
-          if (plan?.kind === 'wait') {
-            this.#reconciliation.markPending(query.queryId)
-            this.#coverage.addWaiter(name, plan.sliceKey, query.queryId)
-          } else {
-            this.refetch(query.queryId)
-          }
+      for (const query of active) {
+        const plan = this.#planWait(service.queries.get(query.queryId) ?? query)
+        if (plan?.kind === 'wait') {
+          this.#reconciliation.markPending(query.queryId)
+          this.#coverage.addWaiter(name, plan.sliceKey, query.queryId)
+        } else {
+          this.refetch(query.queryId)
         }
-      })
+      }
     }
   }
 
