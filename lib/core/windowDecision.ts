@@ -7,6 +7,8 @@ export interface WindowState {
   limit: number | undefined
   /** False when the query has no filter, so every row of the service is in the set. */
   hasFilter?: boolean
+  /** Rows hidden from the page since the server last filled it. */
+  hidden?: number
 }
 
 export interface WindowChange {
@@ -59,10 +61,10 @@ export function maintainWindow(
   change: WindowChange,
   context: WindowContext,
 ): WindowDecision {
-  const { rows, skip, limit, hasFilter = true } = state
+  const { rows, skip, limit, hasFilter = true, hidden = 0 } = state
   const { type, item, itemId, hasItem } = change
   const { matches: match, compare: cmp, keyOf } = context
-  const full = limit !== undefined && rows.length >= limit
+  const full = limit !== undefined && rows.length + hidden >= limit
   const complete = skip === 0 && !full
   const matches = type !== 'removed' && match(item)
   if (matches === 'unknown') return { type: 'refetch', replaceVisible: hasItem }
@@ -142,6 +144,9 @@ function wasInSetBefore(
 ): MatchResult {
   if (change.type === 'removed') return match(change.item)
   const { previousItem } = change
-  if (previousItem == null) return change.type === 'created' ? false : hasFilter ? 'unknown' : true
+  // A cached copy of a row only now created came from another query's fetch: it says
+  // nothing about whether this page's total counts the row.
+  if (change.type === 'created') return previousItem == null ? false : 'unknown'
+  if (previousItem == null) return hasFilter ? 'unknown' : true
   return change.previousUnconfirmed ? 'unknown' : match(previousItem)
 }

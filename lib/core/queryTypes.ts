@@ -200,6 +200,11 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
    * them, and answers no other read.
    */
   serverDecided?: boolean | undefined
+  /**
+   * Rows a page hid for the user's own pending write since the server last filled it.
+   * The page is that many rows short, not at the end of its set.
+   */
+  hiddenRows?: number | undefined
   maintenance: QueryMaintenance
   /** Diagnostic projection of the reconciliation scheduler; only the scheduler updates it. */
   pending: boolean

@@ -404,6 +404,7 @@ function applyMergeEventToQuery<TMeta>(
         skip: query.maintenance.skip,
         limit: windowLimit(query),
         hasFilter: windowHasFilter(query),
+        hidden: query.hiddenRows ?? 0,
       },
       {
         type,
@@ -431,7 +432,10 @@ function applyMergeEventToQuery<TMeta>(
       ) {
         // The user's own write took the row away: hide it now, one row short, and
         // not when the server answers. A change from elsewhere keeps the page whole.
-        applyVisibleEventEffect(context, queryId, event, 'remove')
+        if (applyVisibleEventEffect(context, queryId, event, 'remove')) {
+          const hidden = service.queries.get(queryId)!
+          commitQuery(service, { ...hidden, hiddenRows: (hidden.hiddenRows ?? 0) + 1 })
+        }
       }
       return 'reconcile'
     }
