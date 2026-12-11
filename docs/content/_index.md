@@ -1056,6 +1056,7 @@ const figbird = new Figbird({
 const adapter = new FeathersAdapter(feathersClient, {
   idField?,                        // string or item => id (default: id || _id)
   idFieldName?,                    // field name when idField is a function
+  batchGets?,                      // boolean or service path predicate (default false)
   updatedAtField?,                 // string or item => timestamp (default: updatedAt || updated_at)
   defaultPageSize?,                // default $limit on find
   defaultPageSizeWhenFetchingAll?, // default $limit on .all()
@@ -1067,6 +1068,16 @@ const adapter = new FeathersAdapter(feathersClient, {
   transactions?,                   // feathersTransactions({ serviceName?, params? })
 })
 ```
+
+For pages that mount or refresh several `.get(id)` queries together, enable batching on services where `find` by ID returns the same fields and enforces the same permissions as `get`.
+
+```ts
+const adapter = new FeathersAdapter(feathersClient, {
+  batchGets: path => path === 'people',
+})
+```
+
+Plain gets queued together on that service share an `$in` lookup. Large batches can span several requests. A lone get or a get with filters or extra params goes directly to `get`. If the lookup fails or leaves out an ID, Figbird calls `get` for each unresolved ID so its own result or error reaches the caller.
 
 Typed `@feathersjs/feathers` v4 and v5 `Application` instances (including partial-CRUD services) are directly assignable to `new FeathersAdapter(feathersClient)` without casts or wrappers.
 

@@ -655,7 +655,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       throw new Error(`Method get not found on service ${serviceName}`)
     }
     const res = await (this.findByIds && isPlainGet(params) && this.#batchGets(serviceName)
-      ? this.#batchedGet(serviceName, resourceId)
+      ? this.#batchedGet(serviceName, service, resourceId)
       : service.get(resourceId, params as FeathersParams))
     // Feathers does not provide useful meta for get; return only the item
     return { data: res }
@@ -666,14 +666,18 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
    * get, and any row the find does not return, is asked for with a real `get`, so a
    * missing or forbidden row still gets the server's own error.
    */
-  #batchedGet(serviceName: string, resourceId: string | number): Promise<unknown> {
+  #batchedGet(
+    serviceName: string,
+    service: FeathersService,
+    resourceId: string | number,
+  ): Promise<unknown> {
     let batch = this.#getBatches.get(serviceName)
     if (!batch) {
       const opened = new Map<string | number, PendingGet>()
       this.#getBatches.set(serviceName, (batch = opened))
       queueMicrotask(() => {
         this.#getBatches.delete(serviceName)
-        void this.#sendGetBatch(serviceName, opened)
+        void this.#sendGetBatch(serviceName, service, opened)
       })
     }
     let waiting = batch.get(resourceId)
@@ -691,9 +695,9 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
 
   async #sendGetBatch(
     serviceName: string,
+    service: FeathersService,
     batch: ReadonlyMap<string | number, PendingGet>,
   ): Promise<void> {
-    const service = this.#service(serviceName)
     const found = new Map<string, unknown>()
     if (batch.size > 1) {
       try {
@@ -707,7 +711,13 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     }
     for (const [id, waiting] of batch) {
       if (found.has(String(id))) waiting.resolve(found.get(String(id)))
-      else service.get!(id).then(waiting.resolve, waiting.reject)
+      else {
+        try {
+          waiting.resolve(service.get(id))
+        } catch (error) {
+          waiting.reject(error)
+        }
+      }
     }
   }
 
