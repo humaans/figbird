@@ -201,3 +201,31 @@ test('EntityReplica: a row cached before an invalidation is unconfirmed until th
   t.true(replica.confirmedSince('1', sentAt))
   t.is(apply({ id: 1, title: 'v3', count: 1, updatedAt: 3 })[0]?.previousUnconfirmed, undefined)
 })
+
+test('a fetched row is confirmed when it lands, and is not current if sent before a gap', t => {
+  const replica = new EntityReplica()
+  const fetched = (item: { id: number; title: string; count: number }, sentAt: number) =>
+    replica.applyEvents({
+      serviceName: 'notes',
+      events: [
+        { mode: 'server', source: 'fetch', serviceName: 'notes', type: 'updated', item, sentAt },
+      ],
+      getId,
+      isItemStale: () => false,
+      processedEvents: [],
+    })
+
+  // Two requests overlap: the first sent lands first, so the second must see it landed.
+  const first = replica.stamp()
+  const second = replica.stamp()
+  fetched({ id: 1, title: 'newer', count: 1 }, first)
+  t.true(replica.confirmedSince('1', second))
+
+  // A response whose request predates a gap confirms the row without making it current.
+  const beforeGap = replica.stamp()
+  replica.invalidate()
+  fetched({ id: 1, title: 'old', count: 1 }, beforeGap)
+  t.false(replica.isCurrent('1'))
+  fetched({ id: 1, title: 'fresh', count: 1 }, replica.stamp())
+  t.true(replica.isCurrent('1'))
+})

@@ -28,6 +28,8 @@ export class EntityReplica {
   /** The tick at which the server last confirmed each row. */
   readonly #confirmedAt = new Map<EntityKey, number>()
   #invalidatedAt = 0
+  /** Rows last confirmed by a response whose request predates the last invalidation. */
+  readonly #sentBeforeGap = new Set<EntityKey>()
 
   constructor(visible: Map<EntityKey, unknown> = new Map()) {
     this.#visible = visible
@@ -62,9 +64,10 @@ export class EntityReplica {
   }
 
   /**
-   * Stamp a request being sent. Rows it returns are confirmed as of this stamp, not
-   * as of when the response lands, so a response from before an invalidation, or one
-   * overtaken by a later request, never passes for newer than it is.
+   * Stamp a request being sent. A row it returns is confirmed when the response lands,
+   * which is what tells a later-landing response that the two overlapped. The stamp
+   * says whether the request went out before the service last may have missed
+   * changes, in which case its rows are confirmed but not current.
    */
   stamp(): number {
     return ++this.#tick
@@ -81,11 +84,12 @@ export class EntityReplica {
    */
   invalidate(): void {
     this.#invalidatedAt = ++this.#tick
+    this.#sentBeforeGap.clear()
   }
 
   /** Whether the row is cached and was confirmed since the service last may have missed changes. */
   isCurrent(key: EntityKey): boolean {
-    return this.confirmedSince(key, this.#invalidatedAt)
+    return this.confirmedSince(key, this.#invalidatedAt) && !this.#sentBeforeGap.has(key)
   }
 
   /** Write a confirmed server row and refresh the visible view. */
@@ -206,15 +210,18 @@ export class EntityReplica {
     }
   }
 
-  /** Store a confirmed row, as of `at` for a fetched one and as of now for any other. */
-  #confirm(key: EntityKey, item: unknown, at: number = ++this.#tick): void {
+  /** Store a confirmed row. `sentAt` is the stamp of the request that fetched it, if one did. */
+  #confirm(key: EntityKey, item: unknown, sentAt?: number): void {
     this.#synced.set(key, item)
-    this.#confirmedAt.set(key, Math.max(this.#confirmedAt.get(key) ?? 0, at))
+    this.#confirmedAt.set(key, ++this.#tick)
+    if (sentAt !== undefined && sentAt < this.#invalidatedAt) this.#sentBeforeGap.add(key)
+    else this.#sentBeforeGap.delete(key)
   }
 
   #forget(key: EntityKey): void {
     this.#synced.delete(key)
     this.#confirmedAt.delete(key)
+    this.#sentBeforeGap.delete(key)
   }
 
   #syncVisible(key: EntityKey): void {

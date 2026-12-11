@@ -1799,22 +1799,25 @@ export class QueryStore<
   }): AppliedEventEffect[] {
     if (processedEvents.length === 0) return []
     const getId = this.#getIdReader(serviceName)
-    // Applying events changes rows, never which slices are trusted.
-    const slices = this.#coverage.trustedSlices(serviceName)
+    let slices = this.#coverage.trustedSlices(serviceName)
     return processedEvents.map(event => {
       const reconcileQueryIds = new Set<string>()
       const queryEffects = this.#telemetry.active
         ? new Map<string, 'merged' | 'reconcile'>()
         : undefined
       if (membershipScope === 'all-matching') {
-        // A list that took a row on no new evidence shows it, and asks the server.
-        for (const ownerId of this.#coverage.applyVisibleEvent(
+        // A slice that took a row on no new evidence owes a refetch from here on, so
+        // its lists and the reads it covered each show the row and ask the server.
+        const unproven = this.#coverage.applyVisibleEvent(
           serviceName,
           event,
           service.entities.get(event.itemId) ?? event.item,
-        )) {
+        )
+        for (const ownerId of unproven) {
+          this.#require(ownerId)
           reconcileQueryIds.add(ownerId)
         }
+        if (unproven.length > 0) slices = this.#coverage.trustedSlices(serviceName)
       }
       const selectedQueries = new Set<string>()
       for (const [queryId, query] of service.queries) {
