@@ -423,7 +423,16 @@ function applyMergeEventToQuery<TMeta>(
       },
     )
     if (result.type === 'refetch') {
-      if (result.replaceVisible) applyVisibleEventEffect(context, queryId, event, 'replace')
+      if (result.replaceVisible) {
+        applyVisibleEventEffect(context, queryId, event, 'replace')
+      } else if (
+        event.mode === 'optimistic' &&
+        (type === 'removed' || query.maintenance.matches(item) === false)
+      ) {
+        // The user's own write took the row away: hide it now, one row short, and
+        // not when the server answers. A change from elsewhere keeps the page whole.
+        applyVisibleEventEffect(context, queryId, event, 'remove')
+      }
       return 'reconcile'
     }
     if (result.type === 'noop') {

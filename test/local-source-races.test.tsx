@@ -208,7 +208,8 @@ test('optimistic patch out of a filtered list and its rollback reach derived rea
   const patch = figbird.m.people.patch(3, { status: 'archived' })
   await flushTasks()
   t.deepEqual(data(team), [])
-  // The page shows part of the list: it asks the server, which has not changed yet.
+  // The page hides the row at once; the server, not changed yet, has no other to give.
+  t.deepEqual(data(page), [])
   t.like(data(detail), { status: 'archived' })
   // A get mounted during the optimistic state.
   const during = figbird.query(q.people.get(3))

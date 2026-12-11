@@ -392,6 +392,36 @@ test('a full page keeps its rows until the refetch a removal or filter-out cause
   }
 })
 
+test("a full page hides a row the user's own write removed, before the server answers", async t => {
+  for (const change of ['remove', 'filter out'] as const) {
+    const { figbird, notes } = createApp()
+    const { texts, unsub } = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 3 })
+    let release = (): void => {}
+    const held = new Promise<void>(resolve => (release = resolve))
+    const remove = notes.remove.bind(notes)
+    const patch = notes.patch.bind(notes)
+    notes.remove = (async (...args: Parameters<typeof remove>) => {
+      await held
+      return remove(...args)
+    }) as typeof notes.remove
+    notes.patch = (async (...args: Parameters<typeof patch>) => {
+      await held
+      return patch(...args)
+    }) as typeof notes.patch
+
+    const write =
+      change === 'remove' ? figbird.m.notes.remove(2) : figbird.m.notes.patch(2, { tag: 'y' })
+    await settle()
+    t.deepEqual(texts(), ['a', 'c'], `${change}: hidden while the write is pending`)
+
+    release()
+    await write
+    await settle()
+    t.deepEqual(texts(), ['a', 'c', 'd'], `${change}: the server fills the page`)
+    unsub()
+  }
+})
+
 test('removal of a matching row after a full first page asks the server', async t => {
   const { figbird, notes } = createApp()
   const { texts, total, unsub } = await watch(figbird, { $sort: { rank: 1 }, $limit: 3 })
