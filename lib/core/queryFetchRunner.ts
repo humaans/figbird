@@ -1,3 +1,4 @@
+import { replicaOf } from './entityReplica.js'
 import type { Adapter, QueryResponse } from '../adapters/adapter.js'
 import type { Clock } from './clock.js'
 import { normalizeError } from './errors.js'
@@ -445,9 +446,14 @@ export class QueryFetchRunner<
       const id = this.#host.adapter.getId(item)
       if (id !== undefined) listed.add(entityKey(id))
     }
+    // The same rows the complete-set diff would remove: the root's own, and any
+    // with a pending optimistic write, which may hide them from the root's rows.
+    const replica = replicaOf(service)
     const unlisted = new Map<EntityKey, ItemId>()
-    for (const key of query.rows.ids) {
-      const entity = listed.has(key) ? undefined : service.entities.get(key)
+    for (const key of new Set([...query.rows.ids, ...replica.overlay.keys()])) {
+      const entity = listed.has(key)
+        ? undefined
+        : (replica.getSynced(key) ?? service.entities.get(key))
       const id = entity === undefined ? undefined : this.#host.adapter.getId(entity)
       if (id !== undefined) unlisted.set(key, id)
     }

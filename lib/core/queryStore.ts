@@ -1693,14 +1693,13 @@ export class QueryStore<
       const queryEffects = this.#telemetry.active
         ? new Map<string, 'merged' | 'reconcile'>()
         : undefined
-      if (membershipScope === 'all-matching') {
-        this.#coverage.applyVisibleEvent(
-          serviceName,
-          event.type,
-          event.itemId,
-          service.entities.get(event.itemId) ?? event.item,
-        )
-      }
+      this.#coverage.applyVisibleEvent(
+        serviceName,
+        event.type,
+        event.itemId,
+        service.entities.get(event.itemId) ?? event.item,
+        membershipScope,
+      )
       const selectedQueries = new Set<string>()
       for (const [queryId, query] of service.queries) {
         if (

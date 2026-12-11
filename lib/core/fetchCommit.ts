@@ -79,10 +79,14 @@ export function buildFetchCommit<TMeta>({
   const overlayReplayEvents = source === 'cache' ? [] : queryMutationEvents
   const latestEventById = new Map(rebasePlan.latestEventById)
   for (const event of overlayReplayEvents) latestEventById.set(event.itemId, event)
-  // Only journaled server events skip writing to `syncedEntities`. Pending
-  // optimistic mutations live in `optimisticOverlay` and never block confirmed
-  // server rows from updating `syncedEntities`.
-  const ignoredItemIds = new Set(rebasePlan.itemIds)
+  // Only server events journaled during the fetch are newer than its response, so
+  // only they keep a fetched row out of confirmed storage. An optimistic write that
+  // started meanwhile lives in the overlay and says nothing about the server's row.
+  const latestServerEventById = new Map<EntityKey, ProcessedCacheEvent>()
+  for (const event of rebasePlan.events) {
+    if (event.mode === 'server') latestServerEventById.set(event.itemId, event)
+  }
+  const ignoredItemIds = new Set(latestServerEventById.keys())
 
   // Observe the raw server page before concurrent events rebase its membership.
   // A later complete page can confirm the old bound is too small, but contains
@@ -156,7 +160,7 @@ export function buildFetchCommit<TMeta>({
       if (id !== undefined) nextItemIds.add(entityKey(id))
     }
     // A stale complete response cannot delete a newly created server row or resurrect a server removal.
-    for (const [itemId, event] of rebasePlan.latestEventById) {
+    for (const [itemId, event] of latestServerEventById) {
       if (event.type === 'removed') nextItemIds.delete(itemId)
       else nextItemIds.add(itemId)
     }

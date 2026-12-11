@@ -427,8 +427,10 @@ export class CoverageLedger {
   ): void {
     const serviceName = query.desc.serviceName
     const service = this.#ensure(serviceName)
-    service.queryRequiredAt.delete(query.queryId)
+    // Only an answer a trusted slice vouches for settles what the query owed. One read
+    // from a pending optimistic create alone leaves the query still owing a server read.
     if (sourceSyncedAt !== undefined) {
+      service.queryRequiredAt.delete(query.queryId)
       service.querySyncedAt.set(query.queryId, service.seq)
     }
     if (!sourceSliceKey || sourceSyncedAt === undefined) return
@@ -455,8 +457,19 @@ export class CoverageLedger {
     }
   }
 
-  /** Apply a visible entity change to every slice's membership on `serviceName`. */
-  applyVisibleEvent(serviceName: string, type: EventType, itemId: EntityKey, item: unknown): void {
+  /**
+   * Apply a visible entity change to every slice's membership on `serviceName`. A
+   * change learned from another query's fetch (`visible-only`) can show that a row
+   * left a slice, but not that it joined one: only events and the slice's own
+   * responses add rows.
+   */
+  applyVisibleEvent(
+    serviceName: string,
+    type: EventType,
+    itemId: EntityKey,
+    item: unknown,
+    scope: 'all-matching' | 'visible-only' = 'all-matching',
+  ): void {
     const service = this.#services.get(serviceName)
     if (!service) return
     for (const slice of service.slices.values()) {
@@ -466,7 +479,7 @@ export class CoverageLedger {
         continue
       }
       const match = slice.matches(item)
-      if (match === true) slice.rowIds.add(itemId)
+      if (match === true && scope === 'all-matching') slice.rowIds.add(itemId)
       else if (match === false) slice.rowIds.delete(itemId)
     }
   }
