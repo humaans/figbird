@@ -173,6 +173,8 @@ export class QueryStore<
   #executions = new Map<string, QueryExecution<TMeta>>()
   /** Standalone completeness ledger (slices, clocks, and waiter wakeup queues). */
   readonly #coverage = new CoverageLedger()
+  /** Set while a round of reconciles whose cause is already counted is dispatched. */
+  #owingRound = false
   #nextQueryGeneration = 1
   #fetchRevision = 0
 
@@ -304,7 +306,9 @@ export class QueryStore<
     this.#reconciliation = new ReconcileScheduler(
       reconcileCooldown,
       {
-        owe: queryId => this.#require(queryId),
+        owe: queryId => {
+          if (!this.#owingRound) this.#require(queryId)
+        },
         prepare: (queryId, force) => this.#prepareReconcile(queryId, force),
         notify: queryId => this.#notify(new Set([queryId])),
         fetch: (queryId, causes) => {
@@ -381,6 +385,7 @@ export class QueryStore<
         staleTime: this.#staleTime,
         telemetry: this.#telemetry,
         reconciliation: this.#reconciliation,
+        owingOnce: dispatch => this.#owingOnce(dispatch),
         adapter: this.#adapter,
         isDisposed: () => this.#disposed,
         getState: () => this.#state,
@@ -1079,6 +1084,8 @@ export class QueryStore<
         continue
       }
       for (const holderId of holderIds) {
+        // An owner of the slice that just committed is recomputed from it below.
+        if (sliceCommit.slice.owners.has(holderId)) continue
         const holder = service.queries.get(holderId)
         // If the row changed during missed events (reconnect / refetch(service)),
         // a holder whose own (or slice's) request went out since then already asks for it.
@@ -1115,9 +1122,12 @@ export class QueryStore<
 
   /** Re-plan reads that were waiting on a slice's now-settled request. */
   #wakeWaiters(waiters: readonly string[]): void {
-    for (const queryId of waiters) {
-      if (this.#reconciliation.isOwed(queryId)) this.#reconciliation.request(queryId)
-    }
+    // What a waiter owes was counted when it started waiting.
+    this.#owingOnce(() => {
+      for (const queryId of waiters) {
+        if (this.#reconciliation.isOwed(queryId)) this.#reconciliation.request(queryId)
+      }
+    })
   }
 
   #fetching({ queryId }: { queryId: string }): void {
@@ -1358,6 +1368,10 @@ export class QueryStore<
     )
     if (settledSliceKey !== undefined) {
       this.#wakeWaiters(this.#coverage.releaseWaiters(serviceName, settledSliceKey))
+    } else {
+      // A response that did not commit its slice (an older twin's) still ended a
+      // request reads may be waiting on.
+      this.#wakeWaiters(this.#coverage.endInFlight(serviceName, queryId))
     }
   }
 
@@ -2112,7 +2126,25 @@ export class QueryStore<
       return query !== undefined && isLocallyMaintainedAllQuery(query)
     }
     const ordered = [...requests].sort(([a], [b]) => Number(isList(b)) - Number(isList(a)))
-    for (const [queryId, options] of ordered) this.#reconciliation.request(queryId, options)
+    this.#owingOnce(() => {
+      for (const [queryId, options] of ordered) this.#reconciliation.request(queryId, options)
+    })
+  }
+
+  /**
+   * Run the dispatch of one round of reconciles whose cause is already counted, by
+   * `#require` or `#invalidateService`. Counting it again per query, as the scheduler
+   * does when asked on its own, would date a later query's requirement after an
+   * earlier one's request, so twins sharing a slice could never share that request.
+   */
+  #owingOnce(dispatch: () => void): void {
+    const outer = this.#owingRound
+    this.#owingRound = true
+    try {
+      dispatch()
+    } finally {
+      this.#owingRound = outer
+    }
   }
 
   #emitReconcileDecision(
@@ -2181,15 +2213,17 @@ export class QueryStore<
             ? 1
             : 2
       active.sort((a, b) => rank(a) - rank(b))
-      for (const query of active) {
-        const plan = this.#planWait(service.queries.get(query.queryId) ?? query)
-        if (plan?.kind === 'wait') {
-          this.#reconciliation.markPending(query.queryId)
-          this.#coverage.addWaiter(name, plan.sliceKey, query.queryId)
-        } else {
-          this.refetch(query.queryId)
+      this.#owingOnce(() => {
+        for (const query of active) {
+          const plan = this.#planWait(service.queries.get(query.queryId) ?? query)
+          if (plan?.kind === 'wait') {
+            this.#reconciliation.markPending(query.queryId)
+            this.#coverage.addWaiter(name, plan.sliceKey, query.queryId)
+          } else {
+            this.refetch(query.queryId)
+          }
         }
-      }
+      })
     }
   }
 

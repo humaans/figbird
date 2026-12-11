@@ -71,6 +71,8 @@ export interface QueryConnectionHost<TMeta extends Record<string, unknown>> {
   readonly staleTime: number
   readonly telemetry: QueryTelemetry
   readonly reconciliation: ReconcileScheduler
+  /** Dispatch one round of reconciles whose cause the store has already counted. */
+  owingOnce(dispatch: () => void): void
   readonly adapter: Pick<
     Adapter<unknown, TMeta, unknown>,
     'subscribeToConnectionEvents' | 'subscribeToReconnect'
@@ -360,12 +362,15 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
     queries: readonly { queryId: string; force: boolean }[],
     cause?: TraceCause,
   ): void {
-    for (const query of queries) {
-      this.#host.reconciliation.request(query.queryId, {
-        force: query.force,
-        ...(cause === undefined ? {} : { causes: [cause] }),
-      })
-    }
+    // Every query here is already owed, or its service was just invalidated.
+    this.#host.owingOnce(() => {
+      for (const query of queries) {
+        this.#host.reconciliation.request(query.queryId, {
+          force: query.force,
+          ...(cause === undefined ? {} : { causes: [cause] }),
+        })
+      }
+    })
   }
 
   #scheduleReconnectSweep(
