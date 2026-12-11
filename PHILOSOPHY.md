@@ -75,6 +75,11 @@ truth for us, and Figbird is built around it.
    page, a matching row removed that is not shown, any other change on a later page, a tie with
    the last row, a row whose earlier membership is unknown.
 
+   While it refetches, the page keeps the rows it had and then swaps to the new page whole,
+   so a change made elsewhere never shows as a page one row short. The exception is the
+   user's own optimistic removal: that row is hidden at once, because a row that lingers
+   after "delete" reads as a failure.
+
 6. **Prefer the asymmetric trade.** When a mechanism saves a request but its correctness depends
    on every interleaving of events, responses, reconnects and mutations, a refetch is the better
    design. A few extra requests are cheap and visible. A wrong row that never corrects is
