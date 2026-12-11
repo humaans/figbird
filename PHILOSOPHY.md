@@ -111,8 +111,9 @@ turned out to be earning their place:
   thirty-one requests on a reconnect that missed events, where one is enough.
 - **Re-asking the holders of a row a list refetch dropped.** It only matters when a write emits
   no event, but without it the stale row never heals, which breaks principle 7.
-- **Lists answered from the cache answering other reads.** Removed, by recording coverage per
-  filter. Nothing was lost: anything that narrows the copy also narrows its source.
+- **A list vouching for its own twin.** Removed, by recording coverage per filter: two lists
+  with the same filter share one record, so neither can confirm the other. A narrower list
+  filled from a broader one still answers reads narrower than itself.
 
 The library's size follows from what it promises: normalized rows, live updates, lists that
 answer narrower reads, optimistic writes, windows and relations. The bugs have come from pairs

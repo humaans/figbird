@@ -382,6 +382,11 @@ export class CoverageLedger {
     if (!slice) return null
     slice.inFlight.delete(query.queryId)
     const previousSyncedAt = slice.syncedAt
+    // A response sent before the slice's last sync is older than what another owner
+    // already committed: it must not replace the shared membership.
+    if (syncedAt !== undefined && previousSyncedAt !== undefined && syncedAt < previousSyncedAt) {
+      return null
+    }
     const nextIds = new Set(query.rows.ids)
     const droppedSet = new Set<EntityKey>()
     for (const id of slice.rowIds) {

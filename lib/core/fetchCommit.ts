@@ -146,10 +146,9 @@ export function buildFetchCommit<TMeta>({
   let completeSet: CompleteSetCommit | null = null
   if (source === 'server' && isCompleteSetQuery(query)) {
     const previousEntities = new Map<EntityKey, unknown>()
-    for (const [itemId, entity] of replica.synced) {
-      if (query.rows.ids.includes(itemId) || replica.hasOverlay(itemId)) {
-        previousEntities.set(itemId, entity)
-      }
+    for (const itemId of new Set([...query.rows.ids, ...replica.overlay.keys()])) {
+      const entity = replica.getSynced(itemId)
+      if (entity !== undefined) previousEntities.set(itemId, entity)
     }
     const nextItemIds = new Set<EntityKey>()
     for (const item of rawServerItems) {
