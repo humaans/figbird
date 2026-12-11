@@ -73,12 +73,17 @@ export type OptimisticOverlayEntry = { kind: 'upsert'; item: unknown } | { kind:
 
 /** Internal entity changes waiting at the store's atomic event boundary. */
 export type QueuedEvent =
-  | (CacheEventBase & { mode: 'server'; source: 'realtime' | 'mutation' | 'fetch' })
+  | (CacheEventBase & {
+      mode: 'server'
+      source: 'realtime' | 'mutation' | 'fetch'
+      /** For a fetched row, the replica's stamp of the request that returned it. */
+      sentAt?: number
+    })
   | (CacheEventBase & {
       mode: 'optimistic'
       mutationLaneKey: string
       hasOptimistic: boolean
-      /** Confirmed server update to commit to `syncedEntities` in the same atomic batch. */
+      /** Confirmed server update to commit to the replica in the same atomic batch. */
       syncedUpdate?: { type: EventType; item: unknown }
     })
 
@@ -102,6 +107,8 @@ interface ProcessedEventBase extends CacheEventBase {
 export type ProcessedProjectionEvent = ProcessedEventBase & {
   mode: 'optimistic'
   mutationLaneKey: string
+  /** The confirmed copy under this pending change, when the event brought no new one. */
+  confirmedItem?: unknown
 }
 
 /** A server, optimistic, or explicitly local entity change after cache application. */

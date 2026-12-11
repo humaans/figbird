@@ -104,8 +104,8 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   readLocal(query: Query<unknown, TMeta, unknown>, reason: FetchReason): LocalAnswer<TMeta> | null
   /** The service's coverage `seq` now: a server answer requested now is current as of it. */
   syncSeq(serviceName: string): number
-  /** The service's row tick now: rows confirmed after it are newer than a request sent now. */
-  rowTick(serviceName: string): number
+  /** Stamp a request being sent, to order its rows against other confirmations. */
+  stampRequest(serviceName: string): number
   /** Record that a server attempt started for `queryId` at `startedAt`. */
   beginInFlight(serviceName: string, queryId: string, startedAt: number): void
   markFetching(queryId: string): void
@@ -286,7 +286,7 @@ export class QueryFetchRunner<
     try {
       const local = this.#host.readLocal(query, context.reason)
       const syncedAt = this.#host.syncSeq(trace.serviceName)
-      const sentAt = local ? undefined : this.#host.rowTick(trace.serviceName)
+      const sentAt = local ? undefined : this.#host.stampRequest(trace.serviceName)
       if (!local) {
         execution.attemptSyncedAt = syncedAt
         this.#host.beginInFlight(trace.serviceName, queryId, syncedAt)

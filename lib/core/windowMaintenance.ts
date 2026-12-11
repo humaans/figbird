@@ -248,19 +248,20 @@ export function diffCompleteSet<TMeta>({
 }
 
 /**
- * Whether an optimistic change would add a row to a list on no new evidence: the row
- * already matched before the change and the list did not hold it. The server left
- * the row out, so the cached copy is the suspect one, and only the server can say.
+ * Whether a pending write is adding a row to a list on no new evidence: the confirmed
+ * copy under the write already matches, and the list did not hold the row. Either the
+ * server left the row out and the cached copy is out of date, or the write itself had
+ * taken the row out and is now being undone. The client can't tell which, so the list
+ * shows the row and asks the server.
  */
 export function isUnprovenJoin(
-  event: Pick<ProcessedCacheEvent, 'mode' | 'type' | 'previousItem'>,
+  event: ProcessedCacheEvent,
   matches: (item: unknown) => unknown,
 ): boolean {
   return (
     event.mode === 'optimistic' &&
-    event.type !== 'created' &&
-    event.previousItem != null &&
-    matches(event.previousItem) === true
+    event.confirmedItem !== undefined &&
+    matches(event.confirmedItem) === true
   )
 }
 
@@ -480,7 +481,6 @@ function applyMergeEventToQuery<TMeta>(
   }
 
   if (matches && query.desc.method === 'find' && query.state.status === 'success') {
-    if (isUnprovenJoin(event, query.maintenance.matches)) return 'reconcile'
     commitQuery(service, {
       ...query,
       state: {
@@ -490,7 +490,7 @@ function applyMergeEventToQuery<TMeta>(
       },
     })
     touch(queryId)
-    return 'applied'
+    return isUnprovenJoin(event, query.maintenance.matches) ? 'reconcile' : 'applied'
   }
 
   if (

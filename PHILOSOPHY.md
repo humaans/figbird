@@ -95,9 +95,9 @@ Three layers, each derived from the one before:
    its coverage record hold the same rows.
 
 Each layer records its own facts when they happen. A cause for doubt (a reconnect, a failed
-fetch, an event that can't be placed) is counted once, where it is learned. Scheduling a
-refetch for later never counts it again, which is what lets two lists with one filter share
-one request.
+fetch, an event that can't be placed) is counted by whoever learns it. Scheduling a refetch
+for later never counts it again, which is what lets two lists with one filter share one
+request.
 
 `queryStore.ts` is where these meet the fetch runner, the event queue, mutation lanes and the
 reconcile scheduler. Most of its difficulty is the order of steps when a response or an event

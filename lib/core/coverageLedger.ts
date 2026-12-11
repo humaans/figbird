@@ -45,7 +45,7 @@ export interface NormalizedSliceParams {
  * call it at every step.
  *
  *
- * - I4 (Query-Independent Coverage): `syncedAt` is set only by a server commit
+ * - `syncedAt` is set only by a server commit
  *   of this slice or by a strictly broader trusted slice. Because narrowing over
  *   distinct canonical slice keys is a strict partial order, circular vouching is
  *   structurally impossible.
@@ -245,6 +245,13 @@ export class CoverageLedger {
     service.queryRequiredAt.delete(queryId)
     for (const waiters of service.waiters.values()) waiters.delete(queryId)
     return this.leaveSlice(serviceName, queryId)
+  }
+
+  /** The slice a query owns, if any. */
+  sliceOf(serviceName: string, queryId: string): CoverageSlice | undefined {
+    const service = this.#services.get(serviceName)
+    const sliceKey = service?.querySliceKey.get(queryId)
+    return sliceKey === undefined ? undefined : service?.slices.get(sliceKey)
   }
 
   /**
@@ -479,11 +486,15 @@ export class CoverageLedger {
    * query's fetch does not: that response may be older than the slice, and a row it
    * removed here could never be added back. Reads filter a slice's rows through their
    * own matcher, so a row that no longer matches is not shown either way.
+   *
+   * Returns the owners of slices that took a row on no new evidence (see
+   * `isUnprovenJoin`): they show it, and must ask the server.
    */
-  applyVisibleEvent(serviceName: string, event: ProcessedCacheEvent, item: unknown): void {
+  applyVisibleEvent(serviceName: string, event: ProcessedCacheEvent, item: unknown): string[] {
     const service = this.#services.get(serviceName)
-    if (!service) return
+    if (!service) return []
     const { type, itemId } = event
+    const unproven: string[] = []
     for (const slice of service.slices.values()) {
       if (slice.syncedAt === undefined) continue
       if (type === 'removed') {
@@ -492,9 +503,12 @@ export class CoverageLedger {
       }
       const match = slice.matches(item)
       if (match === false) slice.rowIds.delete(itemId)
-      else if (match === true && !slice.rowIds.has(itemId) && !isUnprovenJoin(event, slice.matches))
+      else if (match === true && !slice.rowIds.has(itemId)) {
         slice.rowIds.add(itemId)
+        if (isUnprovenJoin(event, slice.matches)) unproven.push(...slice.owners)
+      }
     }
+    return unproven
   }
 
   /** Recompute a slice's `rowIds` from a set of visible entities (e.g. after DevTools local edit). */

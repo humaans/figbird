@@ -71,7 +71,6 @@ export interface QueryConnectionHost<TMeta extends Record<string, unknown>> {
   readonly staleTime: number
   readonly telemetry: QueryTelemetry
   readonly reconciliation: ReconcileScheduler
-  /** Dispatch one round of reconciles whose cause the store has already counted. */
   /** Record that a query's rows may have stopped matching the server. */
   require(queryId: string): void
   readonly adapter: Pick<

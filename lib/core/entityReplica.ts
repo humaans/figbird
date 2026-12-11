@@ -13,10 +13,10 @@ import { sameValue } from './valueEquality.js'
  * Dual-layer entity store for one service.
  *
  * Invariants:
- * - I1 (Server-Only Synced): `#synced` is written ONLY by confirmed server data
+ * - `#synced` is written ONLY by confirmed server data
  *   (realtime events, fetch responses, confirmed mutation acks, and unmasked
  *   DevTools local edits). Optimistic mutations never touch `#synced`.
- * - I3 (Rebased Visible View): `#visible` (`service.entities`) always equals
+ * - `#visible` (`service.entities`) always equals
  *   `rebase(#synced, #overlay)`.
  */
 export class EntityReplica {
@@ -61,9 +61,13 @@ export class EntityReplica {
     return this.#visible.get(key)
   }
 
-  /** The tick now. A request sent now is older than any row confirmed after it. */
-  get tick(): number {
-    return this.#tick
+  /**
+   * Stamp a request being sent. Rows it returns are confirmed as of this stamp, not
+   * as of when the response lands, so a response from before an invalidation, or one
+   * overtaken by a later request, never passes for newer than it is.
+   */
+  stamp(): number {
+    return ++this.#tick
   }
 
   /** Whether the server confirmed the row after `tick`. */
@@ -100,12 +104,6 @@ export class EntityReplica {
   setOverlay(key: EntityKey, entry: OptimisticOverlayEntry | null): void {
     if (entry === null) this.#overlay.delete(key)
     else this.#overlay.set(key, entry)
-    this.#syncVisible(key)
-  }
-
-  /** Delete an unreferenced entity from confirmed storage without clobbering any active overlay. */
-  deleteUnreferenced(key: EntityKey): void {
-    this.#forget(key)
     this.#syncVisible(key)
   }
 
@@ -153,6 +151,7 @@ export class EntityReplica {
 
       if (queued.mode === 'optimistic') {
         const previousItem = this.#visible.get(itemId) ?? null
+        const confirmedItem = queued.syncedUpdate ? undefined : this.#synced.get(itemId)
         if (queued.syncedUpdate) {
           if (queued.syncedUpdate.type === 'removed') this.#forget(itemId)
           else this.#confirm(itemId, queued.syncedUpdate.item)
@@ -165,7 +164,14 @@ export class EntityReplica {
         } else {
           this.setOverlay(itemId, null)
         }
-        processedEvents.push({ ...queued, serviceName, previousItem, itemId, ...unconfirmed })
+        processedEvents.push({
+          ...queued,
+          serviceName,
+          previousItem,
+          itemId,
+          ...unconfirmed,
+          ...(confirmedItem === undefined ? {} : { confirmedItem }),
+        })
         continue
       }
 
@@ -177,14 +183,19 @@ export class EntityReplica {
         if (event.type !== 'created') continue
         event = { ...event, item: previousSynced, membershipOnly: true }
       }
+      const sentAt = event.source === 'fetch' ? event.sentAt : undefined
       if (event.source === 'fetch' && sameValue(previousSynced, event.item)) {
-        this.#confirm(itemId, previousSynced)
+        this.#confirm(itemId, previousSynced, sentAt)
         continue
       }
 
       const previousVisible = this.#visible.get(itemId) ?? null
-      if (event.type === 'removed') this.deleteSynced(itemId)
-      else this.writeSynced(itemId, event.item)
+      if (event.type === 'removed') {
+        this.deleteSynced(itemId)
+      } else {
+        this.#confirm(itemId, event.item, sentAt)
+        this.#syncVisible(itemId)
+      }
       processedEvents.push({
         ...event,
         serviceName,
@@ -195,9 +206,10 @@ export class EntityReplica {
     }
   }
 
-  #confirm(key: EntityKey, item: unknown): void {
+  /** Store a confirmed row, as of `at` for a fetched one and as of now for any other. */
+  #confirm(key: EntityKey, item: unknown, at: number = ++this.#tick): void {
     this.#synced.set(key, item)
-    this.#confirmedAt.set(key, ++this.#tick)
+    this.#confirmedAt.set(key, Math.max(this.#confirmedAt.get(key) ?? 0, at))
   }
 
   #forget(key: EntityKey): void {

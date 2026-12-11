@@ -79,3 +79,26 @@ test('an event for a row of a server-filtered list refetches the list and keeps 
   t.deepEqual(values(a), ['a'], 'the row the server returned stays')
   t.deepEqual(log, ['a', 'a'], 'only the server can say what the list holds now')
 })
+
+test('when the server contradicts a filter, every list sharing it asks again', async t => {
+  const { feathers, list, loaded } = app(t)
+  // Empty answers contradict nothing, so both lists start out trusting the filter.
+  const find = feathers.service('options').find
+  feathers.service('options').find = (async () => ({
+    data: [],
+    total: 0,
+    skip: 0,
+    limit: 0,
+  })) as never
+  const a = list('a')
+  const twin = list('a', true)
+  await loaded(a, twin)
+  t.deepEqual(values(a), [])
+  t.deepEqual(values(twin), [])
+
+  feathers.service('options').find = find
+  await a.refetch()
+  await waitFor(() => values(twin).length === 1, 'the twin to ask the server too')
+  t.deepEqual(values(a), ['a'])
+  t.deepEqual(values(twin), ['a'])
+})

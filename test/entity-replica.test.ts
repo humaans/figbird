@@ -114,7 +114,7 @@ test('EntityReplica: optimistic delete hides row without deleting synced; unrefe
 
   // Unreferenced eviction never drops an active optimistic create.
   replica.setOverlay('2', { kind: 'upsert', item: created })
-  replica.deleteUnreferenced('2')
+  replica.deleteSynced('2')
   t.is(replica.getVisible('2'), created)
   assertReplicaInvariants(t, replica)
 })
@@ -190,7 +190,7 @@ test('EntityReplica: a row cached before an invalidation is unconfirmed until th
   replica.writeSynced('1', { id: 1, title: 'v1', count: 1, updatedAt: 1 })
   t.true(replica.isCurrent('1'))
 
-  const sentAt = replica.tick
+  const sentAt = replica.stamp()
   replica.invalidate()
   t.false(replica.isCurrent('1'))
   t.false(replica.confirmedSince('1', sentAt))

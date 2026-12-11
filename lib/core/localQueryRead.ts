@@ -189,7 +189,7 @@ function readLocalGet<TMeta extends Record<string, unknown>>(
 }
 
 /**
- * Single decision gate (Invariant I5) for settling a reconcile:
+ * Single decision gate for settling a reconcile:
  * answer locally from a trusted slice, wait on a refetching slice, confirm
  * removal via the root slice, or fetch from the server.
  */

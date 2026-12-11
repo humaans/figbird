@@ -73,7 +73,7 @@ export function buildFetchCommit<TMeta>({
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
   fetchedAt: number
-  /** The replica's tick when the request was sent. */
+  /** The replica's stamp of the request. */
   sentAt: number | undefined
   cause?: TraceCause
 }): FetchCommitPlan<TMeta> {
@@ -137,9 +137,9 @@ export function buildFetchCommit<TMeta>({
       ),
   })
   const entityEvents: QueuedEvent[] = []
-  // Confirmed server rows write directly to `syncedEntities` (projections never
+  // Confirmed server rows write directly to the replica's confirmed rows (projections never
   // replace complete canonical entities). For non-snapshot responses, raw server
-  // items are written to `syncedEntities` so `optimisticOverlay` can rebase cleanly
+  // items are confirmed so pending changes can rebase cleanly
   // over fresh server values without being contaminated by optimistic fields.
   const replica = replicaOf(service)
   const rawServerItems = Array.isArray(result.data)
@@ -172,6 +172,7 @@ export function buildFetchCommit<TMeta>({
         serviceName: query.desc.serviceName,
         type: replica.hasSynced(entityKey(id)) ? 'updated' : 'created',
         item,
+        ...(sentAt === undefined ? {} : { sentAt }),
         ...(cause === undefined ? {} : { cause }),
       })
     }
