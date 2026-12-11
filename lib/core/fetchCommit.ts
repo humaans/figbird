@@ -209,6 +209,7 @@ export function buildFetchCommit<TMeta>({
       ...query,
       observedPageCap,
       serverDecided,
+      hiddenRows: source === 'server' ? undefined : query.hiddenRows,
       fetchedAt,
       state: {
         status: 'success',
