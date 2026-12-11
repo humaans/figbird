@@ -212,10 +212,13 @@ export class EntityReplica {
 
   /** Store a confirmed row. `sentAt` is the stamp of the request that fetched it, if one did. */
   #confirm(key: EntityKey, item: unknown, sentAt?: number): void {
+    // A response from before the gap never makes a row current, and never takes that
+    // away from a row something newer has confirmed since.
+    const sentBeforeGap = sentAt !== undefined && sentAt < this.#invalidatedAt
+    if (sentBeforeGap && !this.isCurrent(key)) this.#sentBeforeGap.add(key)
+    else if (!sentBeforeGap) this.#sentBeforeGap.delete(key)
     this.#synced.set(key, item)
     this.#confirmedAt.set(key, ++this.#tick)
-    if (sentAt !== undefined && sentAt < this.#invalidatedAt) this.#sentBeforeGap.add(key)
-    else this.#sentBeforeGap.delete(key)
   }
 
   #forget(key: EntityKey): void {

@@ -228,4 +228,7 @@ test('a fetched row is confirmed when it lands, and is not current if sent befor
   t.false(replica.isCurrent('1'))
   fetched({ id: 1, title: 'fresh', count: 1 }, replica.stamp())
   t.true(replica.isCurrent('1'))
+  // An older response landing late with the same value does not take that back.
+  fetched({ id: 1, title: 'fresh', count: 1 }, beforeGap)
+  t.true(replica.isCurrent('1'))
 })
