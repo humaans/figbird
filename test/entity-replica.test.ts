@@ -173,3 +173,31 @@ test('integration: server fetch updating another field during a failing optimist
   t.false(replica.hasOverlay('1'))
   assertReplicaInvariants(t, replica)
 })
+
+test('EntityReplica: a row cached before an invalidation is unconfirmed until the server sends it again', t => {
+  const replica = new EntityReplica()
+  const apply = (item: Note): ProcessedCacheEvent[] => {
+    const processedEvents: ProcessedCacheEvent[] = []
+    replica.applyEvents({
+      serviceName: 'notes',
+      events: [{ mode: 'server', source: 'realtime', serviceName: 'notes', type: 'patched', item }],
+      getId,
+      isItemStale,
+      processedEvents,
+    })
+    return processedEvents
+  }
+  replica.writeSynced('1', { id: 1, title: 'v1', count: 1, updatedAt: 1 })
+  t.true(replica.isCurrent('1'))
+
+  const sentAt = replica.tick
+  replica.invalidate()
+  t.false(replica.isCurrent('1'))
+  t.false(replica.confirmedSince('1', sentAt))
+
+  // The event that confirms the row says its previous copy could not be relied on.
+  t.is(apply({ id: 1, title: 'v2', count: 1, updatedAt: 2 })[0]?.previousUnconfirmed, true)
+  t.true(replica.isCurrent('1'))
+  t.true(replica.confirmedSince('1', sentAt))
+  t.is(apply({ id: 1, title: 'v3', count: 1, updatedAt: 3 })[0]?.previousUnconfirmed, undefined)
+})

@@ -237,6 +237,23 @@ export function diffCompleteSet<TMeta>({
   return events
 }
 
+/**
+ * Whether an optimistic change would add a row to a list on no new evidence: the row
+ * already matched before the change and the list did not hold it. The server left
+ * the row out, so the cached copy is the suspect one, and only the server can say.
+ */
+export function isUnprovenJoin(
+  event: Pick<ProcessedCacheEvent, 'mode' | 'type' | 'previousItem'>,
+  matches: (item: unknown) => unknown,
+): boolean {
+  return (
+    event.mode === 'optimistic' &&
+    event.type !== 'created' &&
+    event.previousItem != null &&
+    matches(event.previousItem) === true
+  )
+}
+
 interface QueryEventContext<TMeta> {
   service: ServiceState<TMeta>
   touch: (queryId: string) => void
@@ -393,6 +410,7 @@ function applyMergeEventToQuery<TMeta>(
         type,
         item,
         previousItem,
+        previousUnconfirmed: event.previousUnconfirmed === true,
         itemId,
         hasItem: service.itemQueryIndex.get(itemId)?.has(queryId) ?? false,
       },
@@ -449,6 +467,7 @@ function applyMergeEventToQuery<TMeta>(
   }
 
   if (matches && query.desc.method === 'find' && query.state.status === 'success') {
+    if (isUnprovenJoin(event, query.maintenance.matches)) return 'reconcile'
     commitQuery(service, {
       ...query,
       state: {

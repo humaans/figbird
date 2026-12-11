@@ -345,6 +345,10 @@ export class QueryStore<
               !this.#coverage.isAtOwnSliceSync(query.desc.serviceName, query.queryId),
           }),
         syncSeq: serviceName => this.#coverage.seq(serviceName),
+        rowTick: serviceName => {
+          const service = this.#state.get(serviceName)
+          return service ? replicaOf(service).tick : 0
+        },
         beginInFlight: (serviceName, queryId, startedAt) =>
           this.#coverage.beginInFlight(serviceName, queryId, startedAt),
         markFetching: queryId => this.#fetching({ queryId }),
@@ -1167,6 +1171,7 @@ export class QueryStore<
     result,
     source,
     syncedAt,
+    sentAt,
     localSliceKey,
     localFetchedAt,
     journalEvents,
@@ -1176,6 +1181,7 @@ export class QueryStore<
     result: StoreResponse<TMeta>
     source: 'cache' | 'server'
     syncedAt: number | undefined
+    sentAt?: number | undefined
     localSliceKey?: string | undefined
     localFetchedAt?: number | undefined
     journalEvents: readonly ProcessedCacheEvent[]
@@ -1218,12 +1224,13 @@ export class QueryStore<
         isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
         meta: ('meta' in result ? result.meta : undefined) || this.#adapter.emptyMeta(),
         fetchedAt,
+        sentAt,
         ...(cause === undefined ? {} : { cause }),
       })
       for (const laneKey of plan.deferredMutationLaneKeys) {
         this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
       }
-      hadEffectiveJournalEvents = rebasePlan.events.length > 0
+      hadEffectiveJournalEvents = rebasePlan.events.length > 0 || plan.overlapped
       shouldRefetch = this.#executions.get(queryId)?.followup !== undefined
       if (plan.materialize) {
         const previousRoot = service.materialized?.queryId
@@ -1711,8 +1718,7 @@ export class QueryStore<
       if (membershipScope === 'all-matching') {
         this.#coverage.applyVisibleEvent(
           serviceName,
-          event.type,
-          event.itemId,
+          event,
           service.entities.get(event.itemId) ?? event.item,
         )
       }
@@ -2445,9 +2451,10 @@ export class QueryStore<
     const service = this.#state.get(serviceName)
     if (!service) return
     this.#coverage.invalidateService(serviceName)
+    const replica = replicaOf(service)
+    replica.invalidate()
     if (service.materialized || this.#dependencyOwners.has(serviceName)) return
     const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
-    const replica = replicaOf(service)
     for (const key of replica.synced.keys()) {
       if (this.#isUnreferenced(service, serviceName, key) && !journaled.has(key)) {
         replica.deleteUnreferenced(key)

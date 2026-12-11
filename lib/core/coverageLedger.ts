@@ -5,16 +5,20 @@ import {
   entityKey,
   queryOfParams,
   type EntityKey,
-  type EventType,
   type FindQueryConfig,
   type GetQueryConfig,
   type ItemId,
   type MatchResult,
+  type ProcessedCacheEvent,
   type Query,
   type ServiceState,
 } from './queryTypes.js'
 import { sameValue } from './valueEquality.js'
-import { isCompleteSetQuery, isLocallyMaintainedAllQuery } from './windowMaintenance.js'
+import {
+  isCompleteSetQuery,
+  isLocallyMaintainedAllQuery,
+  isUnprovenJoin,
+} from './windowMaintenance.js'
 
 /** Minimal query shape needed for coverage classification and containment checks. */
 export type CoverageQuery<TMeta extends Record<string, unknown> = Record<string, unknown>> = Pick<
@@ -482,9 +486,10 @@ export class CoverageLedger {
    * removed here could never be added back. Reads filter a slice's rows through their
    * own matcher, so a row that no longer matches is not shown either way.
    */
-  applyVisibleEvent(serviceName: string, type: EventType, itemId: EntityKey, item: unknown): void {
+  applyVisibleEvent(serviceName: string, event: ProcessedCacheEvent, item: unknown): void {
     const service = this.#services.get(serviceName)
     if (!service) return
+    const { type, itemId } = event
     for (const slice of service.slices.values()) {
       if (slice.syncedAt === undefined) continue
       if (type === 'removed') {
@@ -492,8 +497,9 @@ export class CoverageLedger {
         continue
       }
       const match = slice.matches(item)
-      if (match === true) slice.rowIds.add(itemId)
-      else if (match === false) slice.rowIds.delete(itemId)
+      if (match === false) slice.rowIds.delete(itemId)
+      else if (match === true && !slice.rowIds.has(itemId) && !isUnprovenJoin(event, slice.matches))
+        slice.rowIds.add(itemId)
     }
   }
 

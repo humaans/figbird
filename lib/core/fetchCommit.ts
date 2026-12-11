@@ -1,4 +1,5 @@
 import { servedPageCap } from '../adapters/queryPage.js'
+import { sameValue } from './valueEquality.js'
 import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
 import { replicaOf } from './entityReplica.js'
 import { rebaseResponseData, type FetchRebasePlan } from './fetchRebase.js'
@@ -44,6 +45,8 @@ export interface FetchCommitPlan<TMeta> {
   materialize: boolean
   replayEvents: readonly ProcessedCacheEvent[]
   deferredMutationLaneKeys: readonly string[]
+  /** The response held a row that something confirmed after the request was sent. */
+  overlapped: boolean
 }
 
 /** Plan against the confirmed lane bases and current overlays without mutating the cache. */
@@ -58,6 +61,7 @@ export function buildFetchCommit<TMeta>({
   isItemStale,
   meta,
   fetchedAt,
+  sentAt,
   cause,
 }: EntityAccess & {
   service: ServiceState<TMeta>
@@ -68,6 +72,8 @@ export function buildFetchCommit<TMeta>({
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
   fetchedAt: number
+  /** The replica's tick when the request was sent. */
+  sentAt: number | undefined
   cause?: TraceCause
 }): FetchCommitPlan<TMeta> {
   const policy = queryPolicy(query.maintenance)
@@ -132,10 +138,25 @@ export function buildFetchCommit<TMeta>({
     : result.data == null
       ? []
       : [result.data]
+  let overlapped = false
   if (source === 'server' && !query.maintenance.isProjection) {
     for (const item of rawServerItems) {
       const id = getId(item)
       if (id === undefined || ignoredItemIds.has(entityKey(id))) continue
+      // Another response or an event confirmed this row after the request was sent,
+      // so it is at least as recent as ours. Ours replaces it only when a version
+      // proves it newer. Otherwise the confirmed copy stays and the query asks again.
+      const confirmed = replica.getSynced(entityKey(id))
+      if (
+        sentAt !== undefined &&
+        replica.confirmedSince(entityKey(id), sentAt) &&
+        !sameValue(confirmed, item) &&
+        !isItemStale(confirmed, item) &&
+        !isItemStale(item, confirmed)
+      ) {
+        overlapped = true
+        continue
+      }
       entityEvents.push({
         mode: 'server',
         source: 'fetch',
@@ -194,6 +215,7 @@ export function buildFetchCommit<TMeta>({
     materialize: completeSet !== null && canMaterializeService(query),
     replayEvents,
     deferredMutationLaneKeys: queryMutationEvents.map(event => event.mutationLaneKey),
+    overlapped,
   }
 }
 

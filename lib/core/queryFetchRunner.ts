@@ -104,6 +104,8 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   readLocal(query: Query<unknown, TMeta, unknown>, reason: FetchReason): LocalAnswer<TMeta> | null
   /** The service's coverage `seq` now: a server answer requested now is current as of it. */
   syncSeq(serviceName: string): number
+  /** The service's row tick now: rows confirmed after it are newer than a request sent now. */
+  rowTick(serviceName: string): number
   /** Record that a server attempt started for `queryId` at `startedAt`. */
   beginInFlight(serviceName: string, queryId: string, startedAt: number): void
   markFetching(queryId: string): void
@@ -112,6 +114,7 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
     result: StoreResponse<TMeta>
     source: 'cache' | 'server'
     syncedAt: number | undefined
+    sentAt: number | undefined
     localSliceKey?: string | undefined
     localFetchedAt?: number | undefined
     journalEvents: readonly ProcessedCacheEvent[]
@@ -283,6 +286,7 @@ export class QueryFetchRunner<
     try {
       const local = this.#host.readLocal(query, context.reason)
       const syncedAt = this.#host.syncSeq(trace.serviceName)
+      const sentAt = local ? undefined : this.#host.rowTick(trace.serviceName)
       if (!local) {
         execution.attemptSyncedAt = syncedAt
         this.#host.beginInFlight(trace.serviceName, queryId, syncedAt)
@@ -312,6 +316,7 @@ export class QueryFetchRunner<
             result: refreshedLocal?.response ?? answered,
             source: local ? 'cache' : 'server',
             syncedAt: refreshedLocal ? refreshedLocal.syncedAt : syncedAt,
+            sentAt,
             localSliceKey: refreshedLocal?.sliceKey,
             localFetchedAt: refreshedLocal?.fetchedAt,
             journalEvents: journal.events,

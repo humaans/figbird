@@ -23,6 +23,11 @@ export class EntityReplica {
   readonly #synced = new Map<EntityKey, unknown>()
   readonly #overlay = new Map<EntityKey, OptimisticOverlayEntry>()
   readonly #visible: Map<EntityKey, unknown>
+  /** Counts confirmations and invalidations, so each can be ordered against the others. */
+  #tick = 0
+  /** The tick at which the server last confirmed each row. */
+  readonly #confirmedAt = new Map<EntityKey, number>()
+  #invalidatedAt = 0
 
   constructor(visible: Map<EntityKey, unknown> = new Map()) {
     this.#visible = visible
@@ -56,15 +61,38 @@ export class EntityReplica {
     return this.#visible.get(key)
   }
 
+  /** The tick now. A request sent now is older than any row confirmed after it. */
+  get tick(): number {
+    return this.#tick
+  }
+
+  /** Whether the server confirmed the row after `tick`. */
+  confirmedSince(key: EntityKey, tick: number): boolean {
+    return (this.#confirmedAt.get(key) ?? 0) > tick
+  }
+
+  /**
+   * The service may have missed changes: a cached row says what the server holds
+   * only once it is confirmed again.
+   */
+  invalidate(): void {
+    this.#invalidatedAt = ++this.#tick
+  }
+
+  /** Whether the row is cached and was confirmed since the service last may have missed changes. */
+  isCurrent(key: EntityKey): boolean {
+    return this.confirmedSince(key, this.#invalidatedAt)
+  }
+
   /** Write a confirmed server row and refresh the visible view. */
   writeSynced(key: EntityKey, item: unknown): void {
-    this.#synced.set(key, item)
+    this.#confirm(key, item)
     this.#syncVisible(key)
   }
 
   /** Remove a confirmed server row and refresh the visible view. */
   deleteSynced(key: EntityKey): void {
-    this.#synced.delete(key)
+    this.#forget(key)
     this.#syncVisible(key)
   }
 
@@ -77,7 +105,7 @@ export class EntityReplica {
 
   /** Delete an unreferenced entity from confirmed storage without clobbering any active overlay. */
   deleteUnreferenced(key: EntityKey): void {
-    this.#synced.delete(key)
+    this.#forget(key)
     this.#syncVisible(key)
   }
 
@@ -86,7 +114,7 @@ export class EntityReplica {
     if (this.#overlay.has(key)) {
       this.#overlay.set(key, { kind: 'upsert', item })
     } else {
-      this.#synced.set(key, item)
+      this.#confirm(key, item)
     }
     this.#syncVisible(key)
   }
@@ -118,11 +146,16 @@ export class EntityReplica {
       if (id === undefined) continue
       const itemId = entityKey(id)
 
+      // A copy nobody has confirmed since the service may have missed changes does
+      // not say what the row was on the server before this event.
+      const previousUnconfirmed = this.#synced.has(itemId) && !this.isCurrent(itemId)
+      const unconfirmed = previousUnconfirmed ? { previousUnconfirmed: true as const } : {}
+
       if (queued.mode === 'optimistic') {
         const previousItem = this.#visible.get(itemId) ?? null
         if (queued.syncedUpdate) {
-          if (queued.syncedUpdate.type === 'removed') this.#synced.delete(itemId)
-          else this.#synced.set(itemId, queued.syncedUpdate.item)
+          if (queued.syncedUpdate.type === 'removed') this.#forget(itemId)
+          else this.#confirm(itemId, queued.syncedUpdate.item)
         }
         if (queued.hasOptimistic) {
           this.setOverlay(
@@ -132,7 +165,7 @@ export class EntityReplica {
         } else {
           this.setOverlay(itemId, null)
         }
-        processedEvents.push({ ...queued, serviceName, previousItem, itemId })
+        processedEvents.push({ ...queued, serviceName, previousItem, itemId, ...unconfirmed })
         continue
       }
 
@@ -144,13 +177,32 @@ export class EntityReplica {
         if (event.type !== 'created') continue
         event = { ...event, item: previousSynced, membershipOnly: true }
       }
-      if (event.source === 'fetch' && sameValue(previousSynced, event.item)) continue
+      if (event.source === 'fetch' && sameValue(previousSynced, event.item)) {
+        this.#confirm(itemId, previousSynced)
+        continue
+      }
 
       const previousVisible = this.#visible.get(itemId) ?? null
       if (event.type === 'removed') this.deleteSynced(itemId)
       else this.writeSynced(itemId, event.item)
-      processedEvents.push({ ...event, serviceName, previousItem: previousVisible, itemId })
+      processedEvents.push({
+        ...event,
+        serviceName,
+        previousItem: previousVisible,
+        itemId,
+        ...unconfirmed,
+      })
     }
+  }
+
+  #confirm(key: EntityKey, item: unknown): void {
+    this.#synced.set(key, item)
+    this.#confirmedAt.set(key, ++this.#tick)
+  }
+
+  #forget(key: EntityKey): void {
+    this.#synced.delete(key)
+    this.#confirmedAt.delete(key)
   }
 
   #syncVisible(key: EntityKey): void {
