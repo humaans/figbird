@@ -717,10 +717,11 @@ intent belongs to the UI); no event-stream-based `useMutating` (see above).
 `useMutation` remains as a deprecated, fully-functional legacy hook.
 
 **Per-record mutation lanes.** Keyed CRUD calls for one `(service, id)` apply their optimistic
-intents immediately but reach the adapter one at a time. A lane keeps the last authoritative item
-as its base and folds the remaining create/update/patch/remove intents over that base after every
-acknowledgement or failure. This prevents an older response from replacing newer optimistic state
-and makes rollback compositional: remove only the failed intent, then replay what remains. A failed
+intents immediately but reach the adapter one at a time. A lane owns the ordered intents and their
+transport. The service's entity replica owns both the confirmed row and the visible row. Each
+fetch, realtime change or acknowledgement updates the confirmed row before the replica projects
+the remaining intents over it. Rejection drops the failed intent, so rollback preserves newer
+fields even when the write began before the last fetch. A failed
 create cancels the queued writes that depended on the identity. Different records stay parallel,
 except that a write whose data references a record with a pending create (through a direct `one`
 relation to its id) waits for that create, so a child never reaches the server before its parent,
@@ -917,8 +918,11 @@ we double-check).
   whenever the client can evaluate the filter and sort, custom operators included. It answers
   no other query: a narrower find, or a page of the same rows, is its own query and fetches
   from the server. A list the server contradicts (it returns a row the filter rejects) becomes
-  server-decided and refetches on events. An unfiltered `.all()` response is the complete set,
-  so rows missing from it are removed from the cache. Like any query it refetches on reconnect
+  server-decided for its lifetime, even across empty results. A paginated walk of an
+  unfiltered `.all()` can skip a row if another row disappears between pages. When available,
+  `findByIds` verifies omissions before they count as deletions. If verification fails, the
+  list still gets its response and other live queries showing the missing rows check again.
+  Like any query it refetches on reconnect
   only while something holds it. Refuses `.limit()`/`.skip()` at the verb level (windowing
   contradicts "all"; `.orderBy()` is fine — order doesn't affect completeness); server-only
   predicates still go to the server.

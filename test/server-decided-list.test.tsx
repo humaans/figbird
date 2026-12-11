@@ -79,3 +79,19 @@ test('an event for a row of a server-filtered list refetches the list and keeps 
   t.deepEqual(values(a), ['a'], 'the row the server returned stays')
   t.deepEqual(log, ['a', 'a'], 'only the server can say what the list holds now')
 })
+
+test('an empty response cannot prove the client understands a server filter', async t => {
+  const { feathers, list, loaded } = app(t)
+  const options = feathers.service('options')
+  const a = list('a')
+  await loaded(a)
+  const row = { id: 'new', value: 'new', label: 'New' }
+  let data: Option[] = []
+  options.find = async () => ({ data, total: data.length, limit: 10, skip: 0 })
+  a.refetch()
+  await waitFor(() => values(a).length === 0, 'empty result')
+  data = [row]
+  options.emit('created', row)
+  await waitFor(() => values(a).length === 1, 'server result')
+  t.deepEqual(values(a), ['new'])
+})

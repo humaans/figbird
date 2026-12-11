@@ -7,7 +7,6 @@ import {
   queryOfParams,
   type EntityKey,
   type FindQueryConfig,
-  type GetQueryConfig,
   type ItemId,
   type Query,
   type ServiceState,
@@ -56,10 +55,11 @@ function cachedGetRow<TMeta extends Record<string, unknown>>(
 ): { service: ServiceState<TMeta>; id: ItemId; entity: unknown } | null {
   const desc = query.desc
   if (desc.method !== 'get') return null
-  if (query.maintenance.classification !== 'get') return null
-  const config = query.config as GetQueryConfig<unknown, unknown>
-  if (config.server || config.fetchPolicy === 'network-only') return null
-
+  if (
+    query.maintenance.classification !== 'get' ||
+    queryPolicy(query.maintenance).rowSource !== 'entities'
+  )
+    return null
   const service = ctx.service(desc.serviceName)
   const entity = service?.entities.get(entityKey(desc.resourceId))
   if (!service || entity === undefined) return null
@@ -117,8 +117,7 @@ function* rowOwners<TMeta extends Record<string, unknown>>(
       owner?.fetchedAt !== undefined &&
       owner.state.status === 'success' &&
       owner.state.error === null &&
-      !owner.maintenance.isProjection &&
-      queryPolicy(owner.maintenance).responseMode !== 'snapshot'
+      owner.rows.kind === 'entities'
     ) {
       yield owner
     }

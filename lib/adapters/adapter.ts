@@ -125,8 +125,8 @@ export interface Adapter<
    * Optional: read the rows with these ids that still exist, in any order. A
    * complete-set (`.all()`) response read page by page can miss a row when another
    * is removed between pages; before reading a row it lacks as removed, the store
-   * asks here, and only ids this answer omits count as removed. Without it, every
-   * row the response lacks is removed.
+   * asks here. Only ids this answer omits count as removed. A rejected lookup
+   * leaves those ids unverified. Without this method, the walk is authoritative.
    */
   findByIds?:
     | ((serviceName: string, ids: readonly (string | number)[]) => Promise<unknown[]>)

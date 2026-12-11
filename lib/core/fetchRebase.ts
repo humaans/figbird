@@ -103,8 +103,6 @@ export class FetchEventJournal {
 
 export interface FetchRebasePlan {
   readonly events: readonly ProcessedCacheEvent[]
-  readonly latestEventById: ReadonlyMap<EntityKey, ProcessedCacheEvent>
-  readonly itemIds: ReadonlySet<EntityKey>
 }
 
 /** Drop journal events that the response is provably newer than. */
@@ -145,18 +143,7 @@ export function planFetchRebase({
   }
 
   const events = journalEvents.filter(event => !supersededItemIds.has(event.itemId))
-  const latestEventById = new Map<EntityKey, ProcessedCacheEvent>()
-  for (const event of events) {
-    latestEventById.set(event.itemId, event)
-  }
-
-  return { events, latestEventById, itemIds: new Set(latestEventById.keys()) }
-}
-
-export interface RebasedResponse {
-  readonly data: unknown
-  readonly items: readonly unknown[]
-  readonly itemIds: ReadonlySet<EntityKey>
+  return { events }
 }
 
 function overlayProjectionItem(
@@ -208,7 +195,7 @@ export function rebaseResponseData({
   getId: (item: unknown) => ItemId | undefined
   isItemStale: (current: unknown, next: unknown) => boolean
   canKeepCurrentItem: (item: unknown) => boolean
-}): RebasedResponse {
+}): unknown {
   const rebaseItem = (item: unknown): unknown | undefined => {
     if (mode === 'snapshot') return item
 
@@ -221,14 +208,7 @@ export function rebaseResponseData({
       return journalEvent ? overlayProjectionItem(item, journalEvent) : item
     }
 
-    // Fetch-owned queries treat realtime events as invalidations, so only mutation
-    // overlays may replace values from the server response.
-    if (
-      mode === 'fetch-owned' &&
-      (!journalEvent || (journalEvent.mode === 'server' && journalEvent.source === 'realtime'))
-    ) {
-      return item
-    }
+    if (mode === 'fetch-owned' && !journalEvent) return item
 
     const currentItem = entities.get(key)
     if (journalEvent) {
@@ -249,12 +229,5 @@ export function rebaseResponseData({
     : data == null
       ? data
       : rebaseItem(data)
-  const items = Array.isArray(rebasedData) ? rebasedData : rebasedData == null ? [] : [rebasedData]
-  const itemIds = new Set<EntityKey>()
-  for (const item of items) {
-    const itemId = getId(item)
-    if (itemId !== undefined) itemIds.add(entityKey(itemId))
-  }
-
-  return { data: rebasedData, items, itemIds }
+  return rebasedData
 }

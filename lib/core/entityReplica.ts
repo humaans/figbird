@@ -1,13 +1,27 @@
 import type {
   EntityKey,
   ItemId,
+  MutationDescriptor,
+  ProcessedServerEvent,
   OptimisticOverlayEntry,
   ProcessedCacheEvent,
   QueuedEvent,
   ServiceState,
 } from './queryTypes.js'
 import { entityKey } from './queryTypes.js'
+import { datesToIso } from './wireDates.js'
 import { sameValue } from './valueEquality.js'
+
+interface OptimisticData {
+  data: unknown
+  /** An explicit optimistic item, which replaces the entity rather than patching it. */
+  explicit: boolean
+}
+
+interface PendingWrite {
+  optimistic: boolean
+  desc: MutationDescriptor
+}
 
 /**
  * Dual-layer entity store for one service.
@@ -20,6 +34,7 @@ import { sameValue } from './valueEquality.js'
  *   `rebase(#synced, #overlay)`.
  */
 export class EntityReplica {
+  readonly #wireForms = new WeakMap<MutationDescriptor, OptimisticData>()
   readonly #synced = new Map<EntityKey, unknown>()
   readonly #overlay = new Map<EntityKey, OptimisticOverlayEntry>()
   readonly #visible: Map<EntityKey, unknown>
@@ -121,27 +136,81 @@ export class EntityReplica {
     this.#syncVisible(key)
   }
 
+  /** Rebuild the visible row from one confirmed value and the lane's ordered intents. */
+  project(
+    key: EntityKey,
+    writes: readonly PendingWrite[],
+    getId: (item: unknown) => ItemId | undefined,
+  ): unknown {
+    let next = this.#synced.get(key)
+    let pending = false
+    for (const write of writes) {
+      if (!write.optimistic) continue
+      pending = true
+      next = this.#applyIntent(next, write.desc, getId)
+    }
+    this.setOverlay(
+      key,
+      !pending ? null : next === undefined ? { kind: 'delete' } : { kind: 'upsert', item: next },
+    )
+    return next
+  }
+
+  /** Projections hold Dates in wire form, so they match like the rows the server sends. */
+  #applyIntent(
+    current: unknown,
+    desc: MutationDescriptor,
+    getId: (item: unknown) => ItemId | undefined,
+  ): unknown {
+    if (desc.method === 'remove') return undefined
+    const { data, explicit } = this.#optimisticData(desc)
+    if (desc.method === 'create' || explicit) return data
+
+    const currentRecord =
+      current && typeof current === 'object' ? (current as Record<string, unknown>) : null
+    const patch = data as Record<string, unknown>
+    if (!currentRecord && getId(patch) === undefined) return current
+    return { ...(currentRecord ?? {}), ...patch }
+  }
+
   /**
-   * Apply queued server and optimistic events atomically to the dual-layer store.
-   *
-   * - Server events compare staleness against `#synced` (never against an optimistic
-   *   projection) and write only to `#synced`, refreshing `#visible`.
-   * - Optimistic events write only to `#overlay` (plus an optional confirmed
-   *   `syncedUpdate` committed in the same batch on mutation settlement or lane
-   *   rebase) and refresh `#visible`.
+   * The data a write projects — an explicit optimistic item, else its payload (or
+   * `optimisticPatch`) — in the form server rows carry (Dates as ISO strings). A
+   * write's data is re-projected on every lane transition; converting it once per
+   * write keeps the projected item's identity stable across those passes. Keyed by
+   * the descriptor (one per call), not the app's data object, which an app may reuse
+   * and mutate between writes.
    */
+  #optimisticData(desc: Exclude<MutationDescriptor, { method: 'remove' }>): OptimisticData {
+    let wire = this.#wireForms.get(desc)
+    if (!wire) {
+      const explicit = desc.optimistic != null && typeof desc.optimistic !== 'boolean'
+      const value = explicit
+        ? desc.optimistic
+        : desc.method === 'create'
+          ? desc.data
+          : (desc.optimisticPatch ?? desc.data)
+      wire = { data: datesToIso(value), explicit }
+      this.#wireForms.set(desc, wire)
+    }
+    return wire
+  }
+
+  /** Rebase a pending write before the next change in the same batch observes this row. */
   applyEvents({
     serviceName,
     events,
     getId,
     isItemStale,
     processedEvents,
+    rebase,
   }: {
     serviceName: string
     events: readonly QueuedEvent[]
     getId: (item: unknown) => ItemId | undefined
     isItemStale: (curr: unknown, next: unknown) => boolean
     processedEvents: ProcessedCacheEvent[]
+    rebase?: (event: ProcessedServerEvent, previousVisible: unknown) => ProcessedCacheEvent | null
   }): void {
     for (const queued of events) {
       const id = getId(queued.item)
@@ -153,32 +222,6 @@ export class EntityReplica {
       const previousUnconfirmed = this.#synced.has(itemId) && !this.isCurrent(itemId)
       const unconfirmed = previousUnconfirmed ? { previousUnconfirmed: true as const } : {}
 
-      if (queued.mode === 'optimistic') {
-        const previousItem = this.#visible.get(itemId) ?? null
-        const confirmedItem = queued.syncedUpdate ? undefined : this.#synced.get(itemId)
-        if (queued.syncedUpdate) {
-          if (queued.syncedUpdate.type === 'removed') this.#forget(itemId)
-          else this.#confirm(itemId, queued.syncedUpdate.item)
-        }
-        if (queued.hasOptimistic) {
-          this.setOverlay(
-            itemId,
-            queued.type === 'removed' ? { kind: 'delete' } : { kind: 'upsert', item: queued.item },
-          )
-        } else {
-          this.setOverlay(itemId, null)
-        }
-        processedEvents.push({
-          ...queued,
-          serviceName,
-          previousItem,
-          itemId,
-          ...unconfirmed,
-          ...(confirmedItem === undefined ? {} : { confirmedItem }),
-        })
-        continue
-      }
-
       const previousSynced = this.#synced.get(itemId) ?? null
       let event = queued
       if (previousSynced && event.type !== 'removed' && isItemStale(previousSynced, event.item)) {
@@ -188,7 +231,11 @@ export class EntityReplica {
         event = { ...event, item: previousSynced, membershipOnly: true }
       }
       const sentAt = event.source === 'fetch' ? event.sentAt : undefined
-      if (event.source === 'fetch' && sameValue(previousSynced, event.item)) {
+      if (
+        event.source === 'fetch' &&
+        event.type !== 'removed' &&
+        sameValue(previousSynced, event.item)
+      ) {
         this.#confirm(itemId, previousSynced, sentAt)
         continue
       }
@@ -200,13 +247,15 @@ export class EntityReplica {
         this.#confirm(itemId, event.item, sentAt)
         this.#syncVisible(itemId)
       }
-      processedEvents.push({
+      const confirmed: ProcessedServerEvent = {
         ...event,
         serviceName,
-        previousItem: previousVisible,
+        previousItem: previousSynced,
         itemId,
         ...unconfirmed,
-      })
+      }
+      const change = rebase ? rebase(confirmed, previousVisible) : confirmed
+      if (change) processedEvents.push(change)
     }
   }
 

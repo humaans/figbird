@@ -1,3 +1,4 @@
+import { sameValue } from './valueEquality.js'
 import type { EventType, MatchResult } from './queryTypes.js'
 
 export interface WindowState {
@@ -9,6 +10,7 @@ export interface WindowState {
   hasFilter?: boolean
   /** Rows hidden from the page since the server last filled it. */
   hidden?: number
+  tracksTotal?: boolean
 }
 
 export interface WindowChange {
@@ -111,9 +113,9 @@ export function maintainWindow(
 
   const wasInSet = wasInSetBefore(change, match, hasFilter)
   if (!matches) {
-    // A row never seen before was on no page the client loaded. If it was in the set,
-    // a first page's total stays one too high until its next fetch.
-    if (wasInSet === false || (wasInSet === 'unknown' && skip === 0)) return { type: 'noop' }
+    // A patch outside page one can still change a reported total.
+    if (wasInSet === false || (wasInSet === 'unknown' && skip === 0 && !state.tracksTotal))
+      return { type: 'noop' }
     return { type: 'refetch' }
   }
   // Every row before the end of a first page is known, so a row can be placed in it
@@ -148,5 +150,10 @@ function wasInSetBefore(
   // nothing about whether this page's total counts the row.
   if (change.type === 'created') return previousItem == null ? false : 'unknown'
   if (previousItem == null) return hasFilter ? 'unknown' : true
-  return change.previousUnconfirmed ? 'unknown' : match(previousItem)
+  // A sibling fetch can see the new row before its realtime event. Seeing
+  // the same value twice tells us nothing about its earlier membership.
+  if (change.previousUnconfirmed || (hasFilter && sameValue(previousItem, change.item))) {
+    return 'unknown'
+  }
+  return match(previousItem)
 }
