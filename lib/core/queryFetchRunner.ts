@@ -100,16 +100,19 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   /** Someone still uses the query; an `unbounded` (`retry: Infinity`) chain asks for one still in use. */
   hasRetryOwner(queryId: string, unbounded: boolean): boolean
   causeContext(kind: TraceCause['kind']): { causes?: TraceCause[] }
-  readLocal(query: Query<unknown, TMeta, unknown>): LocalAnswer<TMeta> | null
-  /** The service's `syncSeq` now: a server answer requested now is current as of it. */
+  readLocal(query: Query<unknown, TMeta, unknown>, reason: FetchReason): LocalAnswer<TMeta> | null
+  /** The service's coverage `seq` now: a server answer requested now is current as of it. */
   syncSeq(serviceName: string): number
+  /** Record that a server attempt started for `queryId` at `startedAt`. */
+  beginInFlight(serviceName: string, queryId: string, startedAt: number): void
   markFetching(queryId: string): void
   commitResponse(input: {
     queryId: string
     result: StoreResponse<TMeta>
     source: 'cache' | 'server'
     syncedAt: number | undefined
-    localSourceId?: string | undefined
+    localSliceKey?: string | undefined
+    localFetchedAt?: number | undefined
     journalEvents: readonly ProcessedCacheEvent[]
     cause?: TraceCause
   }): void
@@ -277,20 +280,24 @@ export class QueryFetchRunner<
     })
 
     try {
-      const local = this.#host.readLocal(query)
+      const local = this.#host.readLocal(query, context.reason)
       const syncedAt = this.#host.syncSeq(trace.serviceName)
-      if (!local) execution.attemptSyncedAt = syncedAt
+      if (!local) {
+        execution.attemptSyncedAt = syncedAt
+        this.#host.beginInFlight(trace.serviceName, queryId, syncedAt)
+      }
       const answered = await (local?.response ?? this.#fetch(queryId))
       // Settled: whatever commits next must not count the request as still out.
       delete execution.attemptSyncedAt
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt
       const current = this.#host.getQuery(queryId)
-      // A local answer is read again at commit: the list it came from may have
+      // A local answer is read again at commit: the slice it came from may have
       // changed or stopped vouching meanwhile. The re-read already reflects all
       // events and optimistic overlays in the live cache, so it skips journal replay
       // rather than double-applying them to meta.total.
-      const refreshedLocal = local && current ? this.#host.readLocal(current) : undefined
+      const refreshedLocal =
+        local && current ? this.#host.readLocal(current, context.reason) : undefined
       if (current && this.#host.getExecution(queryId) === execution) {
         const journal = local
           ? { overflowed: false, events: [] }
@@ -304,7 +311,8 @@ export class QueryFetchRunner<
             result: refreshedLocal?.response ?? answered,
             source: local ? 'cache' : 'server',
             syncedAt: refreshedLocal ? refreshedLocal.syncedAt : syncedAt,
-            localSourceId: refreshedLocal?.sourceId,
+            localSliceKey: refreshedLocal?.sliceKey,
+            localFetchedAt: refreshedLocal?.fetchedAt,
             journalEvents: journal.events,
             ...(cacheCause === undefined ? {} : { cause: cacheCause }),
           })

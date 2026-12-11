@@ -1,6 +1,6 @@
 import { servedLimit } from '../adapters/queryPage.js'
+import { replicaOf } from './entityReplica.js'
 import { maintainWindow } from './windowDecision.js'
-import { sameValue } from './valueEquality.js'
 import { commitQuery } from './queryRows.js'
 /** Apply entity changes and window decisions to queries before publishing effects. */
 
@@ -166,38 +166,15 @@ export function applyEventsToService<TMeta>({
   isItemStale: (curr: unknown, next: unknown) => boolean
   processedEvents: ProcessedCacheEvent[]
 }): void {
-  for (const queued of events) {
-    const id = getId(queued.item)
-    if (id === undefined) continue
-    const itemId = entityKey(id)
-    const previousItem = service.entities.get(itemId) ?? null
-    let event = queued
-    if (
-      event.mode === 'server' &&
-      previousItem &&
-      event.type !== 'removed' &&
-      isItemStale(previousItem, event.item)
-    ) {
-      // An older created still tells queries the row exists; they get the newer
-      // cached copy, since the row may have reached the cache without joining them.
-      if (event.type !== 'created') continue
-      event = { ...event, item: previousItem, membershipOnly: true }
-    }
-    if (event.mode === 'server' && event.source === 'fetch' && sameValue(previousItem, event.item))
-      continue
-
-    if (event.type === 'removed') service.entities.delete(itemId)
-    else service.entities.set(itemId, event.item)
-    processedEvents.push({ ...event, serviceName, previousItem, itemId })
-  }
+  replicaOf(service).applyEvents({ serviceName, events, getId, isItemStale, processedEvents })
 }
 
 /**
  * Diff a complete-set fetch (unfiltered allPages — the service's authoritative row
- * set) against the pre-fetch entity cache, expressing the changes as synthetic
- * realtime events. Rows absent from the new set are deleted from the entity cache
- * here (the fetch already upserted the present ones); creations and updates are
- * reported by comparing cached references against the snapshot.
+ * set) against the pre-fetch confirmed entity store, expressing the changes as
+ * synthetic realtime events. Rows absent from the new set are deleted from
+ * confirmed storage here (the fetch already upserted the present ones); creations
+ * and updates are reported by comparing confirmed references against the snapshot.
  */
 export function diffCompleteSet<TMeta>({
   service,
@@ -213,11 +190,12 @@ export function diffCompleteSet<TMeta>({
   /** Items changed by events during the fetch; those events already own their diff. */
   ignoredItemIds?: ReadonlySet<EntityKey>
 }): ProcessedCacheEvent[] {
+  const replica = replicaOf(service)
   const events: ProcessedCacheEvent[] = []
   for (const [itemId, previousItem] of previousEntities) {
     if (ignoredItemIds?.has(itemId)) continue
     if (!nextItemIds.has(itemId)) {
-      service.entities.delete(itemId)
+      replica.deleteSynced(itemId)
       events.push({
         mode: 'server',
         serviceName,
@@ -231,7 +209,8 @@ export function diffCompleteSet<TMeta>({
   }
   for (const itemId of nextItemIds) {
     if (ignoredItemIds?.has(itemId)) continue
-    const item = service.entities.get(itemId)!
+    const item = replica.getSynced(itemId)
+    if (item === undefined) continue
     const previousItem = previousEntities.get(itemId)
     if (!previousItem) {
       events.push({

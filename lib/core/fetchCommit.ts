@@ -1,5 +1,6 @@
 import { servedPageCap } from '../adapters/queryPage.js'
 import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
+import { replicaOf } from './entityReplica.js'
 import { rebaseResponseData, type FetchRebasePlan } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
 import { commitQuery } from './queryRows.js'
@@ -57,7 +58,6 @@ export function buildFetchCommit<TMeta>({
   isItemStale,
   meta,
   fetchedAt,
-  syncedAt,
   cause,
 }: EntityAccess & {
   service: ServiceState<TMeta>
@@ -68,8 +68,6 @@ export function buildFetchCommit<TMeta>({
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
   fetchedAt: number
-  /** The `syncSeq` the answer is current as of; see `ServiceState.syncSeq`. */
-  syncedAt: number | undefined
   cause?: TraceCause
 }): FetchCommitPlan<TMeta> {
   const policy = queryPolicy(query.maintenance)
@@ -81,10 +79,10 @@ export function buildFetchCommit<TMeta>({
   const overlayReplayEvents = source === 'cache' ? [] : queryMutationEvents
   const latestEventById = new Map(rebasePlan.latestEventById)
   for (const event of overlayReplayEvents) latestEventById.set(event.itemId, event)
+  // Only journaled server events skip writing to `syncedEntities`. Pending
+  // optimistic mutations live in `optimisticOverlay` and never block confirmed
+  // server rows from updating `syncedEntities`.
   const ignoredItemIds = new Set(rebasePlan.itemIds)
-  // Every pending mutation protects its canonical entity from a fetch overwrite,
-  // including snapshots, whose returned rows deliberately ignore those mutations.
-  for (const event of pendingMutationEvents) ignoredItemIds.add(event.itemId)
 
   // Observe the raw server page before concurrent events rebase its membership.
   // A later complete page can confirm the old bound is too small, but contains
@@ -120,16 +118,25 @@ export function buildFetchCommit<TMeta>({
       ),
   })
   const entityEvents: QueuedEvent[] = []
-  // Projections never replace complete canonical entities, even at the same revision.
+  // Confirmed server rows write directly to `syncedEntities` (projections never
+  // replace complete canonical entities). For non-snapshot responses, raw server
+  // items are written to `syncedEntities` so `optimisticOverlay` can rebase cleanly
+  // over fresh server values without being contaminated by optimistic fields.
+  const replica = replicaOf(service)
+  const rawServerItems = Array.isArray(result.data)
+    ? result.data
+    : result.data == null
+      ? []
+      : [result.data]
   if (source === 'server' && !query.maintenance.isProjection) {
-    for (const item of rebased.items) {
+    for (const item of rawServerItems) {
       const id = getId(item)
       if (id === undefined || ignoredItemIds.has(entityKey(id))) continue
       entityEvents.push({
         mode: 'server',
         source: 'fetch',
         serviceName: query.desc.serviceName,
-        type: service.entities.has(entityKey(id)) ? 'updated' : 'created',
+        type: replica.hasSynced(entityKey(id)) ? 'updated' : 'created',
         item,
         ...(cause === undefined ? {} : { cause }),
       })
@@ -139,13 +146,18 @@ export function buildFetchCommit<TMeta>({
   let completeSet: CompleteSetCommit | null = null
   if (source === 'server' && isCompleteSetQuery(query)) {
     const previousEntities = new Map<EntityKey, unknown>()
-    for (const itemId of query.rows.ids) {
-      const entity = service.entities.get(itemId)
-      if (entity !== undefined) previousEntities.set(itemId, entity)
+    for (const [itemId, entity] of replica.synced) {
+      if (query.rows.ids.includes(itemId) || replica.hasOverlay(itemId)) {
+        previousEntities.set(itemId, entity)
+      }
     }
-    const nextItemIds = new Set(rebased.itemIds)
-    // A stale complete response cannot delete a newly created row or resurrect a removal.
-    for (const [itemId, event] of latestEventById) {
+    const nextItemIds = new Set<EntityKey>()
+    for (const item of rawServerItems) {
+      const id = getId(item)
+      if (id !== undefined) nextItemIds.add(entityKey(id))
+    }
+    // A stale complete response cannot delete a newly created server row or resurrect a server removal.
+    for (const [itemId, event] of rebasePlan.latestEventById) {
       if (event.type === 'removed') nextItemIds.delete(itemId)
       else nextItemIds.add(itemId)
     }
@@ -165,7 +177,6 @@ export function buildFetchCommit<TMeta>({
       ...query,
       observedPageCap,
       fetchedAt,
-      syncedAt,
       state: {
         status: 'success',
         data: rebased.data,

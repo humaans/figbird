@@ -69,10 +69,18 @@ interface CacheEventBase {
   membershipOnly?: true
 }
 
+export type OptimisticOverlayEntry = { kind: 'upsert'; item: unknown } | { kind: 'delete' }
+
 /** Internal entity changes waiting at the store's atomic event boundary. */
 export type QueuedEvent =
   | (CacheEventBase & { mode: 'server'; source: 'realtime' | 'mutation' | 'fetch' })
-  | (CacheEventBase & { mode: 'optimistic'; mutationLaneKey: string })
+  | (CacheEventBase & {
+      mode: 'optimistic'
+      mutationLaneKey: string
+      hasOptimistic: boolean
+      /** Confirmed server update to commit to `syncedEntities` in the same atomic batch. */
+      syncedUpdate?: { type: EventType; item: unknown }
+    })
 
 /**
  * A realtime event after it has been applied to the entity cache. Carries the
@@ -180,12 +188,6 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
   readonly rows: QueryRows
   /** Epoch ms of the last successful fetch — the seed of staleness decisions. */
   fetchedAt?: number
-  /**
-   * The service's `syncSeq` as of which the rows are known current: read when the
-   * server fetch that wrote them started, or taken from the list they were read from.
-   * See `ServiceState.syncSeq`.
-   */
-  syncedAt?: number | undefined
 }
 
 /**
@@ -198,23 +200,6 @@ export interface ServiceState<TMeta = Record<string, unknown>> {
   itemQueryIndex: Map<EntityKey, Set<string>>
   /** IDs whose last query reference just dropped; drained into QueryStore's unreferenced LRU. */
   droppedEntityIds?: Set<EntityKey>
-  /**
-   * Counts the moments this service's cached rows may have stopped matching the
-   * server: a reconnect that may have missed events, `figbird.refetch(service)`, or a
-   * query being asked to reconcile. A fetch reads it when it starts, so its answer is
-   * known current as of that count (the fetch journal replays events that arrive
-   * meanwhile). Rows synced before a later count can't vouch for other reads.
-   */
-  syncSeq?: number
-  /** The `syncSeq` of the last moment the whole service may have missed changes. */
-  trustedFrom?: number
-  /**
-   * The `syncSeq` at which each query was last asked to reconcile. Its rows can't
-   * vouch for other reads until it is synced again as of that count.
-   */
-  requiredAt?: Map<string, number>
-  /** The list each query's rows were last read from, until the server answers it. */
-  derivedFrom?: Map<string, string>
   /**
    * Set when an unfiltered allPages fetch (a filterless `.all()`) succeeded: the
    * root query owns the complete row membership, realtime maintains it, and
