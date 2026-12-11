@@ -18,7 +18,7 @@ import {
   type FeathersParams,
 } from '../lib/index.js'
 import { dom, it } from './dom.js'
-import { createTestApp, mockFeathers, waitFor } from './helpers.js'
+import { createTestApp, mockFeathers } from './helpers.js'
 
 interface Person {
   id: number
@@ -65,31 +65,6 @@ const services = () => ({
       1: { id: 1, personId: 1, title: 'Engineer', effectiveDate: '2020-01-01', endDate: null },
     },
   },
-})
-
-test('a relation filtered by a custom operator is answered from a list with the same filter', async t => {
-  const { figbird, feathers } = createTestApp(schema, services(), {
-    operators,
-    queryAwareFind: true,
-  })
-  const jobRoles = feathers.service('jobRoles')
-  const asOf = '2026-07-06'
-  const unsubList = figbird
-    .query(figbird.q.jobRoles.where({ $asOf: asOf }).all())
-    .subscribe(() => {})
-  await waitFor(() => jobRoles.counts.find === 1, 'the job role list')
-  await new Promise(resolve => setTimeout(resolve, 0))
-
-  const detail = figbird.query(
-    figbird.q.people.get(1).related('currentRole', role => role.where({ $asOf: asOf })),
-  )
-  const unsub = detail.subscribe(() => {})
-  await waitFor(() => detail.getSnapshot().status === 'success', 'the person')
-  t.like(detail.getSnapshot().data, { name: 'Ada', currentRole: { title: 'Engineer' } })
-  t.is(jobRoles.counts.find, 1, 'the leaf adds conditions to the list, so the list answers it')
-
-  unsub()
-  unsubList()
 })
 
 test('classification: a registered operator keeps the query realtime-mergeable', t => {
@@ -415,51 +390,6 @@ it('an unsupported service reconciles from the server instead of merging', async
   )
 
   unsub()
-  unmount()
-})
-
-it('materialized services evaluate scoped operators with their canonical path', async t => {
-  const contexts: string[] = []
-  const { App, figbird, feathers } = createTestApp(scopedSchema, scopedServices(), {
-    operators: serviceScopedOperators(contexts),
-  })
-  const { render, flush, unmount } = dom()
-  render(<App />)
-
-  const all = figbird.query(figbird.q.jobRoles.all())
-  const unsubAll = all.subscribe(() => {})
-  await all.suspensePromise()
-  await flush()
-
-  const roles = feathers.service('api/job-roles')
-  const findsAfterMaterialize = roles.counts.find
-  const current = figbird.query(figbird.q.jobRoles.where({ $asOf: 'current' }).orderBy('id'))
-  const unsubCurrent = current.subscribe(() => {})
-  await current.suspensePromise()
-  await flush()
-
-  t.is(roles.counts.find, findsAfterMaterialize)
-  t.deepEqual(
-    (current.getSnapshot().data as ScopedItem[]).map(item => item.id),
-    [1],
-  )
-  t.true(contexts.length > 0)
-  t.true(contexts.every(serviceName => serviceName === 'api/job-roles'))
-
-  const compiledMatchers = contexts.length
-  current.refetch()
-  await flush()
-  current.refetch()
-  await flush()
-  t.is(contexts.length, compiledMatchers, 'local refetches reuse the compiled scoped matcher')
-  t.is(roles.counts.find, findsAfterMaterialize)
-  t.deepEqual(
-    (current.getSnapshot().data as ScopedItem[]).map(item => item.id),
-    [1],
-  )
-
-  unsubCurrent()
-  unsubAll()
   unmount()
 })
 

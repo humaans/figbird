@@ -15,8 +15,6 @@ type Decision = 'inactive' | 'deferred-hidden' | 'fetch-now' | 'coalesced'
 
 export type ReconcilePreparation =
   | { kind: 'local'; changed: boolean }
-  /** Another query's request now out will answer it; the host requests it again then. */
-  | { kind: 'wait' }
   | { kind: 'missing' | 'inactive' | 'hidden' | 'network' }
 
 interface SchedulerHost {
@@ -34,7 +32,7 @@ interface SchedulerHost {
 /**
  * Owns outstanding reconciliations and cooldowns; the store owns how queries resolve.
  * It only schedules. Whoever learns that a query's rows may have stopped matching the
- * server records that with the coverage ledger when it happens, so a reconcile sent
+ * server records that with the sync ledger when it happens, so a reconcile sent
  * later, after a cooldown or a hidden tab, is still dated to its cause.
  */
 export class ReconcileScheduler {
@@ -88,13 +86,7 @@ export class ReconcileScheduler {
       return
     }
     const disposition = prepared.kind
-    if (disposition === 'wait') {
-      this.#set(queryId, {
-        lastAt: entry?.lastAt,
-        request: { kind: 'pending', force, causes: merged },
-      })
-      this.#host.decision(queryId, 'coalesced', merged)
-    } else if (disposition === 'inactive' || disposition === 'hidden') {
+    if (disposition === 'inactive' || disposition === 'hidden') {
       this.#set(queryId, {
         lastAt: entry?.lastAt,
         request: {

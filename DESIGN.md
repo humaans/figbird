@@ -125,12 +125,17 @@ Query result membership must be first-class. Relation assembly must use the rele
 query result, not the whole entity cache, otherwise broader cached data can leak into refined
 relations.
 
-A query result may still start from the entity cache when the cache provably holds its answer: a
-get whose row is cached, a find that narrows a complete `.all()` (see below), and an `.all()`
-find pinned to ids that are all cached (the shape of a `one` relation's leaf). The seed is that
-query's own result, as fresh as the queries that loaded its rows, and `staleTime` decides whether
-it is revalidated. A find that asks which rows match, such as a `many` relation's leaf, is
-never answered from an incomplete cache.
+Every query owns its own server answer. A response updates the values of rows other queries
+already show, but it never adds a row to another query's list, and no list answers another
+query: a find that narrows a loaded list, or asks for a page of it, is its own query and fetches
+from the server.
+
+A query result may still start from the entity cache when it names its rows by id: a get whose
+row some query already loaded, an `.all()` find pinned to ids that are all cached (the shape of
+a `one` relation's leaf), and a get of a row the client has just created optimistically. The
+seed is that query's own result, as fresh as the queries that loaded its rows, and `staleTime`
+decides whether it is revalidated. A find that asks which rows match, such as a `many`
+relation's leaf, is never answered from the cache.
 
 Realtime events are hints, not a complete correctness mechanism. An event can patch an entity,
 invalidate a query, trigger a window refill, or cause missing relation leaves to be fetched. If
@@ -347,15 +352,23 @@ Unordered complete sets are the easiest to maintain.
 
 Ordered complete sets can be maintained locally if sort fields are present and deterministic.
 
-Ordered limited windows are maintained locally for the provable subset of event effects and
-require server reconciliation for the rest. The visible rows are a contiguous run of the server
-result, so an event item whose sort position relative to the run's boundaries is known can be
-merged: in-place patches, underfilled windows (the complete result set), inserts that sort
-strictly inside the run (evicting the overflow row), and membership changes provably beyond the
-window (total-only). What the client cannot know — whether an uncached row slides into a full
-window after a removal, anything that shifts the page start of a skipped window, boundary ties —
-reconciles by refetch. Sort position is judged by `$sort`, falling back to the configured
-`defaultSort` (the backend's implicit order — a correctness contract like custom operators).
+Ordered limited windows (pages) are maintained locally only for what the page itself proves, and
+ask the server about the rest (`lib/core/windowDecision.ts`):
+
+- A first page that is not full holds the whole set, so it is maintained like an `.all()` list:
+  rows join, leave and re-sort locally.
+- On any page, a patch to a shown row that keeps it matching and in the same sort position
+  updates in place.
+- On a full first page, a row that sorts inside the page is placed and the last row dropped,
+  provided the client knows whether the total already counts it: the row is new to the set, a
+  cached earlier copy says it was in the set, or the query has no filter. One that sorts after
+  the page only bumps the total. A `$limit: 0` count query just counts.
+- Everything else refetches the page: a shown row removed, filtered out or re-sorted on a full
+  page, a removal of a matching row that is not shown, anything on a `$skip > 0` page other than
+  the in-place update, a tie with the last row, and a row whose earlier membership is unknown.
+
+Sort position is judged by `$sort`, falling back to the configured `defaultSort` (the backend's
+implicit order — a correctness contract like custom operators).
 
 A find without `$limit` is a window too when the server cut it to its default page size: the
 response reports a `total` reaching past the rows it served. The served limit then bounds the
@@ -379,7 +392,8 @@ Examples:
 - Entity patched and no longer matches local-exact query: remove it.
 - Entity created and matches local-exact query: insert it.
 - Entity affects server-window query with a provable window effect: merge it locally (in-place
-  patch, sorted insert with eviction, underfilled-window insert/remove, total-only adjustment).
+  patch, insert into a full first page with eviction, any change to a first page that is not
+  full, total-only adjustment).
 - Entity affects server-window query unprovably: mark the window dirty and refetch/refill.
 - Foreign key changes: remove from old relation result and add/refetch the new relation result.
 - Missing relation leaf is needed for the expressed query shape: fetch it.
@@ -895,30 +909,22 @@ we double-check).
   realtime for the whole tree, moved only by `refetch()`. Part of identity — frozen and live
   reads of the same filters must not share an entry. `explain()` reports `realtime: 'manual'`.
 - **`.all()`** (builder verb) — exhaustive fetch: drain every page of every matching row, so
-  the server's default page cap never truncates the result. Filtered, it yields a complete
-  slice — complete for its own filter, maintained by local realtime merges (an event either
-  matches the filter or doesn't); it does not materialize the service. While it is current (see
-  "When a list vouches" below), the slice answers locally a get of any row it holds, and any
-  matcher-decidable find whose filter keeps every condition of the slice's
-  filter, or narrows a plain value or bare `$in` list to a subset of its values, and may add
-  more (`{ status: 'a', teamId }` from `{ status: { $in: ['a', 'b'] } }`, or a relation leaf
-  that adds `personId: { $in }` to `{ $asOf }`). Other operators must match exactly. A slice
-  that refetches recomputes the finds it answers. Unfiltered, on success the service is
-  fully materialized: matcher-decidable finds — including sorted/limited windows — are
-  answered locally (a window needs a sort to know its rows; an unsorted `.all()` keeps the
-  order of the rows it is read from) by a small local executor (matcher filter + `$sort`
-  comparator + slice), realtime events maintain the set (windowed subsets recompute locally, no network),
-  and the materialization root reconciles on reconnect even with no subscribers. Refuses
-  `.limit()`/`.skip()` at the verb level (windowing contradicts "all"; `.orderBy()` is fine —
-  order doesn't affect completeness); server-only predicates still go to the server. The
-  unfiltered form is the one deliberate step toward a local database, scoped to services the
-  author explicitly opted in.
+  the server's default page cap never truncates the result. The list is complete for its own
+  filter, so realtime events maintain it locally (joins, removals, re-sorts, filter-outs)
+  whenever the client can evaluate the filter and sort, custom operators included. It answers
+  no other query: a narrower find, or a page of the same rows, is its own query and fetches
+  from the server. A list the server contradicts (it returns a row the filter rejects) becomes
+  server-decided and refetches on events. An unfiltered `.all()` response is the complete set,
+  so rows missing from it are removed from the cache. Like any query it refetches on reconnect
+  only while something holds it. Refuses `.limit()`/`.skip()` at the verb level (windowing
+  contradicts "all"; `.orderBy()` is fine — order doesn't affect completeness); server-only
+  predicates still go to the server.
 
 The recipe table:
 
 | Data                                          | Recipe                                         |
 | --------------------------------------------- | ---------------------------------------------- |
-| Reference data (locations, currencies, roles) | unfiltered `.all()` at the shell — reads free  |
+| Reference data (locations, currencies, roles) | unfiltered `.all()` at the shell — merge-kept  |
 | Complete filtered sets ("no page cap" reads)  | `.where(...).all()` — exhaustive, merge-kept   |
 | Ordinary live data                            | default: swr + classification                  |
 | Expensive-but-tolerant data                   | `staleTime` — bounded revalidation, still live |
@@ -1512,8 +1518,8 @@ Two structural facts keep the steady state quiet:
 - Reconciliation is event-driven, never polled. When nothing changes on the backend, there is
   zero background traffic.
 - The refetch multiplier is the number of _subscribed server-window queries_, not the number of
-  queries. Most of a typical screen — reference data, small local-exact sets, `.all()`-materialized
-  services, embed-backed relations — merges realtime events locally and never refetches. Features
+  queries. Most of a typical screen — reference data, small local-exact sets, `.all()` lists,
+  embed-backed relations — merges realtime events locally and never refetches. Features
   that convert queries into the local-exact class (`.all()`, embed) attack the multiplier directly.
 
 The remaining risk is **burst amplification**: a bulk import or workflow fan-out emits hundreds of
@@ -1845,9 +1851,9 @@ server. Builder-wise it is a new `kind` alongside `paginate`/`all` (the type-sta
 machinery already forbids nonsense chains like `.count().related(...)`). Realtime: a
 count cannot generally be maintained locally (an event says membership changed, not by
 how much the total moved), so the honest baseline classifies counts as refetch-on-event
-riding the reconcile cooldown. The one refinement worth considering later: a local-exact
-filter over a materialized service _can_ maintain its count exactly — same rule the
-membership classification already encodes.
+riding the reconcile cooldown. The page rules already cover part of it: a `$limit: 0` page
+counts a row it knows is new to the set, and refetches on a removal or when it can't tell
+whether the total already counted the row.
 
 Status: **planned** — concrete, additive, no open questions beyond result-shape naming.
 
@@ -1914,41 +1920,29 @@ Apps do not mount a component or expose an enable/disable preference API.
 Status: **implemented** — shared panel, Chrome Manifest V3 package, and Firefox Manifest
 V2 package, with repository builds for unpacked QA and store-ready zip archives.
 
-## When a list vouches
+## When a query is current
 
-A locally maintained `.all()` answers other reads only while its rows are known current. Each
-service counts the moments its cached rows may have stopped matching the server (`syncSeq`):
+Each query owns its own server answer, and a small ledger (`lib/core/syncLedger.ts`) records
+whether that answer is still the server's latest word. Each service counts the moments its
+cached rows may have stopped matching the server:
 
 - `trustedFrom`: a reconnect that may have missed events, or `figbird.refetch(service)`. Rows
   no query holds leave the cache then, since nothing would refetch them.
 - `requiredAt` per query: the query was asked to reconcile, for any reason (an event it could
-  not apply, a failed refetch, a row another list's refetch dropped while this query held it).
+  not apply, a failed refetch).
 
 A server answer is current as of the count read when its request was sent (the fetch journal
-replays events that arrive meanwhile); an answer read from a list is current as of that list.
-A list vouches when it settled with no error and is current as of both its service's
-`trustedFrom` and its own `requiredAt`. There is no other rule: a list revalidating for
-`staleTime` keeps vouching, and one refetching because it may be stale does not until an answer
-requested after that moment lands.
+replays events that arrive meanwhile). A query is synced when its last answer is not older than
+its service's `trustedFrom` or its own `requiredAt`. A response older than the answer a query
+already holds is discarded.
 
-A read whose answer a list now refetching will vouch for waits for that list rather than
-asking the server too, so reconnecting or calling `figbird.refetch(service)` costs one request
-per list, as before. That covers reconciles, a read mounted meanwhile (it starts from the list's
-current rows, unvouched, as it would from a list revalidating), and a second subscriber. A list
-on its first load is not waited for. A queued follow-up counts as refetching. When the list
-lands, fails an attempt, is discarded, or goes away, the waiting reads plan again: answered
-locally, or from the server. A get already showing its row was removed, which the trusted
-materialized root confirms, is settled without a request.
+On a reconnect or `figbird.refetch(service)` each active query refetches itself. No read waits
+on another query's request, and a query nobody holds is not refetched in the background.
 
-Reconciles requested together are owed before any is planned, so none is answered from a list
-that is about to be asked again, and lists are planned first. A refetched list's journaled
-events are replayed before the reads derived from it recompute.
+The ledger is read in one more place. A get, or a find pinned to ids, that starts from cached
+rows takes its `fetchedAt` from the settled, synced queries that hold those rows. When none
+does, it shows the cached rows and refetches at once.
 
-A row a refetched list drops is missing from its response, so the other queries holding it are
-asked to reconcile (and stop vouching until answered); a dropped row nothing else holds leaves
-the cache.
-
-A list's filter must mean what it says. A server that fills in a condition when a query leaves
-it out (people's `status` defaulting to active, say) returns fewer rows than the filter admits,
-and a read adding that condition would be answered from them wrongly. Send such a condition
-explicitly on every query of that service, or mark the service's reads `.server()`.
+When a list's refetch drops a row (it changed with no event), the row leaves that list only.
+Other queries holding it are not asked again: each relies on its own refetch. A dropped row
+nothing else holds leaves the cache.

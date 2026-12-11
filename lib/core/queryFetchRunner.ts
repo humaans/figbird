@@ -56,8 +56,6 @@ export interface FetchExecution {
   followup?: FetchContext
   /** Token of the dispatch currently running (fetch or retry backoff), if any. */
   inFlight?: symbol
-  /** The service's `syncSeq` read when the request now out was sent. */
-  attemptSyncedAt?: number
 }
 
 type FetchAttemptOutcome =
@@ -101,13 +99,11 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   /** Someone still uses the query; an `unbounded` (`retry: Infinity`) chain asks for one still in use. */
   hasRetryOwner(queryId: string, unbounded: boolean): boolean
   causeContext(kind: TraceCause['kind']): { causes?: TraceCause[] }
-  readLocal(query: Query<unknown, TMeta, unknown>, reason: FetchReason): LocalAnswer<TMeta> | null
-  /** The service's coverage `seq` now: a server answer requested now is current as of it. */
+  readLocal(query: Query<unknown, TMeta, unknown>): LocalAnswer<TMeta> | null
+  /** The service's sync count now: a server answer requested now is current as of it. */
   syncSeq(serviceName: string): number
   /** Stamp a request being sent, to order its rows against other confirmations. */
   stampRequest(serviceName: string): number
-  /** Record that a server attempt started for `queryId` at `startedAt`. */
-  beginInFlight(serviceName: string, queryId: string, startedAt: number): void
   markFetching(queryId: string): void
   commitResponse(input: {
     queryId: string
@@ -115,15 +111,11 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
     source: 'cache' | 'server'
     syncedAt: number | undefined
     sentAt: number | undefined
-    localSliceKey?: string | undefined
-    localFetchedAt?: number | undefined
     journalEvents: readonly ProcessedCacheEvent[]
     cause?: TraceCause
   }): void
   discardResponse(queryId: string): void
   markFailed(queryId: string, error: Error): void
-  /** An attempt failed and will be retried after a backoff. */
-  attemptFailed(queryId: string): void
   afterFetchAttempt(serviceName: string): void
 }
 
@@ -217,8 +209,6 @@ export class QueryFetchRunner<
           return
         }
 
-        // Reads waiting for this answer stop waiting while it backs off.
-        this.#host.attemptFailed(queryId)
         retryAttempt++
         const configuredDelay = query.config.retryDelay ?? this.#retryDelay
         const delay = computeRetryDelay(configuredDelay, retryAttempt, outcome.error)
@@ -284,25 +274,17 @@ export class QueryFetchRunner<
     })
 
     try {
-      const local = this.#host.readLocal(query, context.reason)
-      const syncedAt = this.#host.syncSeq(trace.serviceName)
+      const local = this.#host.readLocal(query)
+      const syncedAt = local ? undefined : this.#host.syncSeq(trace.serviceName)
       const sentAt = local ? undefined : this.#host.stampRequest(trace.serviceName)
-      if (!local) {
-        execution.attemptSyncedAt = syncedAt
-        this.#host.beginInFlight(trace.serviceName, queryId, syncedAt)
-      }
       const answered = await (local?.response ?? this.#fetch(queryId))
-      // Settled: whatever commits next must not count the request as still out.
-      delete execution.attemptSyncedAt
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt
       const current = this.#host.getQuery(queryId)
-      // A local answer is read again at commit: the slice it came from may have
-      // changed or stopped vouching meanwhile. The re-read already reflects all
-      // events and optimistic overlays in the live cache, so it skips journal replay
-      // rather than double-applying them to meta.total.
-      const refreshedLocal =
-        local && current ? this.#host.readLocal(current, context.reason) : undefined
+      // A local answer is read again at commit: the pending create it came from may
+      // have settled or failed meanwhile. The re-read already reflects every event
+      // and pending write, so it skips journal replay.
+      const refreshedLocal = local && current ? this.#host.readLocal(current) : undefined
       if (current && this.#host.getExecution(queryId) === execution) {
         const journal = local
           ? { overflowed: false, events: [] }
@@ -315,10 +297,8 @@ export class QueryFetchRunner<
             queryId,
             result: refreshedLocal?.response ?? answered,
             source: local ? 'cache' : 'server',
-            syncedAt: refreshedLocal ? refreshedLocal.syncedAt : syncedAt,
+            syncedAt,
             sentAt,
-            localSliceKey: refreshedLocal?.sliceKey,
-            localFetchedAt: refreshedLocal?.fetchedAt,
             journalEvents: journal.events,
             ...(cacheCause === undefined ? {} : { cause: cacheCause }),
           })
@@ -348,7 +328,6 @@ export class QueryFetchRunner<
       })
       return { kind: 'completed' }
     } catch (err) {
-      delete execution.attemptSyncedAt
       const error = normalizeError(err)
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt

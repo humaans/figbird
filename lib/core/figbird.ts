@@ -1237,7 +1237,6 @@ export class Figbird<
   inspectCache(): InspectedCacheService[] {
     return [...this.queryStore.getState()].map(([serviceName, service]) => ({
       serviceName,
-      ...(service.materialized ? { materialized: service.materialized } : {}),
       entities: [...service.entities].map(([id, value]) => ({
         id,
         value,
@@ -1325,6 +1324,5 @@ export interface InspectedCacheEntity {
 
 export interface InspectedCacheService {
   serviceName: string
-  materialized?: { queryId: string; fetchedAt: number }
   entities: InspectedCacheEntity[]
 }

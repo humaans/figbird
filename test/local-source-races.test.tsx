@@ -208,7 +208,7 @@ test('optimistic patch out of a filtered list and its rollback reach derived rea
   const patch = figbird.m.people.patch(3, { status: 'archived' })
   await flushTasks()
   t.deepEqual(data(team), [])
-  t.like(data(page), [{ id: 1 }])
+  // The page shows part of the list: it asks the server, which has not changed yet.
   t.like(data(detail), { status: 'archived' })
   // A get mounted during the optimistic state.
   const during = figbird.query(q.people.get(3))
@@ -254,61 +254,6 @@ test('optimistic patch out of a filtered list and its rollback reach derived rea
   t.deepEqual(data(detail), alan)
 })
 
-test('a list is trusted again after a suspect row returns to it by a realtime event', async t => {
-  const { figbird, feathers } = createTestApp(
-    schema,
-    { people: { data: { 1: ada, 2: grace, 3: alan } } },
-    { queryAwareFind: true },
-  )
-  const people = feathers.service('people')
-  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-  // A snapshot holds Alan too; it never refetches.
-  await load(t, figbird.query(q.people.where({ teamId: 2 }).all().snapshot()))
-
-  people.data[3] = { ...alan, status: 'archived' }
-  active.refetch()
-  await waitFor(() => !active.getSnapshot().isFetching, 'refetch')
-  await flushTasks()
-  // Alan is activated again, with an event.
-  await people.patch(3, { status: 'active' })
-  await waitFor(
-    () => ((active.getSnapshot() as { data?: Person[] }).data ?? []).length === 2,
-    'the event',
-  )
-  const gets = people.counts.get
-  const detail = figbird.query(q.people.get(1))
-  t.teardown(detail.subscribe(() => {}, { staleTime: 0 }))
-  await new Promise(resolve => setTimeout(resolve, 30))
-  t.is(people.counts.get, gets, 'get(1) of a row the list holds needs no request')
-})
-
-test('with no snapshot holding the row, a list is trusted again after a suspect row returns to it by a realtime event', async t => {
-  const { figbird, feathers } = createTestApp(
-    schema,
-    { people: { data: { 1: ada, 2: grace, 3: alan } } },
-    { queryAwareFind: true },
-  )
-  const people = feathers.service('people')
-  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-  // A snapshot holds Alan too; it never refetches.
-
-  people.data[3] = { ...alan, status: 'archived' }
-  active.refetch()
-  await waitFor(() => !active.getSnapshot().isFetching, 'refetch')
-  await flushTasks()
-  // Alan is activated again, with an event.
-  await people.patch(3, { status: 'active' })
-  await waitFor(
-    () => ((active.getSnapshot() as { data?: Person[] }).data ?? []).length === 2,
-    'the event',
-  )
-  const gets = people.counts.get
-  const detail = figbird.query(q.people.get(1))
-  t.teardown(detail.subscribe(() => {}, { staleTime: 0 }))
-  await new Promise(resolve => setTimeout(resolve, 30))
-  t.is(people.counts.get, gets, 'get(1) of a row the list holds needs no request')
-})
-
 test('an unsorted .all() keeps one order across a reconnect and an event', async t => {
   const { figbird, io, people } = reconnectApp(t)
   // Created first, so it reconciles before the list after a reconnect.
@@ -330,22 +275,6 @@ test('an unsorted .all() keeps one order across a reconnect and an event', async
   await new Promise(resolve => setTimeout(resolve, 30))
   orders.push(order())
   for (const o of orders) t.deepEqual(o, orders[0])
-})
-
-test('query.refetch() of a get a filtered list holds makes no request', async t => {
-  const { figbird, feathers } = createTestApp(
-    schema,
-    { people: { data: { 1: ada, 2: grace, 3: alan } } },
-    { queryAwareFind: true },
-  )
-  const people = feathers.service('people')
-  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-  const detail = await load(t, figbird.query(q.people.get(3)))
-  people.data[3] = { ...alan, name: 'Alan T.' }
-  detail.refetch()
-  await new Promise(resolve => setTimeout(resolve, 40))
-  t.is(people.counts.get, 0)
-  t.like(detail.getSnapshot().data, { name: 'Alan' })
 })
 
 test('a narrower find is revalidated when the unfiltered root fails its reconnect refetch', async t => {

@@ -606,7 +606,7 @@ test('mutation lanes: a failed optimistic transaction keeps realtime events that
   t.is(note(2), undefined)
 })
 
-test('mutation lanes: optimistic remove does not double-decrement off-page window total or double-reconcile', async t => {
+test('mutation lanes: optimistic remove of a row on a full page asks the server once', async t => {
   const rows: Record<number, MockItem> = {}
   for (let id = 1; id <= 15; id++) {
     rows[id] = { id, content: `note ${id}` }
@@ -638,24 +638,6 @@ test('mutation lanes: optimistic remove does not double-decrement off-page windo
   })
   await new Promise(resolve => setTimeout(resolve, 10))
   t.is(winRef.getSnapshot()?.meta.total, 15)
-
-  // Optimistic remove of off-page cached row 12 must decrement total exactly once (15 -> 14).
-  const removeOff = deferred<MockItem>()
-  const realRemove = notes.remove.bind(notes)
-  notes.remove = ((id: number) => {
-    if (id === 12) return removeOff.promise
-    return realRemove(id)
-  }) as never
-  const offPromise = figbird.m.notes.remove(12)
-  t.is(winRef.getSnapshot()?.meta.total, 14, 'optimistic projection decrements total once')
-  removeOff.resolve({ id: 12, content: 'note 12' })
-  await offPromise
-  await new Promise(resolve => setTimeout(resolve, 10))
-  t.is(
-    winRef.getSnapshot()?.meta.total,
-    14,
-    'server ack must not decrement off-page window total a second time',
-  )
 
   // Optimistic remove of visible row 1 on the full window must trigger exactly one reconciliation.
   const findsBefore = notes.counts.find

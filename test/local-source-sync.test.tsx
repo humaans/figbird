@@ -29,8 +29,6 @@ async function load<R extends Readable>(t: { teardown(fn: () => void): void }, r
 }
 const rows = (ref: Readable) => (ref.getSnapshot().data ?? []) as Person[]
 const ids = (ref: Readable) => rows(ref).map(person => person.id)
-const settled = (...refs: Readable[]) =>
-  waitFor(() => refs.every(ref => !ref.getSnapshot().isFetching), 'the reads to settle')
 
 function app(
   t: { teardown(fn: () => void): void },
@@ -52,63 +50,6 @@ function app(
   t.teardown(() => figbird.dispose())
   return { figbird, io, people: feathers.service('people') }
 }
-
-test('reads answered from the root wait for its reconnect refetch: one request in all', async t => {
-  const { figbird, io, people } = app(t)
-  const root = await load(t, figbird.query(q.people.all()))
-  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).orderBy('id')))
-  const team = await load(t, figbird.query(q.people.where({ teamId: 1 }).orderBy('id').all()))
-  const detail = await load(t, figbird.query(q.people.get(3)))
-  const counts = { find: people.counts.find, get: people.counts.get }
-  t.deepEqual(counts, { find: 1, get: 0 })
-
-  // Missed while disconnected.
-  people.data[3] = { ...alan, name: 'Alan T.', teamId: 1 }
-  io.emit('reconnect')
-  await waitFor(() => (detail.getSnapshot().data as Person).name === 'Alan T.', 'the get')
-  await settled(root, active, team, detail)
-  t.deepEqual(ids(active), [1, 3])
-  t.deepEqual(ids(team), [1, 2, 3])
-  t.deepEqual({ find: people.counts.find, get: people.counts.get }, { find: 2, get: 0 })
-})
-
-test('figbird.refetch(service) asks the server once when the root answers every read', async t => {
-  const { figbird, people } = app(t)
-  const root = await load(t, figbird.query(q.people.all()))
-  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).orderBy('id')))
-  const team = await load(t, figbird.query(q.people.where({ teamId: 1 }).orderBy('id').all()))
-  const detail = await load(t, figbird.query(q.people.get(3)))
-  t.deepEqual({ find: people.counts.find, get: people.counts.get }, { find: 1, get: 0 })
-
-  // Written out of band, with no event.
-  people.data[3] = { ...alan, name: 'Alan T.', teamId: 1 }
-  figbird.refetch('people')
-  await waitFor(() => (detail.getSnapshot().data as Person).name === 'Alan T.', 'the get')
-  await settled(root, active, team, detail)
-  t.deepEqual(ids(team), [1, 2, 3])
-  t.deepEqual({ find: people.counts.find, get: people.counts.get }, { find: 2, get: 0 })
-})
-
-test('a row a list drops is asked again only by the queries that hold it', async t => {
-  const { figbird, people } = app(t)
-  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-  await load(t, figbird.query(q.people.where({ status: 'archived' }).all()))
-  const alanRef = await load(t, figbird.query(q.people.get(3)))
-  await load(t, figbird.query(q.people.get(1)))
-  const counts = { find: people.counts.find, get: people.counts.get }
-
-  // Changed with no event; the list's own refetch drops the row.
-  people.data[3] = { ...alan, status: 'archived' }
-  ;(active as unknown as { refetch(): void }).refetch()
-  await waitFor(() => (alanRef.getSnapshot().data as Person).status === 'archived', 'the get')
-  await settled(active, alanRef)
-  t.deepEqual(ids(active), [1])
-  t.deepEqual(
-    { find: people.counts.find - counts.find, get: people.counts.get - counts.get },
-    { find: 1, get: 1 },
-    'the list refetched, and only the get of the dropped row asked again',
-  )
-})
 
 test('a filtered list reconciled from the unmounted root follows a reconnect when the root is collected mid-refetch', async t => {
   const { figbird, io, people } = app(
@@ -170,54 +111,6 @@ test('reads mounted after the root fails its reconnect refetch follow the server
   t.deepEqual(names(active), ['Ada', 'Grace'], 'the list follows the server')
   t.deepEqual(names(team), ['Ada', 'Grace'], 'a narrower find follows the server')
   t.is((detail.getSnapshot().data as Person).name, 'Alan T.', 'a get follows the server')
-})
-
-test('a narrower list is not overwritten by an older response of the list it narrows', async t => {
-  const { figbird, io, people } = app(t, {
-    1: { id: 1, name: 'a', status: 'active' },
-    2: { id: 2, name: 'b', status: 'archived' },
-  })
-  const find = people.find.bind(people)
-  let holdWide: Array<() => void> | null = null
-  let failWide = false
-  people.find = async (params: { query?: { status?: unknown } }) => {
-    const wide = typeof params?.query?.status === 'object'
-    if (wide && failWide) throw new Error('offline')
-    // The server computes the response now; the wide list's arrives late.
-    const result = await find(params as never)
-    if (wide && holdWide) await new Promise<void>(resolve => holdWide!.push(resolve))
-    return result
-  }
-  const wide = await load(
-    t,
-    figbird.query(q.people.where({ status: { $in: ['active', 'archived'] } }).all()),
-  )
-  const archived = await load(t, figbird.query(q.people.where({ status: 'archived' }).all()))
-  t.deepEqual(ids(archived), [2])
-
-  // Disconnected: an archived row is created with no event. The wide list's
-  // reconnect response is computed now and arrives late.
-  people.data[3] = { id: 3, name: 'c', status: 'archived', updatedAt: 1 }
-  holdWide = []
-  io.emit('reconnect')
-  await sleep(20)
-  t.deepEqual(ids(archived), [2], 'the narrower list waits for the wide list it narrows')
-
-  // Disconnected again: the row leaves both filters.
-  people.data[3] = { ...(people.data[3] as Person), status: 'invited', updatedAt: 2 }
-  io.emit('reconnect')
-  await sleep(20)
-  t.deepEqual(ids(archived), [2], 'the narrower list asked the server')
-
-  // The wide list's older response lands, then its follow-up fails.
-  failWide = true
-  const held = holdWide
-  holdWide = null
-  for (const release of held) release()
-  await sleep(40)
-  t.truthy(wide.getSnapshot().error, 'the wide list failed its follow-up')
-  t.false(archived.getSnapshot().isFetching)
-  t.deepEqual(ids(archived), [2], 'the narrower list shows what the server last told it')
 })
 
 test('an offset window follows a row that left its filter after the cached copy went stale over a reconnect', async t => {

@@ -4,8 +4,8 @@
  * The comments query is deliberately unwindowed, so figbird classifies it
  * local-exact: new comments, replies, and reactions (yours or a teammate's)
  * merge straight from the socket event, no refetch. Reactions nest
- * `.related('user')`, resolved from the materialized users cache with zero
- * extra roundtrips.
+ * `.related('user')`: a lookup by id, seeded from the user rows already in the
+ * cache, so it renders without waiting on a request.
  */
 
 import { useMemo, useState } from 'react'

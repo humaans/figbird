@@ -1,6 +1,6 @@
 /**
- * `$sort` ordering — figbird sorts rows itself for local finds against a
- * materialized service, window maintenance when merging realtime events, and the
+ * `$sort` ordering — figbird sorts rows itself for lists and pages it keeps current
+ * from realtime events, finds seeded from cached rows, and the
  * `figbird/testing` mock server. Every one of those paths builds its row
  * comparator here, from the instance's single value comparator (the `compare`
  * option on `new Figbird`, defaulting to `compareValues`). One comparator means
