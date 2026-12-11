@@ -75,3 +75,19 @@ test('a lone get, and a get with a query, are sent as gets', async t => {
   await waitFor(() => lone.getSnapshot().status === 'success', 'the lone get')
   t.deepEqual({ find: people.counts.find, get: people.counts.get }, { find: 0, get: 1 })
 })
+
+test('batchGets as a function chooses per service', async t => {
+  const data: Record<number, Person> = { 1: { id: 1, name: 'A' }, 2: { id: 2, name: 'B' } }
+  const feathers = mockFeathers({ people: { data } }, { queryAwareFind: true })
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers, { batchGets: name => name !== 'people' }),
+    retry: false,
+  })
+  t.teardown(() => figbird.dispose())
+  const refs = [1, 2].map(id => figbird.query(q.people.get(id)))
+  for (const ref of refs) t.teardown(ref.subscribe(() => {}))
+  await waitFor(() => refs.every(ref => ref.getSnapshot().status === 'success'), 'the gets')
+  const people = feathers.service('people')
+  t.deepEqual({ find: people.counts.find, get: people.counts.get }, { find: 0, get: 2 })
+})

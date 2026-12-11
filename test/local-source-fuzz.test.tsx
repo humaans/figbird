@@ -122,7 +122,7 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
     ;(feathers as unknown as { io: EventEmitter }).io = io
     const figbird = new Figbird({
       schema,
-      adapter: new FeathersAdapter(feathers),
+      adapter: new FeathersAdapter(feathers, { batchGets: true }),
       eventBatchInterval: 0,
       reconcileCooldown: 0,
       reconnectJitter: 0,

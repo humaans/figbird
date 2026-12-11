@@ -76,7 +76,7 @@ function createFuzzLifecycleEnv(gcTime: number) {
   const feathers: FeathersClient = {
     service: () => jobService as unknown as FeathersService,
   }
-  const adapter = new FeathersAdapter(feathers)
+  const adapter = new FeathersAdapter(feathers, { batchGets: true })
   adapter.call = (_serviceName, _method, args) => {
     const numId = Number(args[0] ?? 1)
     const callId = ++seq
@@ -355,6 +355,8 @@ test.serial(
             await flushTasks()
             const pendingBefore = env.pending.length
             t.true(fresh.retryColdStart(), `${kind} retryColdStart must arm and fire: ${ctx}`)
+            // A get leaves the adapter one microtask later, once its tick's batch closes.
+            await Promise.resolve()
             t.true(
               env.pending.length > pendingBefore,
               `${kind} retryColdStart must start a fetch: ${ctx}`,

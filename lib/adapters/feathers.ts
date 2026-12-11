@@ -511,10 +511,12 @@ export interface FeathersAdapterOptions {
   connectionEvents?: ConnectionEventsSubscriber
   /**
    * Send plain gets of one service that start in the same tick as one find by ids.
-   * Off by default: the server then answers them through its `find` hooks, so turn
-   * it on only when `find` and `get` return the same rows to the same caller.
+   * Off by default: the server answers them through `find`, which is only right for
+   * a service whose `find` returns the same rows as its `get` to the same caller.
+   * A function chooses per service, to leave out one that has no `find` or whose
+   * `get` does work of its own.
    */
-  batchGets?: boolean
+  batchGets?: boolean | ((serviceName: string) => boolean)
 }
 
 /**
@@ -537,7 +539,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   feathers: FeathersClient
   #idField: IdFieldType
   #idFieldNames: ReadonlySet<string>
-  #batchGets: boolean
+  #batchGets: (serviceName: string) => boolean
   readonly #getBatches = new Map<string, Map<string | number, PendingGet>>()
   #updatedAtField: UpdatedAtFieldType
   #defaultPageSize: number | undefined
@@ -614,7 +616,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     this.#pagination = pagination
     this.#isInvalidationEvent = isInvalidationEvent
     this.#connectionEvents = connectionEvents
-    this.#batchGets = batchGets
+    this.#batchGets = typeof batchGets === 'function' ? batchGets : () => batchGets
     if (transactions) {
       this.transaction = operations => transactions(this.feathers, operations)
     }
@@ -652,7 +654,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (typeof service.get !== 'function') {
       throw new Error(`Method get not found on service ${serviceName}`)
     }
-    const res = await (this.#batchGets && this.findByIds && isPlainGet(params)
+    const res = await (this.findByIds && isPlainGet(params) && this.#batchGets(serviceName)
       ? this.#batchedGet(serviceName, resourceId)
       : service.get(resourceId, params as FeathersParams))
     // Feathers does not provide useful meta for get; return only the item
