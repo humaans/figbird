@@ -67,6 +67,11 @@ export function isCompleteSetQuery<TMeta>(query: Query<unknown, TMeta, unknown>)
  * not, such a query can answer narrower reads of the rows it holds.
  */
 export function isLocallyMaintainedAllQuery<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
+  return !query.serverDecided && isWholeRowAllQuery(query)
+}
+
+/** An `.all()` query that would hold every row its filter matches, if the filter is the server's. */
+export function isWholeRowAllQuery<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
   return (
     query.desc.method === 'find' &&
     !query.desc.page &&
@@ -121,8 +126,12 @@ export function inspectQueryMaintenance<TMeta>(query: Query<unknown, TMeta, unkn
 } {
   const classification = maintenanceClass(query)
   const policy = queryPolicy(query.maintenance)
-  const classificationReasons: readonly ClassificationReason[] =
-    query.observedPageCap === undefined
+  const classificationReasons: readonly ClassificationReason[] = query.serverDecided
+    ? [
+        ...policy.classificationReasons,
+        { code: 'server-decided', detail: 'the server returned a row the filter rejects' },
+      ]
+    : query.observedPageCap === undefined
       ? policy.classificationReasons
       : [
           ...policy.classificationReasons,
@@ -132,7 +141,8 @@ export function inspectQueryMaintenance<TMeta>(query: Query<unknown, TMeta, unkn
           },
         ]
   const realtimeStrategy =
-    classification === 'server-window' && policy.realtimeStrategy === 'merge'
+    (classification === 'server-window' || query.serverDecided) &&
+    policy.realtimeStrategy === 'merge'
       ? 'refetch'
       : policy.realtimeStrategy
   return { classification, classificationReasons, realtimeStrategy }
@@ -452,7 +462,10 @@ function applyMergeEventToQuery<TMeta>(
     return 'applied'
   }
 
-  const matches = type !== 'removed' && query.maintenance.matches(item)
+  // When the server has returned a row the filter rejects, the filter cannot say
+  // which rows belong: that is as unknown as a field local state can't read.
+  const matches =
+    type !== 'removed' && (query.serverDecided ? 'unknown' : query.maintenance.matches(item))
   const hasItem = service.itemQueryIndex.get(itemId)?.has(queryId) ?? false
   if (matches === 'unknown') {
     // Local state can't decide the item: keep membership as it is and ask the

@@ -23,7 +23,7 @@ import {
 /** Minimal query shape needed for coverage classification and containment checks. */
 export type CoverageQuery<TMeta extends Record<string, unknown> = Record<string, unknown>> = Pick<
   Query<unknown, TMeta, unknown>,
-  'queryId' | 'desc' | 'config' | 'maintenance'
+  'queryId' | 'desc' | 'config' | 'maintenance' | 'serverDecided'
 >
 
 export interface NormalizedSliceParams {
@@ -56,13 +56,6 @@ export interface CoverageSlice {
   requiredAt: number
   /** Visible entity keys currently belonging to this slice. */
   rowIds: Set<EntityKey>
-  /**
-   * The server's last answer held a row the filter does not match locally: the
-   * filter means something only the server can evaluate (a parameter that is not a
-   * field of the rows). Such a slice is its owner's rows and nothing more. It never
-   * vouches for a read, its owner included, because every local read re-filters.
-   */
-  serverDecided: boolean
   /** Locally-maintained `.all()` queries whose canonical filter equals this slice. */
   readonly owners: Set<string>
   /** Active server fetch attempts for owners of this slice (`queryId -> startedAt`). */
@@ -230,7 +223,6 @@ export class CoverageLedger {
         syncedAt: undefined,
         fetchedAt: undefined,
         requiredAt: 0,
-        serverDecided: false,
         rowIds: new Set(),
         owners: new Set(),
         inFlight: new Map(),
@@ -249,7 +241,16 @@ export class CoverageLedger {
     service.querySyncedAt.delete(queryId)
     service.queryRequiredAt.delete(queryId)
     for (const waiters of service.waiters.values()) waiters.delete(queryId)
+    return this.leaveSlice(serviceName, queryId)
+  }
 
+  /**
+   * Stop a query owning its slice, because it is gone or because only the server can
+   * say what it holds. Returns the reads that were waiting on the slice for it.
+   */
+  leaveSlice(serviceName: string, queryId: string): string[] {
+    const service = this.#services.get(serviceName)
+    if (!service) return []
     const sliceKey = service.querySliceKey.get(queryId)
     if (!sliceKey) return []
     service.querySliceKey.delete(queryId)
@@ -347,7 +348,6 @@ export class CoverageLedger {
   isSliceTrusted(serviceName: string, slice: CoverageSlice): boolean {
     const service = this.#services.get(serviceName)
     if (!service || slice.syncedAt === undefined || slice.owners.size === 0) return false
-    if (slice.serverDecided) return false
     return slice.syncedAt >= Math.max(service.trustedFrom, slice.requiredAt)
   }
 
@@ -380,7 +380,6 @@ export class CoverageLedger {
     previousQueryIds: readonly EntityKey[],
     syncedAt: number | undefined,
     fetchedAt: number,
-    rowOf: (id: EntityKey) => unknown,
   ): DroppedSliceCommit | null {
     const serviceName = query.desc.serviceName
     const service = this.#ensure(serviceName)
@@ -410,14 +409,6 @@ export class CoverageLedger {
       if (!nextIds.has(id)) droppedSet.add(id)
     }
     slice.rowIds = nextIds
-    slice.serverDecided = false
-    for (const id of nextIds) {
-      const row = rowOf(id)
-      if (row !== undefined && slice.matches(row) === false) {
-        slice.serverDecided = true
-        break
-      }
-    }
     slice.fetchedAt = fetchedAt
     if (syncedAt !== undefined) {
       slice.syncedAt = Math.max(slice.syncedAt ?? -Infinity, syncedAt)
@@ -625,7 +616,6 @@ export class CoverageLedger {
     const lands = (slice: CoverageSlice): boolean => {
       // A slice on its first cold load is not waited for: cold reads load too.
       if (slice.syncedAt === undefined || slice.owners.size === 0) return false
-      if (slice.serverDecided) return false
       const required = Math.max(service.trustedFrom, slice.requiredAt)
       for (const ownerId of slice.owners) {
         if (ownerId === query.queryId) continue
@@ -661,6 +651,7 @@ export class CoverageLedger {
     if (
       query.desc.page ||
       config.fetchPolicy === 'network-only' ||
+      query.serverDecided ||
       query.maintenance.classification === 'server-authoritative' ||
       (!query.maintenance.compare && !config.allPages)
     ) {

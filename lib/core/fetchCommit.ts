@@ -17,6 +17,7 @@ import {
   type TraceCause,
 } from './queryTypes.js'
 import {
+  isWholeRowAllQuery,
   applyEventsToService,
   canMaterializeService,
   diffCompleteSet,
@@ -112,6 +113,14 @@ export function buildFetchCommit<TMeta>({
       (observedPageCap !== undefined && count <= observedPageCap ? observedPageCap : undefined)
   }
 
+  // A row the server returned and the query's own filter rejects shows the filter is
+  // not one the client can evaluate. Judged on the raw response, before any rebase.
+  const serverDecided =
+    source !== 'server' || !isWholeRowAllQuery(query)
+      ? query.serverDecided
+      : Array.isArray(result.data) &&
+        result.data.some(item => query.maintenance.matchesLocal(item) === false)
+
   const rebased = rebaseResponseData({
     data: result.data,
     mode,
@@ -200,6 +209,7 @@ export function buildFetchCommit<TMeta>({
     query: {
       ...query,
       observedPageCap,
+      serverDecided,
       fetchedAt,
       state: {
         status: 'success',

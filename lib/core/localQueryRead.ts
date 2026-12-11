@@ -267,7 +267,8 @@ function localFindOrder<TMeta extends Record<string, unknown>>(
   if (query.desc.method !== 'find' || query.desc.page) return null
   const config = query.config as FindQueryConfig<unknown, unknown>
   if (config.fetchPolicy === 'network-only') return null
-  if (query.maintenance.classification === 'server-authoritative') return null
+  if (query.serverDecided || query.maintenance.classification === 'server-authoritative')
+    return null
   if (query.maintenance.compare) return query.maintenance.compare
   return config.allPages ? keepOrder : null
 }

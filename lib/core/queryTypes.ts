@@ -185,6 +185,14 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
   config: QueryConfig<T, TQuery>
   /** Default page size proven by a truncated server response for this query. */
   observedPageCap?: number | undefined
+  /**
+   * The server's last answer held a row the query's own filter rejects, so the filter
+   * means something only the server can evaluate (a parameter that is not a field of
+   * the rows). Until an answer says otherwise the filter decides nothing locally: the
+   * query keeps the rows the server gave it, asks again when an event may have changed
+   * them, and answers no other read.
+   */
+  serverDecided?: boolean | undefined
   maintenance: QueryMaintenance
   /** Diagnostic projection of the reconciliation scheduler; only the scheduler updates it. */
   pending: boolean

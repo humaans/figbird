@@ -43,7 +43,7 @@ function app(t: { teardown(fn: () => void): void }) {
   }
   const loaded = (...refs: Readable[]) =>
     waitFor(() => refs.every(ref => ref.getSnapshot().status === 'success'), 'the lists to load')
-  return { list, loaded, log }
+  return { feathers, list, loaded, log }
 }
 
 test('lists whose filter only the server can evaluate keep their own rows side by side', async t => {
@@ -66,4 +66,16 @@ test('a list whose filter only the server can evaluate does not answer other rea
   t.deepEqual(values(one), ['one'])
   t.deepEqual(values(twin), ['one'])
   t.deepEqual(log, ['one', 'one'], 'the twin asked the server itself')
+})
+
+test('an event for a row of a server-filtered list refetches the list and keeps the row', async t => {
+  const { feathers, list, loaded, log } = app(t)
+  const a = list('a')
+  await loaded(a)
+  t.deepEqual(values(a), ['a'])
+
+  feathers.service('options').emit('patched', { id: 'option/a', value: 'a', label: 'Renamed' })
+  await sleep(250)
+  t.deepEqual(values(a), ['a'], 'the row the server returned stays')
+  t.deepEqual(log, ['a', 'a'], 'only the server can say what the list holds now')
 })

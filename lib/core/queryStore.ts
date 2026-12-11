@@ -1190,6 +1190,7 @@ export class QueryStore<
     let shouldRefetch = false
     let hadEffectiveJournalEvents = false
     let settledSliceKey: string | undefined
+    let leftSliceWaiters: string[] = []
     const eventEffects: AppliedEventEffect[] = []
 
     const execution = this.#executions.get(queryId)
@@ -1289,12 +1290,14 @@ export class QueryStore<
       let sliceCommit: DroppedSliceCommit | null = null
       if (liveQuery) {
         if (source === 'server') {
+          if (!isLocallyMaintainedAllQuery(liveQuery)) {
+            leftSliceWaiters = this.#coverage.leaveSlice(serviceName, queryId)
+          }
           sliceCommit = this.#coverage.commitServerQuery(
             liveQuery,
             previousIds,
             syncedAt,
             fetchedAt,
-            id => service.entities.get(id),
           )
           settledSliceKey = sliceCommit?.slice.key
         } else {
@@ -1377,9 +1380,10 @@ export class QueryStore<
     if (settledSliceKey !== undefined) {
       this.#wakeWaiters(this.#coverage.releaseWaiters(serviceName, settledSliceKey))
     } else {
-      // A response that did not commit its slice (an older twin's) still ended a
-      // request reads may be waiting on.
-      this.#wakeWaiters(this.#coverage.endInFlight(serviceName, queryId))
+      // A response that did not commit its slice (an older twin's, or one that showed
+      // only the server can answer the query) still ended a request reads may be
+      // waiting on.
+      this.#wakeWaiters([...leftSliceWaiters, ...this.#coverage.endInFlight(serviceName, queryId)])
     }
   }
 
