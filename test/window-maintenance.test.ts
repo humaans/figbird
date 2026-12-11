@@ -362,6 +362,36 @@ test('removal of a visible row from a full window refetches', async t => {
   unsub()
 })
 
+test('a full page keeps its rows until the refetch a removal or filter-out caused lands', async t => {
+  for (const change of ['remove', 'filter out'] as const) {
+    const { figbird, notes } = createApp()
+    const { texts, total, unsub } = await watch(figbird, {
+      tag: 'x',
+      $sort: { rank: 1 },
+      $limit: 3,
+    })
+    const find = notes.find.bind(notes)
+    let release = (): void => {}
+    const held = new Promise<void>(resolve => (release = resolve))
+    notes.find = (async (params?: Parameters<typeof find>[0]) => {
+      await held
+      return find(params)
+    }) as typeof notes.find
+
+    if (change === 'remove') serverRemove(notes, 2)
+    else serverPatch(notes, { id: 2, text: 'b', rank: 2, tag: 'y', updatedAt: 2 })
+    await settle()
+    t.deepEqual(texts(), ['a', 'b', 'c'], `${change}: the page is unchanged while it asks`)
+    t.is(total(), 4)
+
+    release()
+    await settle()
+    t.deepEqual(texts(), ['a', 'c', 'd'], `${change}: the new page replaces it whole`)
+    t.is(total(), 3)
+    unsub()
+  }
+})
+
 test('removal of a matching row after a full first page asks the server', async t => {
   const { figbird, notes } = createApp()
   const { texts, total, unsub } = await watch(figbird, { $sort: { rank: 1 }, $limit: 3 })
