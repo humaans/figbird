@@ -73,7 +73,13 @@ test('CoverageLedger: strictly narrower child slice can never vouch back for its
   const broad = makeAllQuery('q/broad', { status: { $in: ['active', 'archived'] } }, ['1', '2'])
   const narrow = makeAllQuery('q/narrow', { status: 'active' }, ['1'])
 
-  const broadCommit = ledger.commitServerQuery(broad, [], ledger.seq('people'), 100)
+  const broadCommit = ledger.commitServerQuery(
+    broad,
+    [],
+    ledger.seq('people'),
+    100,
+    () => undefined,
+  )
   t.truthy(broadCommit)
   ledger.commitLocalQuery(narrow, broadCommit!.slice.key, ledger.seq('people'), 100)
 
@@ -100,7 +106,7 @@ test('CoverageLedger: twin lists share one slice, survive one twin vacuuming, an
   const sliceB = ledger.registerQuery(sorted)!
   t.is(sliceA, sliceB, 'twins map to the exact same CoverageSlice instance')
 
-  ledger.commitServerQuery(plain, [], ledger.seq('people'), 100)
+  ledger.commitServerQuery(plain, [], ledger.seq('people'), 100, () => undefined)
   t.true(ledger.isSliceTrusted('people', sliceA))
 
   // Invalidating one twin invalidates their shared slice (no stale twin vouching).
@@ -108,7 +114,7 @@ test('CoverageLedger: twin lists share one slice, survive one twin vacuuming, an
   t.false(ledger.isSliceTrusted('people', sliceA))
 
   // Re-committing through sorted makes the shared slice trusted again.
-  ledger.commitServerQuery(sorted, ['1', '2'], ledger.seq('people'), 200)
+  ledger.commitServerQuery(sorted, ['1', '2'], ledger.seq('people'), 200, () => undefined)
   t.true(ledger.isSliceTrusted('people', sliceA))
 
   // Vacuuming plain keeps the shared slice alive because sorted still owns it.

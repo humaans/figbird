@@ -1287,6 +1287,7 @@ export class QueryStore<
             previousIds,
             syncedAt,
             fetchedAt,
+            id => service.entities.get(id),
           )
           settledSliceKey = sliceCommit?.slice.key
         } else {
