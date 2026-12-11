@@ -172,7 +172,7 @@ export class QueryStore<
   /** Whether each query's rows are as current as the server could make them. */
   readonly #sync = new SyncLedger()
   /** Gets that owe a refetch and are waiting to see whether a find out now brings their row. */
-  readonly #waitingGets = new Map<string, Set<string>>()
+  readonly #waitingGets = new Map<string, Map<string, { manual: boolean }>>()
   #nextQueryGeneration = 1
   #fetchRevision = 0
 
@@ -1927,7 +1927,7 @@ export class QueryStore<
    * A get shows one row, so it needs no request of its own once another query's answer
    * has brought that row back. While a find on its service is out it waits to see.
    */
-  #prepareGet(queryId: string): ReconcilePreparation | undefined {
+  #prepareGet(queryId: string, manual = false): ReconcilePreparation | undefined {
     const query = this.#getQuery(queryId)
     if (!query || query.desc.method !== 'get') return undefined
     const serviceName = query.desc.serviceName
@@ -1939,15 +1939,15 @@ export class QueryStore<
     }
     if (!this.#hasFindOut(serviceName)) return undefined
     let waiting = this.#waitingGets.get(serviceName)
-    if (!waiting) this.#waitingGets.set(serviceName, (waiting = new Set()))
-    waiting.add(queryId)
+    if (!waiting) this.#waitingGets.set(serviceName, (waiting = new Map()))
+    waiting.set(queryId, { manual: manual || waiting.get(queryId)?.manual === true })
     return { kind: 'wait' }
   }
 
   /** Whether a find on the service has a request out now (not one backing off to retry). */
   #hasFindOut(serviceName: string): boolean {
     for (const query of this.#state.get(serviceName)?.queries.values() ?? []) {
-      if (query.desc.method === 'find' && this.#executions.get(query.queryId)?.attempting) {
+      if (query.desc.method === 'find' && this.#executions.get(query.queryId)?.attempts) {
         return true
       }
     }
@@ -1959,7 +1959,18 @@ export class QueryStore<
     const waiting = this.#waitingGets.get(serviceName)
     if (!waiting) return
     this.#waitingGets.delete(serviceName)
-    for (const queryId of waiting) this.#reconciliation.request(queryId)
+    for (const [queryId, { manual }] of waiting) {
+      if (manual) this.#refetchGet(queryId)
+      else this.#reconciliation.request(queryId)
+    }
+  }
+
+  /** A get the user asked to refetch with its service: never held by a cooldown or a hidden tab. */
+  #refetchGet(queryId: string): void {
+    const prepared = this.#prepareGet(queryId, true)
+    if (prepared === undefined) this.refetch(queryId)
+    else if (prepared.kind === 'wait') this.#reconciliation.markPending(queryId)
+    else this.#reconciliation.forget(queryId)
   }
 
   /** A get of a row the client created, which the server could not answer yet. */
@@ -2043,9 +2054,7 @@ export class QueryStore<
       }
       for (const query of active) {
         if (query.desc.method === 'find') continue
-        const prepared = this.#prepareGet(query.queryId)
-        if (prepared === undefined) this.refetch(query.queryId)
-        else if (prepared.kind === 'wait') this.#reconciliation.markPending(query.queryId)
+        this.#refetchGet(query.queryId)
       }
     }
   }
