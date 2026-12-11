@@ -458,18 +458,13 @@ export class CoverageLedger {
   }
 
   /**
-   * Apply a visible entity change to every slice's membership on `serviceName`. A
-   * change learned from another query's fetch (`visible-only`) can show that a row
-   * left a slice, but not that it joined one: only events and the slice's own
-   * responses add rows.
+   * Apply an event to every slice's membership on `serviceName`. Only events and a
+   * slice's own responses change its membership. A row value learned from another
+   * query's fetch does not: that response may be older than the slice, and a row it
+   * removed here could never be added back. Reads filter a slice's rows through their
+   * own matcher, so a row that no longer matches is not shown either way.
    */
-  applyVisibleEvent(
-    serviceName: string,
-    type: EventType,
-    itemId: EntityKey,
-    item: unknown,
-    scope: 'all-matching' | 'visible-only' = 'all-matching',
-  ): void {
+  applyVisibleEvent(serviceName: string, type: EventType, itemId: EntityKey, item: unknown): void {
     const service = this.#services.get(serviceName)
     if (!service) return
     for (const slice of service.slices.values()) {
@@ -479,7 +474,7 @@ export class CoverageLedger {
         continue
       }
       const match = slice.matches(item)
-      if (match === true && scope === 'all-matching') slice.rowIds.add(itemId)
+      if (match === true) slice.rowIds.add(itemId)
       else if (match === false) slice.rowIds.delete(itemId)
     }
   }
