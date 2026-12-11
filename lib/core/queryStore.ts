@@ -1088,9 +1088,14 @@ export class QueryStore<
       const getId = this.#getIdReader(query.desc.serviceName)
       const data = result.data
       const responseItems = Array.isArray(data) ? data : data == null ? [] : [data]
+      // A get shows one row: changes to other rows while it was out don't touch it.
+      const ownKey = query.desc.method === 'get' ? entityKey(query.desc.resourceId) : undefined
       const rebasePlan = planFetchRebase({
         responseItems,
-        journalEvents,
+        journalEvents:
+          ownKey === undefined
+            ? journalEvents
+            : journalEvents.filter(event => event.itemId === ownKey),
         getId,
         isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       })
