@@ -977,3 +977,46 @@ test('underfilled final offset page does not decrement total on out-of-range rem
   t.is(page.total(), 4)
   t.deepEqual(page.texts(), ['c', 'd'])
 })
+
+test('an unseen row leaving a filter refreshes both the count and a full first page', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+  const count = await watch(figbird, { tag: 'x', $limit: 0 })
+  const page = await watch(figbird, { tag: 'x', $limit: 2, $sort: { rank: 1 } })
+  t.is(count.total(), 4)
+  serverPatch(notes, { id: 4, rank: 4, text: 'd', tag: 'y', updatedAt: 2 })
+  await flushTasks()
+  t.is(count.total(), 3)
+  t.is(page.total(), 3)
+  t.deepEqual(page.texts(), ['a', 'b'])
+})
+
+test('a fetch before a patch event still shifts an offset page when an earlier row leaves', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+  const list = await watch(figbird, {})
+  const page = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $skip: 1, $limit: 2 })
+  t.deepEqual(page.texts(), ['b', 'c'])
+  const changed = { ...seed()[1]!, tag: 'y', updatedAt: 2 }
+  notes.data[1] = changed
+  await list.refetch()
+  await flushTasks()
+  notes.emit('patched', changed)
+  await flushTasks()
+  t.deepEqual(page.texts(), ['c', 'd'])
+  t.is(page.total(), 3)
+})
+
+test('a row first seen by a sibling fetch may still be new to a filtered count', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+  notes.data[4] = { ...seed()[4]!, tag: 'y' }
+  const page = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 2 })
+  t.is(page.total(), 3)
+  const changed = { ...seed()[4]!, updatedAt: 2 }
+  notes.data[4] = changed
+  await watch(figbird, { id: 4 })
+  notes.emit('patched', { ...changed })
+  await flushTasks()
+  t.is(page.total(), 4)
+})

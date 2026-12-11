@@ -1,7 +1,7 @@
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { replicaOf } from './entityReplica.js'
 import { compileQueryMaintenance, queryPolicy } from './queryMaintenance.js'
-import { applyFetchCommit, buildFetchCommit, type StoreResponse } from './fetchCommit.js'
+import { buildFetchCommit, type StoreResponse } from './fetchCommit.js'
 import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
 import { commitQuery, deleteQuery } from './queryRows.js'
@@ -38,18 +38,14 @@ import {
   type QueryFetchStats,
   type RetryDelay,
 } from './queryFetchRunner.js'
-import { ABSENT, type ProjectionChange } from './mutationLanes.js'
 import type { ForeignKey } from './schema.js'
 import {
-  applyEventsToService,
   applyVisibleEventToQuery,
   createServiceState,
   groupEventsByService,
-  isLocallyMaintainedAllQuery,
   replayFetchedQueryFromEvents,
   reapplyQueryFromEntities,
-  updateQueriesFromEvents,
-  type QueryMembershipScope,
+  updateQueriesFromEvent,
 } from './windowMaintenance.js'
 import {
   entityKey,
@@ -118,10 +114,6 @@ interface QueryExecution<TMeta> extends FetchExecution {
   fetchedRevision: number
 }
 
-type LaneAuthoritativeAcceptance =
-  | { handled: false }
-  | { handled: true; projection: ProjectionChange | null }
-
 export const DEFAULT_STALE_TIME = 5 * 60_000
 export const DEFAULT_GC_TIME = 30 * 60_000
 
@@ -187,7 +179,7 @@ export class QueryStore<
   #warnedMissingIdServices: Set<string> = new Set()
 
   #eventQueue: QueuedStoreEvent[] = []
-  // Lane bases already contain these acknowledgements; only query publication remains.
+  // Mutations have already updated the replica. Publish them together at the batch boundary.
   #appliedEventQueue: ProcessedCacheEvent[] = []
   #eventBatchProcessingTimer: ClockTimer | null = null
   #eventBatchInterval: number | undefined = 100
@@ -271,25 +263,16 @@ export class QueryStore<
       adapter,
       ...(foreignKeys !== undefined ? { foreignKeys } : {}),
       cache: {
-        getEntity: (serviceName, id) => this.#getSyncedEntity(serviceName, id),
+        replica: serviceName => replicaOf(this.#ensureService(serviceName)),
         ingest: (serviceName, event, cause) => this.#processEvent(serviceName, event, cause),
         project: (change, immediate, cause) => this.#applyProjection(change, immediate, cause),
         settle: (settlement, publishAuthoritative, cause) => {
           // Acknowledgements protect in-flight fetches even when an overlay hides them.
           const auth = settlement.authoritativeEvent
           if (auth) this.#fetchEventJournal.record([auth])
-          const syncedUpdate = auth ? { type: auth.type, item: auth.item } : undefined
-          const projected = this.#applyProjection(settlement.projection, false, cause, syncedUpdate)
-          if (!projected) {
-            this.#syncReplicaFromLane(
-              settlement.projection.lane.serviceName,
-              entityKey(settlement.projection.lane.id),
-              settlement.projection.hasOptimistic,
-              syncedUpdate,
-            )
-            if (!settlement.alreadyProjected && auth && publishAuthoritative) {
-              this.#appliedEventQueue.push(auth)
-            }
+          const projected = this.#applyProjection(settlement.projection, false, cause)
+          if (!projected && !settlement.alreadyProjected && auth && publishAuthoritative) {
+            this.#appliedEventQueue.push(auth)
           }
         },
         flush: () => this.#processQueuedEvents(),
@@ -942,48 +925,16 @@ export class QueryStore<
   }
 
   #applyProjection(
-    change: ProjectionChange,
+    event: ProcessedProjectionEvent | null,
     immediate: boolean,
     cause?: TraceCause,
-    syncedUpdate?: { type: Event['type']; item: unknown },
   ): boolean {
-    if (this.#disposed) return false
-    const event = this.#queuedProjectionEvent(change, cause, syncedUpdate)
-    if (!event) return false
-    this.#eventQueue.push(event)
+    if (this.#disposed || !event) return false
+    const change = cause ? { ...event, cause } : event
+    this.#fetchEventJournal.record([change])
+    this.#appliedEventQueue.push(change)
     if (immediate) this.#processQueuedEvents()
     return true
-  }
-
-  /** Commit a confirmed server update and/or clear a retired overlay when visible data didn't change. */
-  #syncReplicaFromLane(
-    serviceName: string,
-    key: EntityKey,
-    hasOptimistic: boolean,
-    syncedUpdate?: { type: Event['type']; item: unknown },
-  ): void {
-    if (this.#disposed) return
-    if (!syncedUpdate && hasOptimistic) return
-    this.#transactOverServiceByName(serviceName, service => {
-      const replica = replicaOf(service)
-      if (syncedUpdate) {
-        if (syncedUpdate.type === 'removed') replica.deleteSynced(key)
-        else replica.writeSynced(key, syncedUpdate.item)
-      }
-      if (!hasOptimistic && replica.hasOverlay(key)) {
-        replica.setOverlay(key, null)
-      }
-    })
-  }
-
-  #projectionEvent(change: ProjectionChange): Event | null {
-    const { previous, next } = change
-    if (previous === ABSENT && next === ABSENT) return null
-    if (previous === ABSENT || change.membershipOnly) {
-      return { type: 'created', item: next }
-    }
-    if (next === ABSENT) return { type: 'removed', item: previous }
-    return previous === next ? null : { type: 'patched', item: next }
   }
 
   // Query lifecycle
@@ -1074,6 +1025,7 @@ export class QueryStore<
   }): void {
     let shouldRefetch = false
     let hadEffectiveJournalEvents = false
+    let recheck: Iterable<string> = []
     const eventEffects: AppliedEventEffect[] = []
 
     const execution = this.#executions.get(queryId)
@@ -1114,47 +1066,16 @@ export class QueryStore<
         sentAt,
         ...(cause === undefined ? {} : { cause }),
       })
+      recheck = plan.recheck
       for (const laneKey of plan.deferredMutationLaneKeys) {
         this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
       }
       hadEffectiveJournalEvents = rebasePlan.events.length > 0 || plan.overlapped
       shouldRefetch = this.#executions.get(queryId)?.followup !== undefined
-      const changes = applyFetchCommit(service, plan, {
-        getId,
-        isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
-      })
-      // Rebase any active mutation lanes whose confirmed server row changed in this fetch.
-      const fetchedProjectionEvents: QueuedEvent[] = []
-      const visibleChanges: ProcessedCacheEvent[] = []
-      for (const change of changes) {
-        const accepted = this.#acceptLaneAuthoritative(
-          query.desc.serviceName,
-          change.type,
-          change.item,
-          'fetch',
-          cause,
-        )
-        if (!accepted.handled) {
-          visibleChanges.push(cause === undefined ? change : { ...change, cause })
-          continue
-        }
-        if (!accepted.projection) continue
-        const projectionEvent = this.#queuedProjectionEvent(accepted.projection, cause)
-        if (projectionEvent) fetchedProjectionEvents.push(projectionEvent)
-      }
-      if (fetchedProjectionEvents.length > 0) {
-        eventEffects.push(
-          ...this.#applyServiceEvents({
-            service,
-            serviceName: query.desc.serviceName,
-            events: fetchedProjectionEvents,
-            touch,
-            excludeQueryId: queryId,
-          }),
-        )
-      }
+      const visibleChanges = this.#applyEntityEvents(service, serviceName, plan.entityEvents)
+      commitQuery(service, plan.query)
       execution.fetchedRevision = ++this.#fetchRevision
-      // Replay first so the slice's committed row set includes events that arrived in flight.
+      // Replay changes that arrived while the request was in flight.
       if (plan.replayEvents.length > 0) {
         replayFetchedQueryFromEvents({
           service,
@@ -1181,7 +1102,6 @@ export class QueryStore<
           serviceName: query.desc.serviceName,
           processedEvents: visibleChanges,
           // Another query's answer updates the rows a query shows, and never adds to them.
-          membershipScope: 'visible-only',
           touch,
           excludeQueryId: queryId,
         }),
@@ -1203,6 +1123,7 @@ export class QueryStore<
     // trigger refetch-mode queries: a refetch-on-diff would cycle.
     const publishedEffects = this.#publishServiceEventEffects(serviceName, eventEffects, 'none')
     const serverMaintainedQueriesToRefetch = publishedEffects.reconcileQueryIds
+    for (const id of recheck) serverMaintainedQueriesToRefetch.add(id)
 
     const query = this.#getQuery(queryId)
     const shouldRunFollowup = this.#listenerCount(queryId) > 0
@@ -1366,26 +1287,6 @@ export class QueryStore<
     })
   }
 
-  #queuedProjectionEvent(
-    change: ProjectionChange,
-    cause?: TraceCause,
-    syncedUpdate?: { type: Event['type']; item: unknown },
-  ): QueuedEvent | null {
-    const event = this.#projectionEvent(change)
-    if (!event) return null
-    return {
-      mode: 'optimistic',
-      serviceName: change.lane.serviceName,
-      type: event.type,
-      item: event.item,
-      mutationLaneKey: change.lane.key,
-      hasOptimistic: change.hasOptimistic,
-      ...(syncedUpdate === undefined ? {} : { syncedUpdate }),
-      ...(change.membershipOnly ? { membershipOnly: true } : {}),
-      ...(cause === undefined ? {} : { cause }),
-    }
-  }
-
   /** Apply an event immediately — used for mutation results and optimistic writes. */
   #processEvent(serviceName: string, event: Event, cause?: TraceCause): void {
     this.#ingestAuthoritativeEvent(serviceName, event, {
@@ -1435,36 +1336,12 @@ export class QueryStore<
           continue
         }
       }
-      const accepted = this.#acceptLaneAuthoritative(
+      this.#enqueueAuthoritativeEvent(
         serviceName,
-        event.type,
-        item,
+        { type: event.type, item },
         context.source,
         cause,
       )
-      if (!accepted.handled) {
-        this.#enqueueAuthoritativeEvent(
-          serviceName,
-          { type: event.type, item },
-          context.source,
-          cause,
-        )
-        continue
-      }
-      if (accepted.projection) {
-        const syncedUpdate = accepted.projection.membershipOnly
-          ? undefined
-          : { type: event.type, item }
-        const projected = this.#applyProjection(accepted.projection, false, cause, syncedUpdate)
-        if (!projected && syncedUpdate) {
-          this.#syncReplicaFromLane(
-            serviceName,
-            entityKey(accepted.projection.lane.id),
-            accepted.projection.hasOptimistic,
-            syncedUpdate,
-          )
-        }
-      }
     }
 
     if (this.#eventQueue.length === 0) return
@@ -1488,72 +1365,40 @@ export class QueryStore<
     }
   }
 
-  #acceptLaneAuthoritative(
+  /** Both fetches and live events advance the same confirmed rows. A pending
+   * write can mask the published change, but never the journal's server fact. */
+  #applyEntityEvents(
+    service: ServiceState<TMeta>,
     serviceName: string,
-    type: Event['type'],
-    item: unknown,
-    source: 'realtime' | 'mutation' | 'fetch',
-    cause?: TraceCause,
-  ): LaneAuthoritativeAcceptance {
-    const accepted = this.#mutationExecutor.acceptAuthoritative(serviceName, type, item)
-    if (!accepted.handled) return accepted
-    const { transition } = accepted
-    if (!transition) return { handled: true, projection: null }
-    this.#fetchEventJournal.record([
-      {
-        ...transition.event,
-        source,
-        ...(cause === undefined ? {} : { cause }),
-      },
-    ])
-    return { handled: true, projection: transition.projection }
-  }
-
-  #applyServiceEvents({
-    service,
-    serviceName,
-    events,
-    touch,
-    excludeQueryId,
-  }: {
-    service: ServiceState<TMeta>
-    serviceName: string
-    events: QueuedEvent[]
-    touch: (queryId: string) => void
-    excludeQueryId?: string
-  }): AppliedEventEffect[] {
-    const getId = this.#getIdReader(serviceName)
+    events: QueuedEvent[],
+  ): ProcessedCacheEvent[] {
     const processedEvents: ProcessedCacheEvent[] = []
-    applyEventsToService({
-      service,
+    replicaOf(service).applyEvents({
       serviceName,
       events,
-      getId,
+      getId: this.#getIdReader(serviceName),
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
+      rebase: (confirmed, previous) => {
+        const change = this.#mutationExecutor.rebase(confirmed, previous)
+        if (change === confirmed) return change
+        this.#fetchEventJournal.record([confirmed])
+        return change && confirmed.cause ? { ...change, cause: confirmed.cause } : change
+      },
       processedEvents,
     })
-    return this.#updateQueriesForEvents({
-      service,
-      serviceName,
-      processedEvents,
-      membershipScope: 'all-matching',
-      touch,
-      ...(excludeQueryId ? { excludeQueryId } : {}),
-    })
+    return processedEvents
   }
 
   #updateQueriesForEvents({
     service,
     serviceName,
     processedEvents,
-    membershipScope,
     touch,
     excludeQueryId,
   }: {
     service: ServiceState<TMeta>
     serviceName: string
     processedEvents: readonly ProcessedCacheEvent[]
-    membershipScope: QueryMembershipScope
     touch: (queryId: string) => void
     excludeQueryId?: string
   }): AppliedEventEffect[] {
@@ -1564,23 +1409,21 @@ export class QueryStore<
       const queryEffects = this.#telemetry.active
         ? new Map<string, 'merged' | 'reconcile'>()
         : undefined
-      updateQueriesFromEvents({
-        service,
-        appliedItems: [event],
-        membershipScope,
-        touch,
-        getId,
-        itemAdded: meta => this.#adapter.itemAdded(meta),
-        itemRemoved: meta => this.#adapter.itemRemoved(meta),
-        serverMaintainedQueriesToRefetch: reconcileQueryIds,
-        ...(queryEffects
-          ? {
-              onEffect: (queryId: string, effect: 'merged' | 'reconcile') =>
-                queryEffects.set(queryId, effect),
-            }
-          : {}),
-        ...(excludeQueryId ? { excludeQueryId } : {}),
-      })
+      updateQueriesFromEvent(
+        {
+          service,
+          touch,
+          getId,
+          itemAdded: meta => this.#adapter.itemAdded(meta),
+          itemRemoved: meta => this.#adapter.itemRemoved(meta),
+        },
+        event,
+        excludeQueryId,
+        (id, effect) => {
+          if (effect === 'reconcile') reconcileQueryIds.add(id)
+          queryEffects?.set(id, effect)
+        },
+      )
       return { event, reconcileQueryIds, ...(queryEffects ? { queryEffects } : {}) }
     })
   }
@@ -1725,40 +1568,23 @@ export class QueryStore<
           }
           const appliedEvents = appliedEventsByService[serviceName] ?? []
           let effects: AppliedEventEffect[] = []
-          let appliedEffects: AppliedEventEffect[] = []
-
           const modifiedQueries = this.#transactOverServiceByName(serviceName, (service, touch) => {
-            if (events.length > 0) {
-              effects = this.#applyServiceEvents({
-                service,
-                serviceName,
-                events,
-                touch,
-              })
-            }
-            if (appliedEvents.length > 0) {
-              appliedEffects = this.#updateQueriesForEvents({
-                service,
-                serviceName,
-                processedEvents: appliedEvents,
-                membershipScope: 'all-matching',
-                touch,
-              })
-            }
+            const changes = this.#applyEntityEvents(service, serviceName, events)
+            this.#fetchEventJournal.record(changes)
+            effects = this.#updateQueriesForEvents({
+              service,
+              serviceName,
+              touch,
+              processedEvents: [...changes, ...appliedEvents],
+            })
           })
-
-          // Record only events that changed the entity cache or established a row's
-          // membership (a late create, which a response computed before the row
-          // existed would miss). The fetch rebase replays these over any response
-          // snapshot dispatched earlier.
-          this.#fetchEventJournal.record(effects.map(({ event }) => event))
 
           for (const queryId of modifiedQueries) {
             touchedQueryIds.add(queryId)
           }
           followups.push({
             serviceName,
-            effects: [...effects, ...appliedEffects],
+            effects,
             invalidations,
           })
         }
@@ -1947,7 +1773,11 @@ export class QueryStore<
   /** Whether a find on the service has a request out now (not one backing off to retry). */
   #hasFindOut(serviceName: string): boolean {
     for (const query of this.#state.get(serviceName)?.queries.values() ?? []) {
-      if (query.desc.method === 'find' && this.#executions.get(query.queryId)?.attempts) {
+      if (
+        query.desc.method === 'find' &&
+        queryPolicy(query.maintenance).rowSource === 'entities' &&
+        this.#executions.get(query.queryId)?.attempts
+      ) {
         return true
       }
     }
@@ -1979,20 +1809,13 @@ export class QueryStore<
     return readLocal(query, this.#localReadContext)
   }
 
-  /**
-   * Request several reconciles as one: every query is owed before any is planned, so
-   * none is answered from a slice about to be asked again, and slice owners are
-   * planned first, so reads they will cover can wait for them.
-   */
+  /** Date every invalidation before planning a fetch that could satisfy a waiting get. */
   #requestAll(
     requests: ReadonlyMap<string, { force?: boolean; causes?: readonly TraceCause[] }>,
   ): void {
     for (const queryId of requests.keys()) this.#require(queryId)
-    const isList = (queryId: string) => {
-      const query = this.#getQuery(queryId)
-      return query !== undefined && isLocallyMaintainedAllQuery(query)
-    }
-    const ordered = [...requests].sort(([a], [b]) => Number(isList(b)) - Number(isList(a)))
+    const isGet = (id: string) => Number(this.#getQuery(id)?.desc.method === 'get')
+    const ordered = [...requests].sort(([a], [b]) => isGet(a) - isGet(b))
     for (const [queryId, options] of ordered) this.#reconciliation.request(queryId, options)
   }
 
@@ -2059,11 +1882,13 @@ export class QueryStore<
     }
   }
 
-  // Optimistic mutation support: lanes always base on confirmed server entities.
-  #getSyncedEntity(serviceName: string, id: string | number): unknown {
-    const service = this.#state.get(serviceName)
-    if (!service) return null
-    return replicaOf(service).getSynced(entityKey(id)) ?? null
+  #ensureService(serviceName: string): ServiceState<TMeta> {
+    let service = this.#state.get(serviceName)
+    if (!service) {
+      service = createServiceState(this.#getIdReader(serviceName))
+      if (!this.#disposed) this.#state.set(serviceName, service)
+    }
+    return service
   }
 
   /**
@@ -2165,17 +1990,8 @@ export class QueryStore<
   ): Set<string> {
     if (this.#disposed || !serviceName) return new Set()
 
-    // initialise the service structure if needed
-    if (!this.getState().get(serviceName)) {
-      this.getState().set(serviceName, createServiceState(this.#getIdReader(serviceName)))
-    }
-
     const modifiedQueries = new Set<string>()
-    const touch = (queryId: string) => modifiedQueries.add(queryId)
-    const service = this.#state.get(serviceName)
-    if (service) {
-      fn(service, touch)
-    }
+    fn(this.#ensureService(serviceName), id => modifiedQueries.add(id))
     return modifiedQueries
   }
 

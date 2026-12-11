@@ -4,7 +4,6 @@ import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
 import { replicaOf } from './entityReplica.js'
 import { rebaseResponseData, type FetchRebasePlan } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
-import { commitQuery } from './queryRows.js'
 import {
   entityKey,
   type EntityKey,
@@ -16,22 +15,12 @@ import {
   type ServiceState,
   type TraceCause,
 } from './queryTypes.js'
-import {
-  isWholeRowAllQuery,
-  applyEventsToService,
-  diffCompleteSet,
-  isCompleteSetQuery,
-} from './windowMaintenance.js'
+import { isWholeRowAllQuery } from './windowMaintenance.js'
 
-export type StoreResponse<TMeta> =
+export type StoreResponse<TMeta> = (
   | QueryResponse<unknown, TMeta | undefined>
   | PageResponse<unknown[], TMeta>
-
-interface CompleteSetCommit {
-  previousEntities: Map<EntityKey, unknown>
-  nextItemIds: Set<EntityKey>
-  ignoredItemIds: ReadonlySet<EntityKey>
-}
+) & { omissions?: { kind: 'removed' | 'unknown'; ids: ReadonlySet<EntityKey> } }
 
 interface EntityAccess {
   getId: (item: unknown) => ItemId | undefined
@@ -41,14 +30,14 @@ interface EntityAccess {
 export interface FetchCommitPlan<TMeta> {
   query: Omit<Query<unknown, TMeta>, 'rows'> & { fetchedAt: number }
   entityEvents: QueuedEvent[]
-  completeSet: CompleteSetCommit | null
+  recheck: Set<string>
   replayEvents: readonly ProcessedCacheEvent[]
   deferredMutationLaneKeys: readonly string[]
   /** The response held a row that something confirmed after the request was sent. */
   overlapped: boolean
 }
 
-/** Plan against the confirmed lane bases and current overlays without mutating the cache. */
+/** Plan against confirmed rows and current overlays without mutating the cache. */
 export function buildFetchCommit<TMeta>({
   service,
   query,
@@ -82,16 +71,27 @@ export function buildFetchCommit<TMeta>({
   // would double-count off-page optimistic creates/removes in meta.total. Keep
   // queryMutationEvents for deferredMutationLaneKeys so rollbacks still reconcile.
   const overlayReplayEvents = source === 'cache' ? [] : queryMutationEvents
-  const latestEventById = new Map(rebasePlan.latestEventById)
-  for (const event of overlayReplayEvents) latestEventById.set(event.itemId, event)
+  // A server-owned answer may contain computed fields absent from other responses.
+  // Only a write or a confirmed deletion can change it before the next fetch.
+  const events = [...rebasePlan.events, ...overlayReplayEvents]
+  const applicable =
+    mode === 'fetch-owned'
+      ? events.filter(
+          event =>
+            event.mode !== 'server' ||
+            event.source === 'mutation' ||
+            (event.source === 'fetch' && event.type === 'removed'),
+        )
+      : events
+  const latestEventById = new Map<EntityKey, ProcessedCacheEvent>()
+  for (const event of applicable) latestEventById.set(event.itemId, event)
   // Only server events journaled during the fetch are newer than its response, so
   // only they keep a fetched row out of confirmed storage. An optimistic write that
   // started meanwhile lives in the overlay and says nothing about the server's row.
-  const latestServerEventById = new Map<EntityKey, ProcessedCacheEvent>()
+  const ignoredItemIds = new Set<EntityKey>()
   for (const event of rebasePlan.events) {
-    if (event.mode === 'server') latestServerEventById.set(event.itemId, event)
+    if (event.mode === 'server') ignoredItemIds.add(event.itemId)
   }
-  const ignoredItemIds = new Set(latestServerEventById.keys())
 
   // Observe the raw server page before concurrent events rebase its membership.
   // A later complete page can confirm the old bound is too small, but contains
@@ -114,7 +114,7 @@ export function buildFetchCommit<TMeta>({
   // A row the server returned and the query's own filter rejects shows the filter is
   // not one the client can evaluate. Judged on the raw response, before any rebase.
   const serverDecided =
-    source !== 'server' || !isWholeRowAllQuery(query)
+    query.serverDecided || source !== 'server' || !isWholeRowAllQuery(query)
       ? query.serverDecided
       : Array.isArray(result.data) &&
         result.data.some(item => query.maintenance.matchesLocal(item) === false)
@@ -176,33 +176,36 @@ export function buildFetchCommit<TMeta>({
     }
   }
 
-  let completeSet: CompleteSetCommit | null = null
-  if (source === 'server' && isCompleteSetQuery(query)) {
-    const previousEntities = new Map<EntityKey, unknown>()
-    for (const itemId of new Set([...query.rows.ids, ...replica.overlay.keys()])) {
-      const entity = replica.getSynced(itemId)
-      if (entity !== undefined) previousEntities.set(itemId, entity)
+  // The walk checks exactly the ids it missed. A row confirmed while it was out
+  // has better evidence than an omission, even if the row's value didn't change.
+  const recheck = new Set<string>()
+  if (result.omissions) {
+    for (const key of result.omissions.ids) {
+      if (ignoredItemIds.has(key)) continue
+      const item = replica.getSynced(key)
+      if (item === undefined) continue
+      if (sentAt !== undefined && replica.confirmedSince(key, sentAt)) {
+        overlapped = true
+        continue
+      }
+      if (result.omissions.kind === 'unknown') {
+        for (const id of service.itemQueryIndex.get(key) ?? []) {
+          const holder = service.queries.get(id)
+          if (holder && id !== query.queryId && holder.rows.kind === 'entities') recheck.add(id)
+        }
+        continue
+      }
+      entityEvents.push({
+        mode: 'server',
+        source: 'fetch',
+        serviceName: query.desc.serviceName,
+        type: 'removed',
+        item,
+        ...(cause === undefined ? {} : { cause }),
+      })
     }
-    const nextItemIds = new Set<EntityKey>()
-    for (const item of rawServerItems) {
-      const id = getId(item)
-      if (id !== undefined) nextItemIds.add(entityKey(id))
-    }
-    // A stale complete response cannot delete a newly created server row or resurrect a server removal.
-    for (const [itemId, event] of latestServerEventById) {
-      if (event.type === 'removed') nextItemIds.delete(itemId)
-      else nextItemIds.add(itemId)
-    }
-    completeSet = { previousEntities, nextItemIds, ignoredItemIds }
   }
 
-  const events = [...rebasePlan.events, ...overlayReplayEvents]
-  const replayEvents =
-    mode === 'entity'
-      ? events
-      : mode === 'fetch-owned'
-        ? events.filter(event => event.mode !== 'server' || event.source !== 'realtime')
-        : []
   const pageInfo = 'pageInfo' in result ? result.pageInfo : undefined
   return {
     query: {
@@ -213,7 +216,7 @@ export function buildFetchCommit<TMeta>({
       fetchedAt,
       state: {
         status: 'success',
-        data: rebased.data,
+        data: rebased,
         meta,
         ...(pageInfo ? { pageInfo } : {}),
         isFetching: false,
@@ -221,31 +224,9 @@ export function buildFetchCommit<TMeta>({
       },
     },
     entityEvents,
-    completeSet,
-    replayEvents,
+    recheck,
+    replayEvents: mode === 'entity' || mode === 'fetch-owned' ? applicable : [],
     deferredMutationLaneKeys: queryMutationEvents.map(event => event.mutationLaneKey),
     overlapped,
   }
-}
-
-/** Apply entities and query membership before the store publishes any effects. */
-export function applyFetchCommit<TMeta>(
-  service: ServiceState<TMeta>,
-  plan: FetchCommitPlan<TMeta>,
-  access: EntityAccess,
-): ProcessedCacheEvent[] {
-  const { query, completeSet } = plan
-  const processedEvents: ProcessedCacheEvent[] = []
-  applyEventsToService({
-    service,
-    serviceName: query.desc.serviceName,
-    events: plan.entityEvents,
-    ...access,
-    processedEvents,
-  })
-  commitQuery(service, query)
-  // Complete-set diffs establish membership; ordinary fetches only establish row values.
-  return completeSet
-    ? diffCompleteSet({ service, serviceName: query.desc.serviceName, ...completeSet })
-    : processedEvents
 }
