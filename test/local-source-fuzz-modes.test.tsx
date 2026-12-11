@@ -221,7 +221,7 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
     let missed = false
     const figbird = new Figbird({
       schema,
-      adapter: new FeathersAdapter(feathers),
+      adapter: new FeathersAdapter(feathers, { batchGets: true }),
       eventBatchInterval: BATCH,
       reconcileCooldown: COOLDOWN,
       reconnectJitter: 0,
