@@ -6,7 +6,6 @@ import type { QueryTelemetry } from './queryTelemetry.js'
 import type { Query, ServiceState } from './queryTypes.js'
 import type { ReconcileScheduler } from './reconcileScheduler.js'
 import { isWithinStaleTime } from './staleTime.js'
-import { isLocallyMaintainedAllQuery } from './windowMaintenance.js'
 
 /**
  * Where the store learns whether the tab is visible. Injectable for tests and
@@ -304,12 +303,7 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
     shouldMark: (query: Query<unknown, TMeta, unknown>) => boolean = () => true,
   ): void {
     for (const service of this.#host.getState().values()) {
-      if (service.materialized) {
-        const root = service.queries.get(service.materialized.queryId)
-        if (root && shouldMark(root)) this.#owe(root.queryId)
-      }
       for (const query of service.queries.values()) {
-        if (query.queryId === service.materialized?.queryId) continue
         if (this.#reconcilesAfterMissedEvents(query) && shouldMark(query)) {
           this.#owe(query.queryId)
         }
@@ -331,36 +325,19 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
   }
 
   #activePendingReconciliationQueries(): Array<{ queryId: string; force: boolean }> {
-    const queryIds = new Map<string, boolean>()
-    const lists = new Set<string>()
+    const queries: Array<{ queryId: string; force: boolean }> = []
     for (const service of this.#host.getState().values()) {
-      // Materialization roots reconcile even with no subscribers — every local read
-      // depends on their completeness, and events may have been missed while offline.
-      // A root waiting out a cooldown is owed too: forcing it here lets the trailing
-      // edge fetch it, where an unforced one would park it as inactive.
-      if (service.materialized) {
-        const root = service.queries.get(service.materialized.queryId)
-        if (root && this.#host.reconciliation.isOwed(root.queryId)) {
-          queryIds.set(root.queryId, true)
-          lists.add(root.queryId)
-        }
-      }
       for (const query of service.queries.values()) {
-        if (query.queryId === service.materialized?.queryId) continue
         if (
           this.#host.reconciliation.isPending(query.queryId) &&
           this.#reconcilesAfterMissedEvents(query) &&
           this.#host.listenerCount(query.queryId) > 0
         ) {
-          queryIds.set(query.queryId, false)
-          if (isLocallyMaintainedAllQuery(query)) lists.add(query.queryId)
+          queries.push({ queryId: query.queryId, force: false })
         }
       }
     }
-    // Lists go first, so the reads they will answer can wait for them.
-    return [...queryIds]
-      .map(([queryId, force]) => ({ queryId, force }))
-      .sort((a, b) => Number(lists.has(b.queryId)) - Number(lists.has(a.queryId)))
+    return queries
   }
 
   #refetchActiveQueries(

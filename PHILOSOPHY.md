@@ -20,7 +20,8 @@ authoritative says exactly which part of it is complete. Figbird has neither:
 
 - **It holds slices.** A window of people, the job roles for those people, one person's time
   away. It never holds "all of people". Answering a new query from slices means proving the
-  slices cover it, and that proof is where almost every hard bug has lived.
+  slices cover it, and that proof is where almost every hard bug has lived. Figbird no longer
+  tries: every query asks the server for its own answer.
 - **The server decides things the client can't see.** Permissions, default filters, virtual
   fields, temporal views and custom operators all live in server hooks. A filter the client
   sends is not always the filter the server applied.
@@ -41,30 +42,38 @@ truth for us, and Figbird is built around it.
    else Figbird does is an optimization on top of that, and must never be the only way to reach
    a correct state.
 
-2. **Membership comes from the server.** A query's rows are the ones a server response
-   returned, maintained by events. The entity store shares row *values* between queries. The
-   only shared *membership* is a filter the server answered completely (an `.all()`), which is
-   recorded by filter, not by query, so no query can vouch for another.
+2. **Membership comes from the server.** A query's rows are the ones its own server response
+   returned, maintained by events. The entity store shares row *values* between queries. It
+   never shares *membership*: a response updates the rows other queries already show, but it
+   adds no row to another query's list, and no list answers for another query.
 
 3. **Events are hints, not a log.** An event may patch a row everywhere it is shown. It may
    update a list when the effect is provable from what the list already holds. Otherwise it
    marks the list stale and the list refetches.
 
-4. **Local answers need a short proof.** The cache may answer a read without a request only when
+4. **Local answers need a short proof.** The cache may start a read without a request only when
    the reason fits in a sentence:
-   - a `get(id)` of a row that is cached;
-   - a relation leaf whose ids are all cached;
-   - a find on rows that a loaded `.all()` holds completely.
+   - a `get(id)` of a row some query already loaded;
+   - a find pinned to ids, such as a relation leaf, whose ids are all cached;
+   - a `get(id)` of a row the client has just created and the server has not confirmed yet.
 
-   If the proof needs bookkeeping about other queries' states, timing, or in-flight requests, the
-   read should go to the server instead.
+   Each of these names its rows by id, so there is no membership to prove. The cached row is as
+   fresh as the query that fetched it, and `staleTime` decides whether to revalidate, as for any
+   warm query. A read that asks *which* rows match goes to the server, even when a loaded list
+   happens to hold all of them.
 
 5. **Windows are the default shape, so they must hold.** Screens load a window and its
-   relations, then load more as the user opens things. What is already cached is reused, not
-   reloaded. A window is correct because the server returned it. Local window updates are
-   limited to effects provable from the rows on screen: a visible row changed, a row sorts
-   strictly inside the loaded run, the last page is underfilled. Anything else refetches the
-   window.
+   relations, then load more as the user opens things. A window is correct because the server
+   returned it. Local updates are limited to what the page itself proves:
+   - A first page that is not full holds the whole set, so it is kept like an `.all()` list.
+   - On any page, a patch to a shown row that still matches and sorts in the same place updates
+     in place.
+   - On a full first page, a row new to the set that sorts inside the page is placed and the
+     last row dropped. One that sorts after the page only raises the total.
+
+   Anything else refetches the page: a shown row removed, filtered out or re-sorted on a full
+   page, a matching row removed that is not shown, any other change on a later page, a tie with
+   the last row, a row whose earlier membership is unknown.
 
 6. **Prefer the asymmetric trade.** When a mechanism saves a request but its correctness depends
    on every interleaving of events, responses, reconnects and mutations, a refetch is the better
@@ -77,27 +86,24 @@ truth for us, and Figbird is built around it.
 
 ## How the store is layered
 
-Three layers, each derived from the one before:
+Two layers, the second derived from the first:
 
 1. **Rows.** Confirmed server rows and pending optimistic changes are kept apart. The rows
    queries see are the confirmed rows with pending changes applied on top. An optimistic write
    never modifies a confirmed row, so rejecting one just drops it. Each confirmed row also
    records when the server last confirmed it, so a copy cached before a reconnect, or one a
    later request has since refreshed, is never taken for the server's current word.
-2. **Coverage.** Which filters are completely loaded, and as of when. Only a server response
-   for that filter, or a broader trusted filter, can mark one complete. A filter the server
-   contradicts (it returns a row the filter rejects) covers nothing: that list keeps the
-   server's rows and asks again when they may have changed.
-3. **Queries.** A query shows its own server page, kept current by events. An `.all()` list
-   whose coverage is trusted is a view of that coverage record, as is any narrower read the
-   record covers. While it owes a refetch it keeps its last rows current on its own until
-   the response replaces both. The fuzz tests check at every step that a settled list and
-   its coverage record hold the same rows.
+2. **Queries.** A query shows its own server answer, kept current by events. An `.all()` list
+   holds the complete set for its filter, so events add, remove and re-sort its rows whenever
+   the client can evaluate the filter and sort. A list the server contradicts (it returns a row
+   the filter rejects) becomes server-decided: it keeps the server's rows and asks again when
+   they may have changed. A page follows principle 5.
 
-Each layer records its own facts when they happen. A cause for doubt (a reconnect, a failed
-fetch, an event that can't be placed) is counted by whoever learns it. Scheduling a refetch
-for later never counts it again, which is what lets two lists with one filter share one
-request.
+Beside them a small sync ledger records one fact per query: whether its own last server answer
+is newer than the last reconnect, the last `figbird.refetch(service)` and the last reason it
+was given to check again. A cause for doubt (a reconnect, a failed fetch, an event that can't
+be placed) is counted once, when it is learned. Scheduling a refetch for later never counts it
+again.
 
 `queryStore.ts` is where these meet the fetch runner, the event queue, mutation lanes and the
 reconcile scheduler. Most of its difficulty is the order of steps when a response or an event
@@ -107,30 +113,44 @@ batch lands. That order is inherent to the promises below, and the fuzz tests ar
 
 Local reads from filtered lists (0.25.4) took several rounds of review to get right. Each round
 added a rule for one interleaving, and the next review found another: a list that was mid-refetch,
-owed a refetch, read from its own twin, or answered by an older response. The lesson is
-principle 4: once a local answer depends on the state of other queries, the cost is not the
-code, it is the number of orderings that code must survive. Recording coverage by filter
-(layer 2) is what removed the twin and chain cases for good.
+owed a refetch, read from its own twin, or answered by an older response. Recording coverage by
+filter in place of by query removed the twin and chain cases, and the reviews kept finding more.
 
-## What we tried to remove, and why it stayed
+In December 2026 we removed list coverage entirely. A list no longer answers any other query,
+and a find that is a subset of a loaded list (a narrower filter, a page of it) costs a request.
+The lesson is principle 4: once a local answer depends on the state of other queries, the cost
+is not the code, it is the number of orderings that code must survive.
 
-In December 2026 we went looking for mechanisms to delete in favour of a plain refetch. Most
-turned out to be earning their place:
+## What we tried to remove, and what stayed
+
+In December 2026 we went looking for mechanisms to delete in favour of a plain refetch. The
+first pass kept most of them. The second removed everything that existed to let one list answer
+for another query.
+
+Stayed:
 
 - **Replaying events over a response.** It does not save a request: Figbird refetches after a
   race either way. It keeps the list right in between. Without it a row you just created
   vanishes for one round trip, or a list never finishes loading while events keep arriving.
-- **Reads waiting on a list that is refetching.** Without it, a page of thirty cards sends
-  thirty-one requests on a reconnect that missed events, where one is enough.
-- **Re-asking the holders of a row a list refetch dropped.** It only matters when a write emits
-  no event, but without it the stale row never heals, which breaks principle 7.
-- **A list vouching for its own twin.** Removed, by recording coverage per filter: two lists
-  with the same filter share one record, so neither can confirm the other. A narrower list
-  filled from a broader one still answers reads narrower than itself.
 
-The library's size follows from what it promises: normalized rows, live updates, lists that
-answer narrower reads, optimistic writes, windows and relations. The bugs have come from pairs
-of those meeting, so the way to fewer bugs is fewer promises or clearer layers, not less code.
+Removed:
+
+- **Lists answering other reads.** An unfiltered `.all()` no longer stands in for the service,
+  and a filtered one no longer answers narrower finds. The cost is one request for each such
+  read. An `.all()` nobody subscribes to is no longer refetched in the background either.
+- **Reads waiting on a list that is refetching.** There is nothing left to wait for. The cost: a
+  reconnect that missed events, or `figbird.refetch(service)`, refetches each active query, so
+  a page of thirty cards sends thirty-one requests where one used to be enough.
+- **Re-asking the holders of a row a list refetch dropped.** Each query relies on its own
+  refetch. The cost: when a write emits no event, another query still showing the row stays
+  stale. It heals on that query's own next fetch (a remount past `staleTime`, a reconnect, a
+  `refetch`), not at once.
+- **A list vouching for its own twin.** Gone with coverage: no list vouches for anything.
+
+The library's size follows from what it promises: normalized rows, live updates, optimistic
+writes, windows and relations. The bugs have come from pairs of those meeting, so the way to
+fewer bugs is fewer promises or clearer layers, not less code. Lists that answer narrower reads
+was the promise we withdrew.
 
 ## When a sync engine would be the right move
 
@@ -139,17 +159,17 @@ pieces that would change the answer, cheapest first, and what each would let Fig
 
 - **A per-recipient event sequence with replay.** The client already learns at login whether it
   missed events. Replay would let it fetch the gap instead of refetching active queries. This is
-  the one piece that could delete client code (the sync stamps, the waiting reads, the re-asking
-  of holders), but only if the guarantee is absolute. If any write can skip the stream, the
+  the one piece that could delete client code (the sync ledger and the reconnect refetch of
+  every active query), but only if the guarantee is absolute. If any write can skip the stream, the
   fallback stays and both paths must be maintained.
 - **Transaction ids on events and snapshots on responses.** The client could know exactly whether
   a response includes a change, in place of comparing `updatedAt`. The replay over responses
   stays. Worth it only if that approximation causes visible errors, because every write path must carry the
   id and the client still needs a fallback for events without one.
 - **Server-declared coverage.** The server states the exact filter it applied, or that it can't
-  vouch. Needed only if lists are to answer other queries beyond the short proofs in principle
-  4. It requires the server to know that no hook, permission rule or custom query shaped the
-  result, which is the fragile part.
+  vouch. Needed only if lists are to answer other queries again, which they stopped doing in
+  December 2026. It requires the server to know that no hook, permission rule or custom query
+  shaped the result, which is the fragile part.
 - **A real replica.** Row-level change feed, permissions as data, queries registered with the
   server. At that point Figbird's read model would be the wrong tool and an existing engine the
   right one.

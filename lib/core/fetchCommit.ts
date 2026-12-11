@@ -19,7 +19,6 @@ import {
 import {
   isWholeRowAllQuery,
   applyEventsToService,
-  canMaterializeService,
   diffCompleteSet,
   isCompleteSetQuery,
 } from './windowMaintenance.js'
@@ -43,7 +42,6 @@ export interface FetchCommitPlan<TMeta> {
   query: Omit<Query<unknown, TMeta>, 'rows'> & { fetchedAt: number }
   entityEvents: QueuedEvent[]
   completeSet: CompleteSetCommit | null
-  materialize: boolean
   replayEvents: readonly ProcessedCacheEvent[]
   deferredMutationLaneKeys: readonly string[]
   /** The response held a row that something confirmed after the request was sent. */
@@ -223,7 +221,6 @@ export function buildFetchCommit<TMeta>({
     },
     entityEvents,
     completeSet,
-    materialize: completeSet !== null && canMaterializeService(query),
     replayEvents,
     deferredMutationLaneKeys: queryMutationEvents.map(event => event.mutationLaneKey),
     overlapped,
@@ -245,9 +242,6 @@ export function applyFetchCommit<TMeta>(
     ...access,
     processedEvents,
   })
-  if (plan.materialize) {
-    service.materialized = { queryId: query.queryId, fetchedAt: query.fetchedAt }
-  }
   commitQuery(service, query)
   // Complete-set diffs establish membership; ordinary fetches only establish row values.
   return completeSet

@@ -220,15 +220,6 @@ export interface ServiceState<TMeta = Record<string, unknown>> {
   itemQueryIndex: Map<EntityKey, Set<string>>
   /** IDs whose last query reference just dropped; drained into QueryStore's unreferenced LRU. */
   droppedEntityIds?: Set<EntityKey>
-  /**
-   * Set when an unfiltered allPages fetch (a filterless `.all()`) succeeded: the
-   * root query owns the complete row membership, realtime maintains it, and
-   * matcher-decidable finds are answered locally without a roundtrip. The entity
-   * cache may also contain rows fetched by unrelated queries, so it is not itself
-   * the membership source. A *filtered* `.all()` is complete only for its own query
-   * and never sets this.
-   */
-  materialized?: { queryId: string; fetchedAt: number }
 }
 
 /**

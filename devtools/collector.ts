@@ -178,7 +178,6 @@ export interface DevtoolsCacheEntity {
 
 export interface DevtoolsCacheService {
   serviceName: string
-  materialized?: { queryId: string; fetchedAt: number }
   entities: DevtoolsCacheEntity[]
 }
 

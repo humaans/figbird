@@ -1,7 +1,7 @@
 import type { QueryResponse } from '../adapters/adapter.js'
-import type { CoverageLedger, CoverageQuery, CoverageSlice } from './coverageLedger.js'
 import { queryPolicy } from './queryMaintenance.js'
 import { commitQuery } from './queryRows.js'
+import type { SyncLedger } from './syncLedger.js'
 import {
   entityKey,
   queryOfParams,
@@ -12,14 +12,16 @@ import {
   type Query,
   type ServiceState,
 } from './queryTypes.js'
-import { sameValue } from './valueEquality.js'
-import { windowLimit } from './windowMaintenance.js'
+
+/** The parts of a query a local read needs, available before the query is stored. */
+export type ReadableQuery<TMeta extends Record<string, unknown> = Record<string, unknown>> = Pick<
+  Query<unknown, TMeta, unknown>,
+  'queryId' | 'desc' | 'config' | 'maintenance'
+>
 
 export interface LocalReadContext<TMeta extends Record<string, unknown>> {
-  readonly coverage: CoverageLedger
+  readonly sync: SyncLedger
   service(serviceName: string): ServiceState<TMeta> | undefined
-  /** The `seq` the query's fetch in flight read when it started, if one is in flight. */
-  inFlightSyncedAt(queryId: string): number | undefined
   hasOptimisticCreate(serviceName: string, id: ItemId): boolean
   /** Whether `field` holds the id the service's entity cache is keyed by. */
   isIdField(serviceName: string, field: string): boolean
@@ -29,25 +31,10 @@ export interface LocalReadContext<TMeta extends Record<string, unknown>> {
 
 type Compare = NonNullable<Query['maintenance']['compare']>
 
-/** A read answered from local state, and the slice/seq it is known current as of. */
+/** A get answered from a row the client created and the server has not confirmed yet. */
 export interface LocalAnswer<TMeta> {
   response: QueryResponse<unknown, TMeta | undefined>
-  syncedAt: number | undefined
-  fetchedAt?: number | undefined
-  /** The coverage slice the answer was projected from, for a find. */
-  sliceKey?: string
 }
-
-/**
- * How a reconcile can be answered: from a trusted slice now, by waiting on a
- * slice whose server fetch is already out, confirmed removed by the root, or via network.
- */
-export type ReconcilePlan<TMeta> =
-  | { kind: 'local'; answer: LocalAnswer<TMeta> }
-  | { kind: 'wait'; sliceKey: string }
-  /** A get already showing that its row is gone, which the trusted root confirms. */
-  | { kind: 'removed' }
-  | { kind: 'network' }
 
 /** How a query starts when local state already holds its answer. */
 export interface CacheSeed<TMeta> {
@@ -56,9 +43,6 @@ export interface CacheSeed<TMeta> {
   meta?: TMeta
   /** When the seeded rows were last fetched; undefined when no settled query vouches for them. */
   fetchedAt: number | undefined
-  /** The `seq` the rows are current as of, when a trusted slice answered them. */
-  syncedAt?: number | undefined
-  sliceKey?: string
 }
 
 /**
@@ -67,7 +51,7 @@ export interface CacheSeed<TMeta> {
  * so the server's real error shape is preserved.
  */
 function cachedGetRow<TMeta extends Record<string, unknown>>(
-  query: CoverageQuery<TMeta>,
+  query: ReadableQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
 ): { service: ServiceState<TMeta>; id: ItemId; entity: unknown } | null {
   const desc = query.desc
@@ -92,23 +76,19 @@ function cachedGetRow<TMeta extends Record<string, unknown>>(
  * loading state or Suspense fallback.
  */
 export function seedFromCache<TMeta extends Record<string, unknown>>(
-  query: CoverageQuery<TMeta>,
+  query: ReadableQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
 ): CacheSeed<TMeta> | null {
   if (query.config.skip || queryPolicy(query.maintenance).rowSource !== 'entities') return null
   if (query.desc.method === 'get') {
     const cached = cachedGetRow(query, ctx)
     if (!cached) return null
-    const slice = ctx.coverage.coveringSliceForGet(query.desc.serviceName, cached.id)
-    const fetchedAt =
-      slice?.fetchedAt ?? rowFetchedAt(cached.service, query.desc.serviceName, cached.id, ctx)
     return {
       data: cached.entity,
-      fetchedAt,
-      ...(slice ? { syncedAt: slice.syncedAt } : {}),
+      fetchedAt: rowFetchedAt(cached.service, query.desc.serviceName, cached.id, ctx),
     }
   }
-  return seedCoveredFind(query, ctx) ?? seedPinnedFind(query, ctx)
+  return seedPinnedFind(query, ctx)
 }
 
 /** When a settled, synced query last fetched this row, or undefined when none vouches for it. */
@@ -127,7 +107,7 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
       owner.state.error !== null ||
       owner.maintenance.isProjection ||
       queryPolicy(owner.maintenance).responseMode === 'snapshot' ||
-      !ctx.coverage.isQuerySynced(serviceName, queryId)
+      !ctx.sync.isQuerySynced(serviceName, queryId)
     ) {
       continue
     }
@@ -137,156 +117,54 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
 }
 
 /**
- * Answer a read locally when a trusted slice in `CoverageLedger` covers it
- * (or for a pending optimistic create on `get`).
+ * Answer a get from a row the client created and the server has not confirmed yet:
+ * asking the server for it would fail.
  */
 export function readLocal<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
   ctx: LocalReadContext<TMeta>,
-  {
-    slices,
-    allowOwnSlice = true,
-  }: { slices?: readonly CoverageSlice[]; allowOwnSlice?: boolean } = {},
-): LocalAnswer<TMeta> | null {
-  if (query.desc.method === 'get') return readLocalGet(query, ctx)
-  const compare = localFindOrder(query)
-  const service = ctx.service(query.desc.serviceName)
-  if (!compare || !service) return null
-  const slice = ctx.coverage.coveringSliceForFind(query, slices, allowOwnSlice)
-  if (!slice) return null
-  const selected = selectFind(
-    query,
-    { service, ids: slice.rowIds, compare },
-    windowLimit(query),
-    ctx,
-  )
-  return (
-    selected && {
-      response: selected,
-      syncedAt: slice.syncedAt,
-      fetchedAt: slice.fetchedAt,
-      sliceKey: slice.key,
-    }
-  )
-}
-
-function readLocalGet<TMeta extends Record<string, unknown>>(
-  query: Query<unknown, TMeta, unknown>,
-  ctx: LocalReadContext<TMeta>,
 ): LocalAnswer<TMeta> | null {
   const cached = cachedGetRow(query, ctx)
-  if (!cached) return null
-  const response = { data: cached.entity } as QueryResponse<unknown, TMeta | undefined>
-  const slice = ctx.coverage.coveringSliceForGet(query.desc.serviceName, cached.id)
-  if (slice) return { response, syncedAt: slice.syncedAt, fetchedAt: slice.fetchedAt }
   if (
-    queryPolicy(query.maintenance).mergeEvents &&
-    ctx.hasOptimisticCreate(query.desc.serviceName, cached.id)
+    !cached ||
+    !queryPolicy(query.maintenance).mergeEvents ||
+    !ctx.hasOptimisticCreate(query.desc.serviceName, cached.id)
   ) {
-    return { response, syncedAt: undefined }
+    return null
   }
-  return null
+  return { response: { data: cached.entity } as QueryResponse<unknown, TMeta | undefined> }
 }
 
-/**
- * Single decision gate for settling a reconcile:
- * answer locally from a trusted slice, wait on a refetching slice, confirm
- * removal via the root slice, or fetch from the server.
- */
-export function planReconcile<TMeta extends Record<string, unknown>>(
-  query: Query<unknown, TMeta, unknown>,
-  ctx: LocalReadContext<TMeta>,
-): ReconcilePlan<TMeta> {
-  const answer = readLocal(query, ctx)
-  if (answer) return { kind: 'local', answer }
-  const service = ctx.service(query.desc.serviceName)
-  if (service && ctx.coverage.isGetConfirmedRemoved(query, service)) {
-    return { kind: 'removed' }
-  }
-  const landing =
-    service && ctx.coverage.landingSlice(query, service, queryId => ctx.inFlightSyncedAt(queryId))
-  return landing ? { kind: 'wait', sliceKey: landing.key } : { kind: 'network' }
-}
-
-/** Commit a local projection onto `query` and record its coverage derivation. */
+/** Commit a local answer onto `query`. */
 export function commitLocalAnswer<TMeta extends Record<string, unknown>>(
   service: ServiceState<TMeta>,
   query: Query<unknown, TMeta, unknown>,
   answer: LocalAnswer<TMeta>,
-  coverage: CoverageLedger,
 ): 'changed' | 'unchanged' {
-  const { data, meta } = answer.response as { data: unknown; meta?: TMeta }
-  const previous = query.state.data
-  const same =
-    query.state.status === 'success' &&
-    (Array.isArray(previous) && Array.isArray(data)
-      ? previous.length === data.length && previous.every((row, index) => row === data[index])
-      : previous === data) &&
-    (meta === undefined || sameValue(query.state.meta, meta))
-  if (!same) {
-    commitQuery(service, {
-      ...query,
-      state: {
-        status: 'success',
-        data,
-        meta: meta ?? query.state.meta,
-        isFetching: query.state.isFetching,
-        error: null,
-      },
-    })
-  }
-  const live = service.queries.get(query.queryId) ?? query
-  coverage.commitLocalQuery(live, answer.sliceKey, answer.syncedAt, answer.fetchedAt)
-  return same ? 'unchanged' : 'changed'
-}
-
-export function hasCoveredFindSource<TMeta extends Record<string, unknown>>(
-  query: Query<unknown, TMeta, unknown>,
-  ctx: LocalReadContext<TMeta>,
-  slices?: readonly CoverageSlice[],
-): boolean {
-  if (query.desc.method !== 'find' || !localFindOrder(query)) return false
-  return ctx.coverage.coveringSliceForFind(query, slices, true) !== null
-}
-
-/** Recompute a find purely from its covering slice when one is trusted. */
-export function reapplyCoveredFind<TMeta extends Record<string, unknown>>(
-  service: ServiceState<TMeta>,
-  query: Query<unknown, TMeta>,
-  ctx: LocalReadContext<TMeta>,
-  slices?: readonly CoverageSlice[],
-): 'unavailable' | 'unchanged' | 'changed' {
-  if (!ctx.coverage.canReapply(query)) return 'unavailable'
-  const answer = readLocal(query, ctx, { ...(slices ? { slices } : {}), allowOwnSlice: true })
-  return answer ? commitLocalAnswer(service, query, answer, ctx.coverage) : 'unavailable'
+  const { data } = answer.response
+  if (query.state.status === 'success' && query.state.data === data) return 'unchanged'
+  commitQuery(service, {
+    ...query,
+    state: {
+      status: 'success',
+      data,
+      meta: query.state.meta,
+      isFetching: query.state.isFetching,
+      error: null,
+    },
+  })
+  return 'changed'
 }
 
 function localFindOrder<TMeta extends Record<string, unknown>>(
-  query: CoverageQuery<TMeta>,
+  query: ReadableQuery<TMeta>,
 ): Compare | null {
   if (query.desc.method !== 'find' || query.desc.page) return null
   const config = query.config as FindQueryConfig<unknown, unknown>
   if (config.fetchPolicy === 'network-only') return null
-  if (query.serverDecided || query.maintenance.classification === 'server-authoritative')
-    return null
+  if (query.maintenance.classification === 'server-authoritative') return null
   if (query.maintenance.compare) return query.maintenance.compare
   return config.allPages ? keepOrder : null
-}
-
-/** Keep an unordered `.all()`'s existing row order so rows don't jump on updates. */
-function keepShownOrder<TMeta extends Record<string, unknown>>(
-  query: CoverageQuery<TMeta>,
-  service: ServiceState<TMeta>,
-  rows: unknown[],
-): void {
-  const shown = 'rows' in query ? (query as Query<unknown, TMeta, unknown>).rows.ids : []
-  if (shown.length === 0) return
-  const position = new Map(shown.map((id, index) => [id, index]))
-  const rank = (row: unknown): number => {
-    const id = service.getId(row)
-    return (id === undefined ? undefined : position.get(entityKey(id))) ?? shown.length
-  }
-  rows.sort((a, b) => rank(a) - rank(b))
 }
 
 function keepOrder(): number {
@@ -295,7 +173,7 @@ function keepOrder(): number {
 
 /** Filter, order, and window candidate rows from a complete slice. */
 function selectFind<TMeta extends Record<string, unknown>>(
-  query: CoverageQuery<TMeta>,
+  query: ReadableQuery<TMeta>,
   source: { service: ServiceState<TMeta>; ids: Iterable<EntityKey>; compare: Compare },
   limit: number | undefined,
   ctx: LocalReadContext<TMeta>,
@@ -312,7 +190,6 @@ function selectFind<TMeta extends Record<string, unknown>>(
     if (match) rows.push(entity)
   }
   rows.sort(source.compare)
-  if (source.compare === keepOrder) keepShownOrder(query, source.service, rows)
   const total = rows.length
   const data = rows.slice(skip, limit !== undefined ? skip + limit : undefined)
   return {
@@ -321,39 +198,8 @@ function selectFind<TMeta extends Record<string, unknown>>(
   }
 }
 
-function seedCoveredFind<TMeta extends Record<string, unknown>>(
-  query: CoverageQuery<TMeta>,
-  ctx: LocalReadContext<TMeta>,
-): CacheSeed<TMeta> | null {
-  const compare = localFindOrder(query)
-  const service = ctx.service(query.desc.serviceName)
-  if (!compare || !service) return null
-  const config = query.config as FindQueryConfig<unknown, unknown>
-  const limit = config.allPages ? undefined : query.maintenance.limit
-  const slice = ctx.coverage.coveringSliceForFind(query, undefined, true)
-  if (slice) {
-    const selected = selectFind(query, { service, ids: slice.rowIds, compare }, limit, ctx)
-    return (
-      selected && {
-        ...selected,
-        fetchedAt: slice.fetchedAt,
-        syncedAt: slice.syncedAt,
-        sliceKey: slice.key,
-      }
-    )
-  }
-  // A slice refetching after it may have gone stale: seed from its rows without
-  // vouching for freshness so the read waits for the slice to land.
-  const landing = ctx.coverage.landingSlice(query, service, queryId =>
-    ctx.inFlightSyncedAt(queryId),
-  )
-  if (!landing) return null
-  const selected = selectFind(query, { service, ids: landing.rowIds, compare }, limit, ctx)
-  return selected && { ...selected, fetchedAt: undefined }
-}
-
 function pinnedIds<TMeta extends Record<string, unknown>>(
-  query: CoverageQuery<TMeta>,
+  query: ReadableQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
 ): { field: string; ids: ItemId[] } | null {
   const isId = (value: unknown): value is ItemId =>
@@ -371,7 +217,7 @@ function pinnedIds<TMeta extends Record<string, unknown>>(
 }
 
 function seedPinnedFind<TMeta extends Record<string, unknown>>(
-  query: CoverageQuery<TMeta>,
+  query: ReadableQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
 ): CacheSeed<TMeta> | null {
   const compare = localFindOrder(query)

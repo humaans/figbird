@@ -69,10 +69,9 @@ input rather than only inspecting a value.
 
 ## Cache inspection and editing
 
-The page bridge exposes a serialized projection of each service's normalized entities,
-their current query memberships, and complete-set materialization marker. The collector
-adds session-local provenance from cache-update events (fetch, realtime, mutation,
-optimistic projection, or devtools edit).
+The page bridge exposes a serialized projection of each service's normalized entities
+and their current query memberships. The collector adds session-local provenance from
+cache-update events (fetch, realtime, mutation, optimistic projection, or devtools edit).
 
 An attached extension session may replace one existing entity in memory. The edited
 JSON must retain the same entity ID. Figbird reapplies locally decidable query results
