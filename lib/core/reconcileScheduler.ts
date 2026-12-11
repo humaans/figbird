@@ -15,6 +15,8 @@ type Decision = 'inactive' | 'deferred-hidden' | 'fetch-now' | 'coalesced'
 
 export type ReconcilePreparation =
   | { kind: 'local'; changed: boolean }
+  /** A request now out may answer it; the host requests it again when that one ends. */
+  | { kind: 'wait' }
   | { kind: 'missing' | 'inactive' | 'hidden' | 'network' }
 
 interface SchedulerHost {
@@ -86,7 +88,13 @@ export class ReconcileScheduler {
       return
     }
     const disposition = prepared.kind
-    if (disposition === 'inactive' || disposition === 'hidden') {
+    if (disposition === 'wait') {
+      this.#set(queryId, {
+        lastAt: entry?.lastAt,
+        request: { kind: 'pending', force, causes: merged },
+      })
+      this.#host.decision(queryId, 'coalesced', merged)
+    } else if (disposition === 'inactive' || disposition === 'hidden') {
       this.#set(queryId, {
         lastAt: entry?.lastAt,
         request: {

@@ -72,6 +72,17 @@ export class SyncLedger {
     return syncedAt >= Math.max(service.trustedFrom, service.requiredAt.get(queryId) ?? 0)
   }
 
+  /**
+   * The count `ownerId`'s answer was requested at, when that answer is current and was
+   * requested after `queryId` was last asked to check its rows.
+   */
+  answeredSince(serviceName: string, ownerId: string, queryId: string): number | undefined {
+    if (!this.isQuerySynced(serviceName, ownerId)) return undefined
+    const service = this.#services.get(serviceName)!
+    const syncedAt = service.syncedAt.get(ownerId)!
+    return syncedAt >= (service.requiredAt.get(queryId) ?? 0) ? syncedAt : undefined
+  }
+
   #ensure(serviceName: string): ServiceSync {
     let service = this.#services.get(serviceName)
     if (!service) {

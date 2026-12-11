@@ -125,7 +125,7 @@ for (const order of ['sorted-first', 'plain-first'] as const) {
   })
 }
 
-test('figbird.refetch(service) reaches the server for reads an unmounted list could answer', async t => {
+test('figbird.refetch(service) reaches the server when an unmounted list holds the rows', async t => {
   const { figbird, feathers } = createTestApp(
     schema,
     { people: { data: { 1: ada, 2: grace, 3: alan } } },
@@ -158,7 +158,7 @@ test('figbird.refetch(service) reaches the server for reads an unmounted list co
     ['Ada', 'Alan T.'],
     'the page',
   )
-  t.is(people.counts.get, gets + 1, 'the get asked the server')
+  t.is(people.counts.get, gets, "the page's refetch brought the get's row back")
 })
 
 function deferredP<T>() {

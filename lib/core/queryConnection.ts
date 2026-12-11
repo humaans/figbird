@@ -325,7 +325,7 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
   }
 
   #activePendingReconciliationQueries(): Array<{ queryId: string; force: boolean }> {
-    const queries: Array<{ queryId: string; force: boolean }> = []
+    const queries: Array<{ queryId: string; force: boolean; get: boolean }> = []
     for (const service of this.#host.getState().values()) {
       for (const query of service.queries.values()) {
         if (
@@ -333,11 +333,12 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
           this.#reconcilesAfterMissedEvents(query) &&
           this.#host.listenerCount(query.queryId) > 0
         ) {
-          queries.push({ queryId: query.queryId, force: false })
+          queries.push({ queryId: query.queryId, force: false, get: query.desc.method === 'get' })
         }
       }
     }
-    return queries
+    // Finds first: a get whose row one of them brings back needs no request.
+    return queries.sort((a, b) => Number(a.get) - Number(b.get))
   }
 
   #refetchActiveQueries(

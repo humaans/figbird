@@ -143,9 +143,12 @@ Removed:
 - **Lists answering other reads.** An unfiltered `.all()` no longer stands in for the service,
   and a filtered one no longer answers narrower finds. The cost is one request for each such
   read. An `.all()` nobody subscribes to is no longer refetched in the background either.
-- **Reads waiting on a list that is refetching.** There is nothing left to wait for. The cost: a
-  reconnect that missed events, or `figbird.refetch(service)`, refetches each active query, so
-  a page of thirty cards sends thirty-one requests where one used to be enough.
+- **Reads waiting on the list that covers them.** Replaced by a rule about rows, with no
+  list matching: a get that owes a refetch needs no request once any other query's answer has
+  brought its row back since. After a reconnect or `figbird.refetch(service)` finds go first,
+  and a get waits only while a find on its service has a request out. If that find fails or
+  comes back without the row, the get asks for itself. Narrower finds get no such help: each
+  refetches itself.
 - **Re-asking the holders of a row a list refetch dropped.** Each query relies on its own
   refetch. The cost: when a write emits no event, another query still showing the row stays
   stale. It heals on that query's own next fetch (a remount past `staleTime`, a reconnect, a
