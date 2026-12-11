@@ -366,6 +366,9 @@ ask the server about the rest (`lib/core/windowDecision.ts`):
 - Everything else refetches the page: a shown row removed, filtered out or re-sorted on a full
   page, a removal of a matching row that is not shown, anything on a `$skip > 0` page other than
   the in-place update, a tie with the last row, and a row whose earlier membership is unknown.
+  The page keeps its rows until the new page lands and replaces it whole. Only the user's own
+  optimistic removal or filter-out hides the row at once, leaving the page one row short until
+  the server fills it.
 
 Sort position is judged by `$sort`, falling back to the configured `defaultSort` (the backend's
 implicit order — a correctness contract like custom operators).
