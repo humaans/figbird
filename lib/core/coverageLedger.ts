@@ -35,8 +35,15 @@ export interface NormalizedSliceParams {
  * One canonical complete filter slice on a service.
  *
  * Keyed by canonical filter predicate (stripping `$sort` and normalizing pure
- * non-null `$in` sets), NOT by `queryId`. UI queries project from slices and
- * never vouch for one another:
+ * non-null `$in` sets), NOT by `queryId`, so queries never vouch for one another.
+ *
+ * A list and its slice relate in one of two ways. While the slice is trusted, the
+ * list is a view of it: every event updates the slice and the list is recomputed
+ * from it, as is any narrower read it covers. While the slice owes a refetch, the
+ * list keeps its last rows current from events on its own until the response
+ * replaces both. `QueryStore.checkCoverage` checks the first, and the fuzz tests
+ * call it at every step.
+ *
  *
  * - I4 (Query-Independent Coverage): `syncedAt` is set only by a server commit
  *   of this slice or by a strictly broader trusted slice. Because narrowing over
@@ -194,10 +201,6 @@ export class CoverageLedger {
 
   seq(serviceName: string): number {
     return this.#services.get(serviceName)?.seq ?? 0
-  }
-
-  trustedFrom(serviceName: string): number {
-    return this.#services.get(serviceName)?.trustedFrom ?? 0
   }
 
   /** Register a locally-maintained `.all()` query as an owner of its canonical slice. */
@@ -673,11 +676,6 @@ export class CoverageLedger {
     if (!root) return false
     const key = entityKey(query.desc.resourceId)
     return !serviceState.entities.has(key) && !root.rowIds.has(key)
-  }
-
-  /** Return slice key owned by `queryId`, if any. */
-  sliceKeyForQuery(serviceName: string, queryId: string): string | undefined {
-    return this.#services.get(serviceName)?.querySliceKey.get(queryId)
   }
 
   /** Check whether `query` is eligible to be recomputed from a covering slice. */

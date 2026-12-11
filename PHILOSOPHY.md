@@ -81,10 +81,23 @@ Three layers, each derived from the one before:
 
 1. **Rows.** Confirmed server rows and pending optimistic changes are kept apart. The rows
    queries see are the confirmed rows with pending changes applied on top. An optimistic write
-   never modifies a confirmed row, so rejecting one just drops it.
+   never modifies a confirmed row, so rejecting one just drops it. Each confirmed row also
+   records when the server last confirmed it, so a copy cached before a reconnect, or one a
+   later request has since refreshed, is never taken for the server's current word.
 2. **Coverage.** Which filters are completely loaded, and as of when. Only a server response
-   for that filter, or a broader trusted filter, can mark one complete.
-3. **Queries.** A query shows its own server page, or is recomputed from a covered filter.
+   for that filter, or a broader trusted filter, can mark one complete. A filter the server
+   contradicts (it returns a row the filter rejects) covers nothing: that list keeps the
+   server's rows and asks again when they may have changed.
+3. **Queries.** A query shows its own server page, kept current by events. An `.all()` list
+   whose coverage is trusted is a view of that coverage record, as is any narrower read the
+   record covers. While it owes a refetch it keeps its last rows current on its own until
+   the response replaces both. The fuzz tests check at every step that a settled list and
+   its coverage record hold the same rows.
+
+Each layer records its own facts when they happen. A cause for doubt (a reconnect, a failed
+fetch, an event that can't be placed) is counted once, where it is learned. Scheduling a
+refetch for later never counts it again, which is what lets two lists with one filter share
+one request.
 
 `queryStore.ts` is where these meet the fetch runner, the event queue, mutation lanes and the
 reconcile scheduler. Most of its difficulty is the order of steps when a response or an event

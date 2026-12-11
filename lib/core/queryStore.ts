@@ -1050,6 +1050,42 @@ export class QueryStore<
    * Count a moment a query's rows (and its coverage slice, if any) may have
    * stopped matching the server: it was asked to reconcile.
    */
+  /**
+   * Check the invariant that ties lists to coverage: a settled, synced `.all()` list
+   * holds exactly the rows its trusted coverage record holds. Returns a line per list
+   * that breaks it. For tests and debugging; the fuzz tests call it at every step.
+   */
+  checkCoverage(): string[] {
+    const broken: string[] = []
+    for (const [serviceName, service] of this.#state) {
+      for (const slice of this.#coverage.trustedSlices(serviceName)) {
+        const covered = new Set<EntityKey>()
+        for (const id of slice.rowIds) {
+          const row = service.entities.get(id)
+          if (row !== undefined && slice.matches(row) === true) covered.add(id)
+        }
+        for (const ownerId of slice.owners) {
+          const owner = service.queries.get(ownerId)
+          if (
+            !owner ||
+            owner.state.status !== 'success' ||
+            owner.state.isFetching ||
+            !this.#coverage.isQuerySynced(serviceName, ownerId)
+          ) {
+            continue
+          }
+          const shown = new Set(owner.rows.ids)
+          const missing = [...covered].filter(id => !shown.has(id))
+          const extra = owner.rows.ids.filter(id => !covered.has(id))
+          if (missing.length > 0 || extra.length > 0) {
+            broken.push(`${ownerId}: missing [${missing.join()}], extra [${extra.join()}]`)
+          }
+        }
+      }
+    }
+    return broken
+  }
+
   /** Record that a query's rows may have stopped matching the server, to reconcile later. */
   #owe(queryId: string): void {
     this.#require(queryId)
