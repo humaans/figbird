@@ -181,3 +181,75 @@ for (const kind of ['patch', 'remove'] as const) {
     t.deepEqual(ids(ref), [1], 'the server still has the row as invited')
   })
 }
+
+for (const trigger of ['reconnect', 'refetch(service)'] as const) {
+  test(`gets of rows a list brings back need no request of their own after ${trigger}`, async t => {
+    const { figbird, io, people } = app(t)
+    const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+    const adaRef = await load(t, figbird.query(q.people.get(1)))
+    const alanRef = await load(t, figbird.query(q.people.get(3)))
+    // Not in the list: nothing else will bring this row back.
+    const graceRef = await load(t, figbird.query(q.people.get(2)))
+    const counts = { find: people.counts.find, get: people.counts.get }
+
+    // Changed while disconnected, with no event.
+    people.data[1] = { ...ada, name: 'Ada L.' }
+    people.data[2] = { ...grace, name: 'Grace H.' }
+    if (trigger === 'reconnect') io.emit('reconnect')
+    else figbird.refetch('people')
+    await waitFor(() => (graceRef.getSnapshot().data as Person).name === 'Grace H.', 'the lone get')
+    await waitFor(
+      () => [active, adaRef, alanRef, graceRef].every(ref => !ref.getSnapshot().isFetching),
+      'the reads to settle',
+    )
+
+    t.is((adaRef.getSnapshot().data as Person).name, 'Ada L.')
+    t.deepEqual(
+      { find: people.counts.find - counts.find, get: people.counts.get - counts.get },
+      { find: 1, get: 1 },
+      'the list, and the one get whose row no list holds',
+    )
+  })
+}
+
+test('a get asks for itself when the list that holds its row fails its reconnect refetch', async t => {
+  const { figbird, io, people } = app(t)
+  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const adaRef = await load(t, figbird.query(q.people.get(1)))
+  const gets = people.counts.get
+
+  people.data[1] = { ...ada, name: 'Ada L.' }
+  const find = people.find.bind(people)
+  people.find = async () => {
+    throw new Error('offline')
+  }
+  t.teardown(() => {
+    people.find = find
+  })
+  io.emit('reconnect')
+  await waitFor(() => (adaRef.getSnapshot().data as Person).name === 'Ada L.', 'the get')
+  t.is(people.counts.get - gets, 1)
+})
+
+test('a get asks for itself when the list refetch no longer holds its row', async t => {
+  const { figbird, io, people } = app(t)
+  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const alanRef = await load(t, figbird.query(q.people.get(3)))
+  const gets = people.counts.get
+
+  people.data[3] = { ...alan, status: 'archived' }
+  io.emit('reconnect')
+  await waitFor(() => (alanRef.getSnapshot().data as Person).status === 'archived', 'the get')
+  t.deepEqual(ids(active), [1])
+  t.is(people.counts.get - gets, 1)
+})
+
+test('query.refetch() of a get always asks the server', async t => {
+  const { figbird, people } = app(t)
+  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  const adaRef = await load(t, figbird.query(q.people.get(1)))
+  const gets = people.counts.get
+  ;(adaRef as unknown as { refetch(): void }).refetch()
+  await waitFor(() => people.counts.get === gets + 1, 'the request')
+  t.pass()
+})

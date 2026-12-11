@@ -1939,8 +1939,13 @@ replays events that arrive meanwhile). A query is synced when its last answer is
 its service's `trustedFrom` or its own `requiredAt`. A response older than the answer a query
 already holds is discarded.
 
-On a reconnect or `figbird.refetch(service)` each active query refetches itself. No read waits
-on another query's request, and a query nobody holds is not refetched in the background.
+On a reconnect or `figbird.refetch(service)` each active find refetches itself, and a query
+nobody holds is not refetched in the background. A get shows one row, so it is treated by row:
+once another query's answer, requested after the get was asked to check, has brought its row
+back, the get is current with no request of its own. Finds are sent first. A get whose row is
+not yet confirmed waits while a find on its service has a request out (not while one backs off
+to retry), and looks again each time a request on the service ends: confirmed, still waiting,
+or asking for itself. `query.refetch()` on a get always asks the server.
 
 The ledger is read in one more place. A get, or a find pinned to ids, that starts from cached
 rows takes its `fetchedAt` from the settled, synced queries that hold those rows. When none

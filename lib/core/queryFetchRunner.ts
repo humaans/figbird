@@ -54,6 +54,8 @@ export interface FetchExecution {
   cancelRetry?: () => void
   stats?: QueryFetchStats
   followup?: FetchContext
+  /** Set while a request is out, not while backing off to retry. */
+  attempting?: true
   /** Token of the dispatch currently running (fetch or retry backoff), if any. */
   inFlight?: symbol
 }
@@ -256,6 +258,7 @@ export class QueryFetchRunner<
       params: query.desc.params,
     }
     const journalCursor = this.#host.fetchEventJournal.begin(trace.serviceName)
+    execution.attempting = true
     const graph = [...graphRefs.values()]
     this.#host.telemetry.emit({
       kind: 'fetch:start',
@@ -358,6 +361,7 @@ export class QueryFetchRunner<
       return isCurrent ? { kind: 'failed', error } : { kind: 'stale' }
     } finally {
       this.#host.fetchEventJournal.end(journalCursor)
+      delete execution.attempting
       this.#host.afterFetchAttempt(trace.serviceName)
     }
   }

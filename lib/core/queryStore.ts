@@ -18,6 +18,7 @@ import {
   commitLocalAnswer,
   readLocal,
   seedFromCache,
+  confirmedGet,
   type LocalAnswer,
   type LocalReadContext,
 } from './localQueryRead.js'
@@ -170,6 +171,8 @@ export class QueryStore<
   #executions = new Map<string, QueryExecution<TMeta>>()
   /** Whether each query's rows are as current as the server could make them. */
   readonly #sync = new SyncLedger()
+  /** Gets that owe a refetch and are waiting to see whether a find out now brings their row. */
+  readonly #waitingGets = new Map<string, Set<string>>()
   #nextQueryGeneration = 1
   #fetchRevision = 0
 
@@ -358,6 +361,7 @@ export class QueryStore<
             this.#pruneService(serviceName)
           }
           this.#trimUnreferencedEntities(serviceName)
+          this.#requestWaitingGets(serviceName)
         },
       },
       { retry, retryDelay },
@@ -410,6 +414,7 @@ export class QueryStore<
     this.#state.clear()
     this.#executions.clear()
     this.#sync.clear()
+    this.#waitingGets.clear()
     this.#dependencyOwners.clear()
     this.#unreferencedEntities.clear()
     this.#eventQueue = []
@@ -1909,7 +1914,47 @@ export class QueryStore<
         }
       }
     })
+    preparation ??= this.#prepareGet(queryId)
     return preparation ?? { kind: this.#connection.isHidden() ? 'hidden' : 'network' }
+  }
+
+  /**
+   * A get shows one row, so it needs no request of its own once another query's answer
+   * has brought that row back. While a find on its service is out it waits to see.
+   */
+  #prepareGet(queryId: string): ReconcilePreparation | undefined {
+    const query = this.#getQuery(queryId)
+    if (!query || query.desc.method !== 'get') return undefined
+    const serviceName = query.desc.serviceName
+    const confirmed = confirmedGet(query, this.#localReadContext)
+    if (confirmed === null) return undefined
+    if (confirmed !== 'unconfirmed') {
+      this.#sync.recordAnswer(serviceName, queryId, confirmed)
+      return { kind: 'local', changed: false }
+    }
+    if (!this.#hasFindOut(serviceName)) return undefined
+    let waiting = this.#waitingGets.get(serviceName)
+    if (!waiting) this.#waitingGets.set(serviceName, (waiting = new Set()))
+    waiting.add(queryId)
+    return { kind: 'wait' }
+  }
+
+  /** Whether a find on the service has a request out now (not one backing off to retry). */
+  #hasFindOut(serviceName: string): boolean {
+    for (const query of this.#state.get(serviceName)?.queries.values() ?? []) {
+      if (query.desc.method === 'find' && this.#executions.get(query.queryId)?.attempting) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /** A request on the service ended: gets that waited on it look again. */
+  #requestWaitingGets(serviceName: string): void {
+    const waiting = this.#waitingGets.get(serviceName)
+    if (!waiting) return
+    this.#waitingGets.delete(serviceName)
+    for (const queryId of waiting) this.#reconciliation.request(queryId)
   }
 
   /** A get of a row the client created, which the server could not answer yet. */
@@ -1987,7 +2032,16 @@ export class QueryStore<
           this.#owe(query.queryId)
         }
       }
-      for (const query of active) this.refetch(query.queryId)
+      // Finds first: a get whose row one of them brings back needs no request.
+      for (const query of active) {
+        if (query.desc.method === 'find') this.refetch(query.queryId)
+      }
+      for (const query of active) {
+        if (query.desc.method === 'find') continue
+        const prepared = this.#prepareGet(query.queryId)
+        if (prepared === undefined) this.refetch(query.queryId)
+        else if (prepared.kind === 'wait') this.#reconciliation.markPending(query.queryId)
+      }
     }
   }
 

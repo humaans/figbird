@@ -99,21 +99,54 @@ function rowFetchedAt<TMeta extends Record<string, unknown>>(
   ctx: LocalReadContext<TMeta>,
 ): number | undefined {
   let fetchedAt: number | undefined
+  for (const owner of rowOwners(service, id)) {
+    if (!ctx.sync.isQuerySynced(serviceName, owner.queryId)) continue
+    if (fetchedAt === undefined || owner.fetchedAt! > fetchedAt) fetchedAt = owner.fetchedAt
+  }
+  return fetchedAt
+}
+
+/** The settled live queries whose own server answer holds this row. */
+function* rowOwners<TMeta extends Record<string, unknown>>(
+  service: ServiceState<TMeta>,
+  id: ItemId,
+): Generator<Query<unknown, TMeta, unknown>> {
   for (const queryId of service.itemQueryIndex.get(entityKey(id)) ?? []) {
     const owner = service.queries.get(queryId)
     if (
-      owner?.fetchedAt === undefined ||
-      owner.state.status !== 'success' ||
-      owner.state.error !== null ||
-      owner.maintenance.isProjection ||
-      queryPolicy(owner.maintenance).responseMode === 'snapshot' ||
-      !ctx.sync.isQuerySynced(serviceName, queryId)
+      owner?.fetchedAt !== undefined &&
+      owner.state.status === 'success' &&
+      owner.state.error === null &&
+      !owner.maintenance.isProjection &&
+      queryPolicy(owner.maintenance).responseMode !== 'snapshot'
     ) {
-      continue
+      yield owner
     }
-    if (fetchedAt === undefined || owner.fetchedAt > fetchedAt) fetchedAt = owner.fetchedAt
   }
-  return fetchedAt
+}
+
+/**
+ * For a get that owes a refetch: whether another query's answer already brought its
+ * row back from the server since the get was asked to check.
+ *
+ * Returns the count that answer was requested at, `'unconfirmed'` when the row is
+ * cached but nothing has confirmed it since, and null when the get can't be read from
+ * a cached row at all.
+ */
+export function confirmedGet<TMeta extends Record<string, unknown>>(
+  query: Query<unknown, TMeta, unknown>,
+  ctx: LocalReadContext<TMeta>,
+): number | 'unconfirmed' | null {
+  if (query.state.status !== 'success' || query.state.error !== null) return null
+  const cached = cachedGetRow(query, ctx)
+  if (!cached) return null
+  let confirmedAt: number | undefined
+  for (const owner of rowOwners(cached.service, cached.id)) {
+    if (owner.queryId === query.queryId) continue
+    const at = ctx.sync.answeredSince(query.desc.serviceName, owner.queryId, query.queryId)
+    if (at !== undefined && (confirmedAt === undefined || at > confirmedAt)) confirmedAt = at
+  }
+  return confirmedAt ?? 'unconfirmed'
 }
 
 /**
