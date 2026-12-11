@@ -1165,7 +1165,6 @@ test('synchronous refetch inside an error listener does not strand reconciliatio
     return realFind(params)
   }) as never
 
-  // Materialize the service via unfiltered .all()
   const root = figbird.queryDesc({ serviceName: 'notes', method: 'find' }, { allPages: true })
   let retried = false
   const unsub = root.subscribe(state => {
@@ -1190,11 +1189,4 @@ test('synchronous refetch inside an error listener does not strand reconciliatio
 
   const stored = figbird.getState().get('notes')!.queries.get(root.hash())
   t.false(stored?.pending, 'pending must be cleared after synchronous retry succeeds')
-
-  // Derived local reads must still answer from memory without hitting the server.
-  const derived = figbird.query(figbird.q.notes.where({ content: 'alpha' }).orderBy('id', 'asc'))
-  const unsubDerived = derived.subscribe(() => {})
-  t.teardown(unsubDerived)
-  await waitFor(() => derived.getSnapshot().status === 'success', 'derived local read')
-  t.is(calls, 3, 'derived find must read from materialized root without network fetch')
 })

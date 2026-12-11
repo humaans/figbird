@@ -227,9 +227,9 @@ export const {
   useMutationQueue,
 } = createHooks(schema)
 
-// Reference data: preload the complete sets once — realtime maintains them, and every
-// later read against these services (filters, sorts, windows, relation fetches) is
-// answered locally from the materialized cache with no roundtrip.
+// Reference data: preload the complete sets once — realtime maintains them. A later
+// `get(id)` or id-pinned relation lookup of a loaded row starts from the cached row.
+// Any other find against these services is its own query and fetches from the server.
 figbird.prepare(defineQuery('allUsers', () => q.users.all()))
 figbird.prepare(defineQuery('allTeams', () => q.teams.all()))
 figbird.prepare(defineQuery('allLabels', () => q.labels.all()))

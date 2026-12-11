@@ -200,6 +200,11 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
    * them, and answers no other read.
    */
   serverDecided?: boolean | undefined
+  /**
+   * Rows a page hid for the user's own pending write since the server last filled it.
+   * The page is that many rows short, not at the end of its set.
+   */
+  hiddenRows?: number | undefined
   maintenance: QueryMaintenance
   /** Diagnostic projection of the reconciliation scheduler; only the scheduler updates it. */
   pending: boolean
@@ -220,15 +225,6 @@ export interface ServiceState<TMeta = Record<string, unknown>> {
   itemQueryIndex: Map<EntityKey, Set<string>>
   /** IDs whose last query reference just dropped; drained into QueryStore's unreferenced LRU. */
   droppedEntityIds?: Set<EntityKey>
-  /**
-   * Set when an unfiltered allPages fetch (a filterless `.all()`) succeeded: the
-   * root query owns the complete row membership, realtime maintains it, and
-   * matcher-decidable finds are answered locally without a roundtrip. The entity
-   * cache may also contain rows fetched by unrelated queries, so it is not itself
-   * the membership source. A *filtered* `.all()` is complete only for its own query
-   * and never sets this.
-   */
-  materialized?: { queryId: string; fetchedAt: number }
 }
 
 /**

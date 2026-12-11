@@ -75,7 +75,8 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
     refetch,
   } = useQueryResult(issueDetailQuery({ id: issueId }))
 
-  // Preloaded reference sets — answered locally from the materialized cache.
+  // Reference sets. Each is its own query and fetches from the server; the rows are
+  // shared with the preloaded `.all()` lists.
   const [users, teams, labels] = useQueries([q.users, q.teams, q.labels])
 
   // Confirmed write with local pending/error UI: destructive deletion waits for
@@ -142,7 +143,7 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
   }
 
   // The foreign key is part of the optimistic root projection. Resolve it against
-  // the already-materialized reference lists as a final UI fallback while a cold
+  // the already-loaded reference lists as a final UI fallback while a cold
   // relational leaf is fetched.
   const assignee = issue.assignee ?? users.find(user => user.id === issue.assigneeId)
   const team = issue.team ?? teams.find(candidate => candidate.id === issue.teamId)

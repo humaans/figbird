@@ -210,7 +210,7 @@ q.issues.get(id)                                // single record (GET /issues/:i
 q.issues.related('comments')                    // with relations
 q.issues.where({ id }).snapshot()               // frozen until refetch()
 q.issues.where({ visibleTo: userId }).server()  // always refetch on realtime events
-q.locations.all()                               // drain all pages & materialize locally
+q.locations.all()                               // drain all pages, kept current by events
 ```
 
 - **Build inline in render:** builders are immutable and keyed by a content hash, so `useQuery(q.issues.where({ status }))` needs no `useMemo` or dependency arrays.
@@ -631,7 +631,7 @@ Safe to call repeatedly — calls within `staleTime` are no-ops.
 Figbird subscribes to realtime events once per active service. Each query node (root and every relation) is classified automatically:
 
 - **`local-exact`** — unwindowed queries whose filters are locally evaluable (no `.orderBy()`, `.limit()`, or `.skip()`, unless `.all()` is used). Realtime events merge directly into the cache with no network request.
-- **`server-window`** — sorted or windowed queries (`.orderBy()`, `.limit()`, `.skip()`, `.paginate()`). Provable changes (in-place patches, inserts inside the window, underfilled pages) merge locally; unprovable changes (like removing from a full page) refetch.
+- **`server-window`** — sorted or windowed queries (`.orderBy()`, `.limit()`, `.skip()`, `.paginate()`). Changes the page itself proves merge locally: a patch that leaves a shown row in place, a new row that sorts inside a full first page, and any change to a first page that isn't full. Everything else refetches the page, such as a row leaving a full page or most changes on a later page.
 - **`server-authoritative`** — queries with server-only operators (`$regex`), `$select` projections, or `.server()`. Realtime events trigger a refetch.
 
 Inspect any query's classification without fetching using `figbird.explain(query)`:
@@ -645,8 +645,10 @@ figbird.explain(q.issues.where({ title: { $regex: term } }).limit(30).related('c
 - **`.server()`** — force server-authoritative refetching on realtime events (for computed fields, permissions, or server-only params). Works on both finds and `.get(id)`.
 - **`.snapshot()`** — fetch once and ignore all realtime events until `refetch()` is called.
 - **`.all()`** — drain every page instead of stopping at the server's default page cap.
-  - Filtered (`q.issues.where({ teamId }).all()`): complete slice maintained locally.
-  - Unfiltered (`q.locations.all()`): **materializes the service** so later local finds (with `$sort` or `defaultSort`) and `.get(id)` calls answer from memory with zero network requests. The materialization expires with `gcTime` like any idle query; to keep it, hold `figbird.prepare(figbird.q.locations.all())` and release it when you no longer need it.
+  - The list is complete for its filter, so realtime events keep it current locally (rows joining, leaving and re-sorting) with no refetch, as long as the client can evaluate the filter and sort.
+  - It does not answer other queries. A later find on the same service, even a narrower filter or a page of the list, is its own query and fetches from the server.
+  - `.get(id)` of a row that any query has already loaded starts from the cached row and revalidates per `staleTime`, like any warm query.
+  - An idle `.all()` expires with `gcTime` like any other query; to keep it loaded, hold `figbird.prepare(figbird.q.locations.all())` and release it when you no longer need it.
 - **`staleTime`** — how long successful data stays fresh before a new mount revalidates in the background (default: **5 minutes**). Set globally on `new Figbird({ staleTime })` or per hook (`useQuery(q.roles, { staleTime: Infinity })`, or `0` to revalidate every mount).
 - **`retry` & `retryDelay`** — failed network/timeout/`408`/`429`/`5xx` fetches retry 3 times with exponential backoff (1s, 2s, 4s, max 30s). Other `4xx` errors fail immediately. Pass `retry: false` to disable, or `retry: Infinity` to keep retrying while the query is mounted, prepared or prefetched. A suspended render that hasn't committed gets up to its 5-minute render lease, then its boundary sees the error.
 - **`gcTime` & `dispose()`** — idle queries stay cached for **30 minutes** by default (`gcTime`). Call `figbird.dispose()` when tearing down an instance (SSR requests, logout, tests) to clean up subscriptions and timers.
@@ -874,7 +876,7 @@ Read builder proxy (`q.<service>` or `q(serviceName)`), also on `figbird.q`.
 | `.paginate({ pageSize, includeTotal? })` | Infinite-scroll page accumulator |
 | `.server()` | Always refetch on realtime events (works on finds and `.get()`) |
 | `.snapshot()` | Fetch once; ignore realtime until `refetch()` |
-| `.all()` | Drain all pages (unfiltered materializes the service locally) |
+| `.all()` | Drain all pages; the list is kept current by realtime events |
 | `.<customQuery>(...args)` | Call a read declared with `service().queries(...)` |
 
 ### `useQuery` & `useQueryResult`
