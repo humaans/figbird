@@ -223,7 +223,7 @@ function createFuzzMutationEnv(initialNotes: Note[]) {
     service: () => notesService as unknown as FeathersService,
   }
 
-  const adapter = new FeathersAdapter(feathers)
+  const adapter = new FeathersAdapter(feathers, { batchGets: true })
   adapter.transaction = async (operations: readonly AdapterTransactionOperation[]) => {
     const rng = currentRng
     return new Promise<unknown[]>((resolve, reject) => {
