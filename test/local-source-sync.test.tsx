@@ -253,3 +253,17 @@ test('query.refetch() of a get always asks the server', async t => {
   await waitFor(() => people.counts.get === gets + 1, 'the request')
   t.pass()
 })
+
+test('gets out together after a reconnect each ask once, though one of their rows changed', async t => {
+  const { figbird, io, people } = app(t)
+  const refs = [1, 2, 3].map(id => figbird.query(q.people.get(id)))
+  for (const ref of refs) await load(t, ref)
+  const gets = people.counts.get
+
+  people.data[1] = { ...ada, name: 'Ada L.' }
+  io.emit('reconnect')
+  await waitFor(() => (refs[0]!.getSnapshot().data as Person).name === 'Ada L.', 'the change')
+  await waitFor(() => refs.every(ref => !ref.getSnapshot().isFetching), 'the gets to settle')
+  await sleep(20)
+  t.is(people.counts.get - gets, 3)
+})
