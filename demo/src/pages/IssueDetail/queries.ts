@@ -16,8 +16,7 @@ import type { RoutePrepareContext } from 'react-space-router'
 /** Required to render the issue header/meta. */
 export const issueDetailQuery = defineQuery(({ id }: { id: number }) =>
   q.issues
-    // `.get(id)` fetches via the resource endpoint (GET /issues/:id) — the
-    // pk-lookup spelling; "first match of a filter" is `.where().limit(1)`.
+    // A list may already have the full issue. A cold get uses GET /issues/:id.
     .get(id)
     .related('creator')
     .related('assignee')
@@ -28,23 +27,18 @@ export const issueDetailQuery = defineQuery(({ id }: { id: number }) =>
     .related('labels'),
 )
 
-/**
- * Declared alongside the detail query so the comment thread lands warm.
- * Deliberately unwindowed (no sort/limit): the query classifies local-exact, so a
- * teammate's new comment, reply, or reaction merges straight from the socket
- * event — no refetch. Reactions nest `.related('user')` to show real names from
- * the preloaded users cache with zero extra network calls.
- */
+// Load the whole thread for this issue. Reactions have their own membership.
 export const issueCommentsQuery = defineQuery(({ id }: { id: number }) =>
   q.comments
     .where({ issueId: id })
+    .all()
     .related('author')
     .related('reactions', r => r.related('user')),
 )
 
-/** A local-exact task set; assignees resolve from the preloaded users cache. */
+// The editor needs the full ordered task list to choose the next position.
 export const issueTasksQuery = defineQuery(({ id }: { id: number }) =>
-  q.tasks.where({ issueId: id }).orderBy('position', 'asc').related('assignee'),
+  q.tasks.where({ issueId: id }).orderBy('position', 'asc').all().related('assignee'),
 )
 
 export function issueDetailRouteQueries({ params }: RoutePrepareContext) {

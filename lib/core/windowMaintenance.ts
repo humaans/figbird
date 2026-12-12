@@ -145,7 +145,6 @@ function isUnprovenJoin(event: ProcessedCacheEvent, matches: (item: unknown) => 
 interface QueryEventContext<TMeta> {
   service: ServiceState<TMeta>
   touch: (queryId: string) => void
-  getId: (item: unknown) => ItemId | undefined
   itemAdded: (meta: TMeta) => TMeta
   itemRemoved: (meta: TMeta) => TMeta
 }
@@ -158,7 +157,7 @@ function applyVisibleEventEffect<TMeta>(
   event: ProcessedCacheEvent,
   effect: 'remove' | 'replace',
 ): boolean {
-  const { service, touch, getId, itemRemoved } = context
+  const { service, touch, itemRemoved } = context
   const query = service.queries.get(queryId)
   if (!query) return false
 
@@ -182,7 +181,7 @@ function applyVisibleEventEffect<TMeta>(
         : {
             ...query.state,
             meta: itemRemoved(query.state.meta),
-            data: query.rows.data.filter(item => !itemHasKey(item, itemId, getId)),
+            data: query.rows.data.filter(item => !itemHasKey(item, itemId, service.getId)),
           }
     commitQuery(service, { ...query, state: nextState })
     touch(queryId)
@@ -209,7 +208,9 @@ function applyVisibleEventEffect<TMeta>(
   }
 
   if (!hasItem || query.state.status !== 'success') return false
-  const data = query.rows.data.map(current => (itemHasKey(current, itemId, getId) ? item : current))
+  const data = query.rows.data.map(current =>
+    itemHasKey(current, itemId, service.getId) ? item : current,
+  )
   if (maintenanceClass(query) === 'local-exact') {
     sortQueryRows(data, query)
   }
@@ -226,29 +227,13 @@ function applyVisibleEventEffect<TMeta>(
  * Cursor-prefix maintenance uses this after separately proving whether page
  * membership and ordering are unchanged.
  */
-export function applyVisibleEventToQuery<TMeta>({
-  service,
-  queryId,
-  event,
-  touch,
-  getId,
-  itemRemoved,
-}: {
-  service: ServiceState<TMeta>
-  queryId: string
-  event: ProcessedCacheEvent
-  touch: (queryId: string) => void
-  getId: (item: unknown) => ItemId | undefined
-  itemRemoved: (meta: TMeta) => TMeta
-}): boolean {
+export function applyVisibleEventToQuery<TMeta>(
+  context: QueryEventContext<TMeta>,
+  queryId: string,
+  event: ProcessedCacheEvent,
+): boolean {
   return applyVisibleEventEffect(
-    {
-      service,
-      touch,
-      getId,
-      itemAdded: meta => meta,
-      itemRemoved,
-    },
+    context,
     queryId,
     event,
     event.type === 'removed' ? 'remove' : 'replace',
@@ -282,7 +267,7 @@ function decideQueryChange<TMeta>(
   query: Query<unknown, TMeta>,
   event: ProcessedCacheEvent,
   hasItem: boolean,
-  getId: QueryEventContext<TMeta>['getId'],
+  getId: ServiceState<TMeta>['getId'],
 ): QueryDecision {
   const { type, item, previousItem, itemId } = event
   if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== itemId)
@@ -293,6 +278,14 @@ function decideQueryChange<TMeta>(
       return type === 'removed' ? { type: 'remove' } : { type: 'ignore' }
   }
   const classification = maintenanceClass(query)
+  if (event.mode === 'local') {
+    // DevTools edits have no server follow-up. They may update a visible
+    // entity, but only a proven filter change can add it to a complete list.
+    if (query.rows.kind === 'values') return { type: 'ignore' }
+    if (query.desc.method === 'get' || query.serverDecided || isServerMaintained(classification))
+      return hasItem ? { type: 'replace' } : { type: 'ignore' }
+    if (!hasItem && query.maintenance.matches(previousItem) !== false) return { type: 'ignore' }
+  }
   if (isServerMaintained(classification)) {
     if (classification !== 'server-window' || query.desc.method !== 'find')
       return { type: 'reconcile' }
@@ -372,10 +365,10 @@ function applyMergeEventToQuery<TMeta>(
   query: Query<unknown, TMeta>,
   event: ProcessedCacheEvent,
 ): QueryEventApplication {
-  const { service, touch, getId, itemAdded, itemRemoved } = context
+  const { service, touch, itemAdded, itemRemoved } = context
   const { queryId } = query
   const hasItem = service.itemQueryIndex.get(event.itemId)?.has(queryId) ?? false
-  const decision = decideQueryChange(query, event, hasItem, getId)
+  const decision = decideQueryChange(query, event, hasItem, service.getId)
   switch (decision.type) {
     case 'ignore':
       return 'ignored'
@@ -414,125 +407,75 @@ function applyMergeEventToQuery<TMeta>(
 export function updateQueriesFromEvent<TMeta>(
   context: QueryEventContext<TMeta>,
   event: ProcessedCacheEvent,
-  excludeQueryId: string | undefined,
-  record: (queryId: string, effect: 'merged' | 'reconcile') => void,
+  excludeQueryId?: string,
+  record?: (queryId: string, effect: 'merged' | 'reconcile') => void,
 ): void {
   for (const [queryId, query] of context.service.queries) {
     if (queryId === excludeQueryId || !queryPolicy(query.maintenance).mergeEvents) continue
     const result = applyMergeEventToQuery(context, query, event)
-    if (result !== 'ignored') record(queryId, result === 'applied' ? 'merged' : 'reconcile')
+    if (result !== 'ignored') record?.(queryId, result === 'applied' ? 'merged' : 'reconcile')
   }
 }
 
-export type QueryReapplyResult = 'applied' | 'reconcile' | 'ignored'
-
-/** Rebuild one locally decidable find from the entity cache. */
-export function reapplyQueryFromEntities<TMeta>({
-  service,
-  queryId,
-  touch,
-  getId,
-  itemAdded,
-  itemRemoved,
-}: {
-  service: ServiceState<TMeta>
-  queryId: string
-  touch: (queryId: string) => void
-  getId: (item: unknown) => ItemId | undefined
-  itemAdded: (meta: TMeta) => TMeta
-  itemRemoved: (meta: TMeta) => TMeta
-}): QueryReapplyResult {
+/**
+ * A related edit can move a parent only if it changed the filter's answer.
+ * A cache hit alone says nothing about membership in this server result.
+ */
+export function applyRelatedChange<TMeta>(
+  { service, touch, itemAdded, itemRemoved }: QueryEventContext<TMeta>,
+  queryId: string,
+  event: ProcessedCacheEvent,
+): QueryEventApplication {
   const query = service.queries.get(queryId)
   if (!query || !queryPolicy(query.maintenance).mergeEvents) return 'ignored'
   if (query.serverDecided || isServerMaintained(maintenanceClass(query))) return 'reconcile'
   if (query.desc.method !== 'find' || query.state.status !== 'success') return 'ignored'
-  if (!Array.isArray(query.state.data)) return 'ignored'
 
-  const previousRows = query.rows.data
-  const previousKeys = new Set<EntityKey>()
-  for (const item of previousRows) {
-    const itemId = getId(item)
-    if (itemId === undefined) continue
-    previousKeys.add(entityKey(itemId))
-  }
-
-  // Rows local state can't decide keep their current membership, and the query
-  // reconciles with the server once the rebuild is committed.
+  const { matches } = query.maintenance
   let undecided = false
-  const candidates = new Map<EntityKey, { id: EntityKey; item: unknown }>()
-  for (const [storedId, item] of service.entities) {
-    const incomingId = getId(item)
-    if (incomingId === undefined) continue
-    const match = query.maintenance.matches(item)
-    if (match === 'unknown') undecided = true
-    if (match === true || (match === 'unknown' && previousKeys.has(storedId))) {
-      candidates.set(storedId, { id: storedId, item })
+  function crossesFilter(item: unknown, member: boolean): boolean {
+    const after = matches(item)
+    if (after === 'unknown') {
+      undecided = true
+      return false
     }
+    if (after === member) return false
+    const before = matches(item, event)
+    if (before === 'unknown') undecided = true
+    return before === member
   }
 
-  const retainedKeys = new Set<EntityKey>()
-  const nextRows: unknown[] = []
-  for (const item of previousRows) {
-    const itemId = getId(item)
-    if (itemId === undefined) continue
-    const key = entityKey(itemId)
-    const candidate = candidates.get(key)
-    if (!candidate) continue
-    retainedKeys.add(key)
-    nextRows.push(candidate.item)
-  }
-  for (const [key, candidate] of candidates) {
-    if (!retainedKeys.has(key)) nextRows.push(candidate.item)
-  }
-
-  if (query.maintenance.compare) nextRows.sort(query.maintenance.compare)
-
-  const nextKeys = new Set(candidates.keys())
-  const added = [...nextKeys].filter(key => !previousKeys.has(key))
-  const removed = [...previousKeys].filter(key => !nextKeys.has(key))
-  const dataChanged =
-    previousRows.length !== nextRows.length ||
-    previousRows.some((item, index) => item !== nextRows[index])
-  if (!dataChanged && added.length === 0 && removed.length === 0) {
-    return undecided ? 'reconcile' : 'ignored'
-  }
-
+  // Keep the server order for retained rows. The same parent may enter again
+  // on rollback, even when no other query is displaying it.
   let meta = query.state.meta
-  for (let index = 0; index < added.length; index += 1) meta = itemAdded(meta)
-  for (let index = 0; index < removed.length; index += 1) meta = itemRemoved(meta)
-  commitQuery(service, {
-    ...query,
-    state: { ...query.state, data: nextRows, meta },
+  const data = query.rows.data.filter(item => {
+    if (!crossesFilter(item, true)) return true
+    meta = itemRemoved(meta)
+    return false
   })
-  touch(queryId)
-  return undecided ? 'reconcile' : 'applied'
+  let changed = data.length !== query.rows.data.length
+  for (const [key, item] of service.entities) {
+    if (service.itemQueryIndex.get(key)?.has(queryId) || !crossesFilter(item, false)) continue
+    data.push(item)
+    meta = itemAdded(meta)
+    changed = true
+  }
+  if (changed) {
+    sortQueryRows(data, query)
+    commitQuery(service, { ...query, state: { ...query.state, data, meta } })
+    touch(queryId)
+  }
+  if (undecided) return 'reconcile'
+  return changed ? 'applied' : 'ignored'
 }
 
 /** Replay in-flight events over one fetched query without changing disabled snapshots. */
-export function replayFetchedQueryFromEvents<TMeta>({
-  service,
-  queryId,
-  events,
-  touch,
-  getId,
-  itemAdded,
-  itemRemoved,
-}: {
-  service: ServiceState<TMeta>
-  queryId: string
-  events: readonly ProcessedCacheEvent[]
-  touch: (queryId: string) => void
-  getId: (item: unknown) => ItemId | undefined
-  itemAdded: (meta: TMeta) => TMeta
-  itemRemoved: (meta: TMeta) => TMeta
-}): void {
-  const context: QueryEventContext<TMeta> = {
-    service,
-    touch,
-    getId,
-    itemAdded,
-    itemRemoved,
-  }
+export function replayFetchedQueryFromEvents<TMeta>(
+  context: QueryEventContext<TMeta>,
+  queryId: string,
+  events: readonly ProcessedCacheEvent[],
+): void {
+  const { service } = context
   for (const event of events) {
     const query = service.queries.get(queryId)
     if (!query || queryPolicy(query.maintenance).responseMode === 'snapshot') return
@@ -543,11 +486,6 @@ export function replayFetchedQueryFromEvents<TMeta>({
       const result = applyMergeEventToQuery(context, query, event)
       if (result === 'applied' || !shouldReplayVisible) continue
     }
-    applyVisibleEventEffect(
-      context,
-      queryId,
-      event,
-      event.type === 'removed' ? 'remove' : 'replace',
-    )
+    applyVisibleEventToQuery(context, queryId, event)
   }
 }

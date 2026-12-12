@@ -18,7 +18,7 @@ export interface RelationalFilterInvalidationStore {
   subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void
   subscribeToProjectionSettlements(fn: (event: ProcessedProjectionEvent) => void): () => void
   ensureRealtimeSubscription(serviceName: string): () => void
-  reapplyQuery(queryId: string, mutationLaneKeys: ReadonlySet<string>): void
+  reapplyQuery(queryId: string, event: ProcessedCacheEvent): void
 }
 
 /**
@@ -115,9 +115,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
         queue(target.reconcile)
       } else if (target.root) {
         // Only the root has a matcher that can evaluate a projected relation locally.
-        const laneKeys =
-          event.mode === 'optimistic' ? new Set([event.mutationLaneKey]) : new Set<string>()
-        for (const queryId of rootQueryIds()) store.reapplyQuery(queryId, laneKeys)
+        for (const queryId of rootQueryIds()) store.reapplyQuery(queryId, event)
       }
     }
   })

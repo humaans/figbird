@@ -9,7 +9,15 @@ import { Suspense, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-space-router'
 import { useCurrentUserId } from '../currentUser'
-import { nextClientId, q, useFigbird, useMutations, useQueries } from '../figbird'
+import {
+  allLabels,
+  allTeams,
+  allUsers,
+  nextClientId,
+  useFigbird,
+  useMutations,
+  useQueries,
+} from '../figbird'
 import { Explain } from './Explain'
 
 export function NewIssueModal({ onClose }: { onClose: () => void }) {
@@ -38,7 +46,7 @@ function NewIssueForm({ onClose }: { onClose: () => void }) {
   const m = useMutations()
   const navigate = useNavigate()
   const currentUserId = useCurrentUserId()
-  const [teams, users, labels] = useQueries([q.teams, q.users, q.labels])
+  const [teams, users, labels] = useQueries([allTeams, allUsers, allLabels])
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [teamId, setTeamId] = useState(teams[0]?.id ?? 1)
@@ -113,9 +121,9 @@ figbird.transaction(tx => {
 // Navigating before the ack is safe because you own the id;
 // failures roll back everywhere and surface via figbird.events.`}
         >
-          The create lands in the cache — list, activity, detail — before the server responds, and a
-          failure rolls it back everywhere at once (reported by the global{' '}
-          <code>figbird.events</code> toast even after this modal unmounts). Selecting labels
+          The detail can open immediately because the new issue already has an id. Each live list
+          checks its own filter and order. A failed create rolls back and the global toast reports
+          the error via <code>figbird.events</code> even after this modal unmounts. Selecting labels
           upgrades the submit to an atomic <code>figbird.transaction()</code> across{' '}
           <code>issues</code> and <code>issueLabels</code>, sharing the client-generated id so the
           issue and its labels appear together on the first frame. Try arming{' '}

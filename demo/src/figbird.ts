@@ -169,9 +169,8 @@ export const schema = createSchema({
 
 const demoServerUrl = import.meta.env.VITE_DEMO_SERVER_URL ?? 'http://localhost:5273'
 
-// Exported so the dev-tools drawer can simulate a dropped connection — closing the
-// underlying engine triggers socket.io's auto-reconnect, and figbird's adapter
-// refetches every active query on the Manager's 'reconnect' event.
+// The drawer can drop the socket. On reconnect Figbird checks active live
+// queries for changes the connection gap may have hidden.
 export const socket = io(demoServerUrl, {
   transports: ['websocket'],
   reconnection: true,
@@ -182,6 +181,9 @@ export const feathersClient = feathers()
 feathersClient.configure(socketio(socket))
 
 const adapter = new FeathersAdapter(feathersClient as never, {
+  // Reference services return bare arrays. A requested page size lets .all()
+  // recognize a short final page without probing for another one.
+  defaultPageSizeWhenFetchingAll: 100,
   // Opt-in atomic multi-service transactions via the demo server's `api/transactions` endpoint.
   transactions: feathersTransactions(),
   // Teach the client our custom `$priorityBand` operator so queries using it stay
@@ -227,9 +229,12 @@ export const {
   useMutationQueue,
 } = createHooks(schema)
 
-// Reference data: preload the complete sets once — realtime maintains them. A later
-// `get(id)` or id-pinned relation lookup of a loaded row starts from the cached row.
-// Any other find against these services is its own query and fetches from the server.
-figbird.prepare(defineQuery('allUsers', () => q.users.all()))
-figbird.prepare(defineQuery('allTeams', () => q.teams.all()))
-figbird.prepare(defineQuery('allLabels', () => q.labels.all()))
+// Pin the exact lists used by the pickers for the lifetime of the app.
+// A plain q.users would ask for its own, possibly capped, list.
+export const allUsers = defineQuery('allUsers', () => q.users.all())
+export const allTeams = defineQuery('allTeams', () => q.teams.all())
+export const allLabels = defineQuery('allLabels', () => q.labels.all())
+
+figbird.prepare(allUsers)
+figbird.prepare(allTeams)
+figbird.prepare(allLabels)

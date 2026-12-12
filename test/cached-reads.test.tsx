@@ -1,10 +1,3 @@
-/**
- * A query whose rows the entity cache already holds starts from them: finds and gets
- * return the same full objects, so a row a list loaded is the row a get or a relation
- * would fetch. Such a query has no loading state and no Suspense fallback, and
- * `staleTime` decides whether it is revalidated in the background, as for any warm
- * query.
- */
 import test from 'ava'
 import { Suspense } from 'react'
 import { createHooks, createSchema, service } from '../lib'
@@ -386,7 +379,42 @@ test('a get created before its filtered .all() also asks the server for a droppe
   t.is(people.counts.get, gets + 1)
 })
 
-test('a snapshot is not refetched when a list it could be answered from refetches', async t => {
+test('a prepared list warms its own readers and gets, while a plain find has its own membership', async t => {
+  const { figbird, people } = createApp()
+  t.teardown(() => figbird.dispose())
+  const prepared = figbird.prepare(q.people.all())
+  t.teardown(prepared.release)
+  await prepared.promise
+  await load(t, figbird.query(q.people.all()))
+  await load(t, figbird.query(q.people.get(1)))
+  t.is(people.counts.find, 1)
+  t.is(people.counts.get, 0)
+  await load(t, figbird.query(q.people))
+  t.is(people.counts.find, 2)
+})
+
+test('snapshots ignore events but a new reader can revalidate stale data', async t => {
+  const clock = new TestClock()
+  const { figbird, people } = createApp(clock)
+  t.teardown(() => figbird.dispose())
+  const frozen = await load(t, figbird.query(q.people.where({ id: 1 }).snapshot()))
+  const before = frozen.getSnapshot().data
+  const changed = { ...ada, name: 'Ada L.' }
+  people.data[1] = changed
+  people.emit('patched', changed)
+  await clock.advance(301_000)
+  t.is(frozen.getSnapshot().data, before)
+  t.is(people.counts.find, 1)
+  t.teardown(frozen.subscribe(() => {}, { staleTime: Infinity }))
+  await clock.advance(0)
+  t.is(people.counts.find, 1)
+  t.teardown(frozen.subscribe(() => {}))
+  await clock.advance(0)
+  t.is(people.counts.find, 2)
+  t.deepEqual(frozen.getSnapshot().data, [changed])
+})
+
+test('a sibling list refetch leaves a snapshot alone', async t => {
   const { figbird, people } = createApp()
   const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
   const frozen = await load(

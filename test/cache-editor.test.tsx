@@ -14,8 +14,12 @@ it('cache editor validates IDs, updates query membership, and undoes edits witho
   const list = figbird.query(figbird.q.notes)
   const detail = figbird.query(figbird.q.notes.get(1))
   const filtered = figbird.query(figbird.q.notes.where({ content: 'hello' }))
-  for (const query of [list, detail, filtered]) t.teardown(query.subscribe(() => {}))
-  await Promise.all([list.suspensePromise(), detail.suspensePromise(), filtered.suspensePromise()])
+  const snapshot = figbird.query(figbird.q.notes.get(1).snapshot())
+  const projected = figbird.query(figbird.q.notes.where({ $select: ['id'] }))
+  const queries = [list, detail, filtered, snapshot, projected]
+  for (const query of queries) t.teardown(query.subscribe(() => {}))
+  await Promise.all(queries.map(query => query.suspensePromise()))
+  const projectedRows = projected.getSnapshot().data
   const counts = { ...feathers.service('notes').counts }
   const collector = createCollector(figbird, { heartbeatMs: 0 })
   const editor = {
@@ -42,6 +46,8 @@ it('cache editor validates IDs, updates query membership, and undoes edits witho
   t.is(detail.getSnapshot().data?.content, 'edited')
   t.is(list.getSnapshot().data?.find(note => note.id === 1)?.content, 'edited')
   t.deepEqual(filtered.getSnapshot().data, [])
+  t.is(snapshot.getSnapshot().data?.content, 'hello')
+  t.is(projected.getSnapshot().data, projectedRows)
   t.true($('body')?.textContent?.includes('Applied in memory. No server request was sent.'))
   t.is($('textarea'), null)
   t.is(collector.getSnapshot().cache?.[0]?.entities[0]?.lastChange?.source, 'devtools')
