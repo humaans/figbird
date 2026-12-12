@@ -1361,3 +1361,133 @@ test('a sibling get settling during a server query cannot replace its computed r
   for (const data of shown) t.deepEqual(data, [computed])
   t.deepEqual(server.getSnapshot().data, [computed])
 })
+
+for (const optimistic of [false, true]) {
+  test(`a fetch during a pending patch cannot add a sibling list member (optimistic: ${optimistic})`, async t => {
+    const { figbird, notes } = createApp({ 1: { id: 1, content: 'one', rank: 1 } })
+    t.teardown(() => figbird.dispose())
+    const list = figbird.query(figbird.q.notes.all())
+    t.teardown(list.subscribe(() => {}))
+    await waitFor(() => list.getSnapshot().status === 'success', 'list')
+    const gate = deferred<Note>()
+    notes.patch = () => gate.promise
+    const row = { id: 2, content: 'two', rank: 2 }
+    notes.data[2] = row
+    const mutation = optimistic ? figbird.m.notes : figbird.m.notes.confirmed
+    const write = mutation.patch(2, { content: 'draft' })
+    const sources: string[] = []
+    t.teardown(
+      figbird.events.subscribe(event => {
+        if (event.kind === 'cache:updated') sources.push(event.source)
+      }),
+    )
+    const detail = figbird.query(figbird.q.notes.get(2))
+    t.teardown(detail.subscribe(() => {}))
+    await waitFor(() => detail.getSnapshot().status === 'success', 'sibling fetch')
+    const during = ids(list.getSnapshot().data)
+    const source = sources[0]
+    const content = detail.getSnapshot().data?.content
+    gate.resolve({ ...row, content: 'saved' })
+    await write
+    t.deepEqual(during, [1])
+    t.is(source, 'fetch')
+    t.is(content, optimistic ? 'draft' : 'two')
+  })
+}
+
+test('a first discovery during a confirmed write does not replay as a create on a pending list', async t => {
+  const { figbird, notes } = createApp({ 1: { id: 1, content: 'one', rank: 1 } })
+  t.teardown(() => figbird.dispose())
+  const ack = deferred<Note>()
+  notes.patch = () => ack.promise
+  const write = figbird.m.notes.confirmed.patch(1, { content: 'saving' })
+  const held = deferred<void>()
+  const find = notes.find.bind(notes)
+  notes.find = async params => {
+    const page = await find(params)
+    await held.promise
+    return page
+  }
+  const list = figbird.query(figbird.q.notes.where({ rank: 1 }).all())
+  t.teardown(list.subscribe(() => {}))
+  await waitFor(() => notes.counts.find === 1, 'held list')
+  const detail = figbird.query(figbird.q.notes.get(1))
+  t.teardown(detail.subscribe(() => {}))
+  await waitFor(() => detail.getSnapshot().status === 'success', 'detail')
+  held.resolve()
+  await flushTasks()
+  const count = notes.counts.find
+  ack.resolve({ id: 1, content: 'saved', rank: 1 })
+  await write
+  t.is(count, 1)
+})
+
+test('a remote removal refills a full page immediately during a confirmed patch', async t => {
+  const { figbird, notes } = createApp({
+    1: { id: 1, content: 'one', rank: 1 },
+    2: { id: 2, content: 'two', rank: 2 },
+  })
+  t.teardown(() => figbird.dispose())
+  const page = figbird.query(figbird.q.notes.orderBy('rank').limit(1))
+  t.teardown(page.subscribe(() => {}))
+  await waitFor(() => page.getSnapshot().status === 'success', 'page')
+  const ack = deferred<Note>()
+  notes.patch = () => ack.promise
+  const write = figbird.m.notes.confirmed.patch(1, { content: 'saving' })
+  const held = deferred<void>()
+  const find = notes.find.bind(notes)
+  notes.find = async params => {
+    const result = await find(params)
+    await held.promise
+    return result
+  }
+  const removed = notes.data[1]!
+  delete notes.data[1]
+  notes.emit('removed', removed)
+  await flushTasks()
+  const during = ids(page.getSnapshot().data)
+  const requests = notes.counts.find
+  held.resolve()
+  await flushTasks()
+  const after = ids(page.getSnapshot().data)
+  ack.resolve({ id: 1, content: 'late', rank: 1 })
+  await write
+  t.deepEqual(during, [1])
+  t.is(requests, 2)
+  t.deepEqual(after, [2])
+  t.deepEqual(ids(page.getSnapshot().data), [2])
+})
+
+test('a confirmed patch refreshes server queries before the next queued patch settles', async t => {
+  const { figbird, notes } = createApp({ 1: { id: 1, content: 'one', rank: 1 } })
+  t.teardown(() => figbird.dispose())
+  const server = figbird.query(figbird.q.notes.server())
+  t.teardown(server.subscribe(() => {}))
+  await waitFor(() => server.getSnapshot().status === 'success', 'server list')
+  const first = deferred<Note>()
+  const second = deferred<Note>()
+  let calls = 0
+  notes.patch = () => (++calls === 1 ? first.promise : second.promise)
+  const sources: string[] = []
+  t.teardown(
+    figbird.events.subscribe(event => {
+      if (event.kind === 'cache:updated') sources.push(event.source)
+    }),
+  )
+  const a = figbird.m.notes.confirmed.patch(1, { content: 'first' })
+  const b = figbird.m.notes.confirmed.patch(1, { content: 'second' })
+  const one = { id: 1, content: 'first', rank: 1 }
+  notes.data[1] = one
+  first.resolve(one)
+  await a
+  await flushTasks()
+  const during = server.getSnapshot().data?.[0]?.content
+  const two = { ...one, content: 'second' }
+  notes.data[1] = two
+  second.resolve(two)
+  await b
+  await flushTasks()
+  t.is(during, 'first')
+  t.is(server.getSnapshot().data?.[0]?.content, 'second')
+  t.deepEqual(sources, ['mutation', 'mutation'])
+})

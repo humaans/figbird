@@ -123,8 +123,17 @@ export function planFetchRebase({
     if (itemId !== undefined) responseItemsById.set(entityKey(itemId), item)
   }
 
+  // A sibling response updates only rows the query actually returned. An
+  // unrelated get finishing in parallel cannot invalidate the whole list.
+  const relevant = journalEvents.filter(
+    event =>
+      event.mode !== 'server' ||
+      event.source !== 'fetch' ||
+      event.type === 'removed' ||
+      responseItemsById.has(event.itemId),
+  )
   const latestJournalEventById = new Map<EntityKey, ProcessedCacheEvent>()
-  for (const event of journalEvents) {
+  for (const event of relevant) {
     latestJournalEventById.set(event.itemId, event)
   }
 
@@ -142,7 +151,7 @@ export function planFetchRebase({
     }
   }
 
-  const events = journalEvents.filter(event => !supersededItemIds.has(event.itemId))
+  const events = relevant.filter(event => !supersededItemIds.has(event.itemId))
   return { events }
 }
 

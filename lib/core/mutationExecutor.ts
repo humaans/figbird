@@ -36,13 +36,9 @@ type MutationAdapter = Pick<Adapter, 'mutate' | 'transaction' | 'getId' | 'isIte
 export interface MutationCache {
   replica(serviceName: string): EntityReplica
   ingest(serviceName: string, event: Event, cause?: TraceCause): void
-  project(change: ProcessedProjectionEvent | null, immediate: boolean, cause?: TraceCause): boolean
+  project(change: ProcessedProjectionEvent | null, immediate: boolean, cause?: TraceCause): void
   settle(
-    settlement: Pick<
-      LaneSettlement<QueuedMutation>,
-      'authoritativeEvent' | 'projection' | 'alreadyProjected'
-    >,
-    publishAuthoritative: boolean,
+    settlement: Pick<LaneSettlement<QueuedMutation>, 'authoritativeEvent' | 'visibleEvent'>,
     cause?: TraceCause,
   ): void
   flush(): void
@@ -855,7 +851,7 @@ export class MutationExecutor {
   ): void {
     lanes.add(lane)
 
-    this.#cache.settle(settlement, !this.#mutationLanes.peekNext(lane), cause)
+    this.#cache.settle(settlement, cause)
 
     this.#cancelSettledDependants(lane, entry, outcome, settlement.cancelled, lanes)
     if (!outcome.ok) this.#abortReferencingWrites(lane, entry, lanes)
