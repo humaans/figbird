@@ -1520,9 +1520,17 @@ Each query gets one entry in the batch's refresh plan. A full row and an ID-only
 can both require a page refill. They contribute their causes to the same request. Finds go
 first so they can answer waiting gets. Inactive queries keep the obligation until they remount.
 
-On fetch completion, replay protects the visible answer while a follow-up verifies uncertain
-membership. A subscriber may already have started that read. Only the dispatch that still owns
-the request token can consume a queued follow-up or ask for another check.
+When two reads overlap, compare each returned row with the latest confirmed value once.
+An ordinary read updates the replica. The journal keeps changes that may affect membership,
+including verified deletions. A large read cannot crowd those changes out of the journal.
+
+An entity list can use a newer title immediately. If the sort key changed and the response
+contains every matching row, sort them again while rechecking. If a missing row might belong
+on the page, wait for a fresh answer. A projection or computed result keeps its own server
+values while it refreshes. A raw title from a detail read cannot supply a formatted title.
+
+A subscriber may already have started the follow-up. Only the dispatch that still owns
+the request token can consume it or ask for another check.
 
 `test/batch-orders.test.ts` exercises these boundaries with two queued writes, a delayed page,
 a batched remote edit, cross-service notifications and listeners that refetch or unsubscribe.

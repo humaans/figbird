@@ -7,6 +7,8 @@
 
 ## 0.25.5
 
+- Selected fields keep their server formatting when a detail read or realtime change arrives.
+- Refreshing a large list no longer forces an extra request for an unchanged page.
 - Deletions found by an `.all()` refresh now update other pages and counts.
 - A late patch or update response no longer brings back a deleted record.
 - Sorted pages keep the right rows when several records change together.
