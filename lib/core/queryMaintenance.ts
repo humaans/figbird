@@ -9,7 +9,7 @@ import { buildComparator, type ValueComparator } from './sort.js'
 import {
   queryOfParams,
   type MatchResult,
-  type ProcessedCacheEvent,
+  type PreviousRows,
   type QueryDescriptor,
   type QueryConfig,
 } from './queryTypes.js'
@@ -18,7 +18,7 @@ export type FetchResponseMode = 'entity' | 'projection' | 'snapshot' | 'fetch-ow
 
 export interface QueryMaintenance {
   classification: StoredQueryClass
-  matches: (item: unknown, before?: ProcessedCacheEvent) => MatchResult
+  matches: (item: unknown, before?: PreviousRows) => MatchResult
   matchesLocal: (item: unknown) => MatchResult
   compare: ((a: unknown, b: unknown) => number) | undefined
   limit: number | undefined

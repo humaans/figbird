@@ -5,6 +5,7 @@ import { resolveServicePath } from './schema.js'
 import {
   entityKey,
   type MatchResult,
+  type PreviousRows,
   type ProcessedCacheEvent,
   type ServiceState,
 } from './queryTypes.js'
@@ -181,7 +182,7 @@ export function createRelationalFilterMatcher<TMeta extends Record<string, unkno
   serviceName: string,
   query: unknown,
   compile: (query: unknown) => (item: unknown) => boolean,
-): (item: unknown, before?: ProcessedCacheEvent) => MatchResult {
+): (item: unknown, before?: PreviousRows) => MatchResult {
   const match = compile(query)
   const paths = collectRelationalFilterPaths(schema, serviceName, query)
   if (paths.length === 0) return match
@@ -381,8 +382,8 @@ export function shouldRefetchRelationalFilterQuery(
 
 /** What relation hops are followed through: the schema, the entity cache, and its keys. */
 interface CacheContext<TMeta extends Record<string, unknown>> {
-  /** Read a projected dependency as it was just before this event. */
-  before: ProcessedCacheEvent | undefined
+  /** Read all projected dependencies as they were before the transaction. */
+  before: PreviousRows | undefined
   schema: Schema
   state: Map<string, ServiceState<TMeta>>
   isIdField: (serviceName: string, field: string) => boolean
@@ -479,10 +480,9 @@ function resolveRelatedItem<TMeta extends Record<string, unknown>>(
   // that id field — a direct map hit avoids scanning the whole service. This runs
   // inside the matcher (per item, per relation path), so on a busy service the scan
   // below would make merge decisions O(items × entities).
-  const change = before?.serviceName === destService ? before : undefined
+  const previous = before?.get(destService)
   const key = entityKey(sourceValue)
-  const direct =
-    key === change?.itemId ? (change.previousItem ?? undefined) : destState.entities.get(key)
+  const direct = previous?.has(key) ? (previous.get(key) ?? undefined) : destState.entities.get(key)
   // When destField is the id field, the map key is the only place the row can be,
   // and entity keys match a string FK '10' to id 10 the way the server's join does.
   if (isIdField(destService, relDef.destField)) return direct
@@ -491,10 +491,13 @@ function resolveRelatedItem<TMeta extends Record<string, unknown>>(
     return direct
   }
 
-  if (change && getFieldValue(change.previousItem, relDef.destField) === sourceValue)
-    return change.previousItem
+  if (previous) {
+    for (const candidate of previous.values()) {
+      if (getFieldValue(candidate, relDef.destField) === sourceValue) return candidate
+    }
+  }
   for (const [id, candidate] of destState.entities) {
-    if (id === change?.itemId) continue
+    if (previous?.has(id)) continue
     if (getFieldValue(candidate, relDef.destField) === sourceValue) {
       return candidate
     }

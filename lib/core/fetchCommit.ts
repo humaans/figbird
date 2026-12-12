@@ -37,7 +37,7 @@ export interface FetchCommitPlan<TMeta> {
   overlapped: boolean
 }
 
-/** Plan against confirmed rows and current overlays without mutating the cache. */
+/** Plan without mutating the cache. A null plan requires a fresh response. */
 export function buildFetchCommit<TMeta>({
   service,
   query,
@@ -63,7 +63,7 @@ export function buildFetchCommit<TMeta>({
   /** The replica's stamp of the request. */
   sentAt: number | undefined
   cause?: TraceCause
-}): FetchCommitPlan<TMeta> {
+}): FetchCommitPlan<TMeta> | null {
   const policy = queryPolicy(query.maintenance)
   const mode = policy.responseMode
   const queryMutationEvents = mode === 'snapshot' ? [] : pendingMutationEvents
@@ -150,18 +150,25 @@ export function buildFetchCommit<TMeta>({
     for (const item of rawServerItems) {
       const id = getId(item)
       if (id === undefined || ignoredItemIds.has(entityKey(id))) continue
-      // Another response or an event confirmed this row after the request was sent,
-      // so it is at least as recent as ours. Ours replaces it only when a version
-      // proves it newer. Otherwise the confirmed copy stays and the query asks again.
+      // An overlapping confirmation wins unless this response is newer.
       const confirmed = replica.getSynced(entityKey(id))
       if (
         sentAt !== undefined &&
         replica.confirmedSince(entityKey(id), sentAt) &&
         !sameValue(confirmed, item) &&
-        !isItemStale(confirmed, item) &&
         !isItemStale(item, confirmed)
       ) {
-        overlapped = true
+        if (!isItemStale(confirmed, item)) {
+          // Neither version wins. Recheck after publishing the cached row.
+          overlapped = true
+        } else if (mode === 'entity' && query.desc.method === 'find') {
+          // A detail can discover this row while the list is in flight, so
+          // there is no journal event to replay. Never publish a known-stale
+          // membership, total or order alongside the newer value.
+          const { matches, compare } = query.maintenance
+          if (matches(confirmed) !== true || (compare && compare(item, confirmed) !== 0))
+            return null
+        }
         continue
       }
       entityEvents.push({
