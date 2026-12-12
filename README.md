@@ -2,7 +2,17 @@
 
 A realtime, relational data layer for React + Feathers applications. Used in production at [Humaans](https://humaans.io/).
 
-Figbird gives you one query hook that fetches an entity graph — a record together with its relations — and keeps it updated. When a record changes, from this component, another component, or a realtime event from the server, every query referencing that data re-renders with the new state. No cache invalidation, no manual refetching.
+Figbird keeps track of two things. **Each list remembers which rows the server returned.
+Live queries that load full records share their values by service and id.**
+
+Open issue 42 from a list and the detail can show its cached title immediately. Edit the
+title and both views update. Opening issue 43 separately doesn't add it to the list, even
+if it looks like a match. The server may have applied a filter you can't see.
+
+When you close an issue, Figbird applies the write over the latest confirmed row. If the
+server rejects it, Figbird drops that change and keeps intervening edits. Realtime events
+can move rows in or out of a list. When Figbird can't tell which row belongs next, as
+when a full page loses a row, it asks the server again.
 
 ## Install
 
@@ -12,79 +22,85 @@ pnpm add figbird
 
 ## Usage
 
-Describe your services and how they relate, once:
+Start with your configured Feathers client in `./feathers`. Define your services and relationships once.
 
 ```ts
 // figbird.ts
 import { Figbird, FeathersAdapter, createSchema, service, createHooks } from 'figbird'
+import { feathersClient } from './feathers'
+
+type Issue = { id: number; title: string; status: 'open' | 'closed'; creatorId: number }
+type User = { id: number; name: string }
 
 const schema = createSchema({
   services: {
     issues: service<{ item: Issue }>(),
     users: service<{ item: User }>(),
-    comments: service<{ item: Comment }>(),
   },
   relationships: {
-    issues: ({ one, many }) => ({
+    issues: ({ one }) => ({
       creator: one({ sourceField: 'creatorId', destService: 'users' }),
-      comments: many({ sourceField: 'id', destService: 'comments', destField: 'issueId' }),
     }),
   },
 })
 
 export const figbird = new Figbird({ adapter: new FeathersAdapter(feathersClient), schema })
-export const { q, useQuery, useMutations } = createHooks(schema)
+export const { q, useQuery, useMutations, useAction } = createHooks(schema)
 ```
 
-Then each component asks for exactly the data it shows:
+Read the open issues and their creators in one query. The first read suspends while it loads.
 
 ```tsx
-function OpenIssues() {
-  const m = useMutations()
-  const issues = useQuery(
-    q.issues.where({ status: 'open' }).related('creator').related('comments'),
-  )
+// App.tsx
+import { Suspense } from 'react'
+import { FigbirdProvider } from 'figbird'
+import { figbird, q, useAction, useMutations, useQuery } from './figbird'
 
-  return issues.map(issue => (
-    <li key={issue.id}>
-      {issue.title} by {issue.creator?.name} · {issue.comments.length} comments
-      <button onClick={() => m.issues.patch(issue.id, { status: 'closed' })}>Close</button>
-    </li>
-  ))
+function OpenIssues() {
+  const issues = useQuery(q.issues.where({ status: 'open' }).related('creator'))
+  const m = useMutations()
+  const close = useAction((id: number) => m.issues.patch(id, { status: 'closed' }))
+
+  return (
+    <>
+      {close.error && <p role="alert">{close.error.message}</p>}
+      {issues.map(issue => (
+        <div key={issue.id}>
+          {issue.title} by {issue.creator?.name}
+          <button disabled={close.pending} onClick={() => close.run(issue.id)}>
+            Close
+          </button>
+        </div>
+      ))}
+    </>
+  )
+}
+
+export function App() {
+  return (
+    <FigbirdProvider figbird={figbird}>
+      <Suspense fallback="Loading…">
+        <OpenIssues />
+      </Suspense>
+    </FigbirdProvider>
+  )
 }
 ```
 
-That is the whole screen. `issues` is fully typed, relations included. Click Close and the
-issue leaves the list at once, here and in every other component showing it, and comes back
-if the server rejects the change. The same happens when a teammate closes it, or adds a
-comment, from their own browser.
+Click **Close** and the issue leaves the open list immediately. The list owns the action
+so it can show an error even after the row disappears. This example allows one close at a time.
 
-Wrap the app in a provider and a `<Suspense>` boundary:
-
-```tsx
-<FigbirdProvider figbird={figbird}>
-  <Suspense fallback="Loading…">
-    <OpenIssues />
-  </Suspense>
-</FigbirdProvider>
-```
-
-Things to know:
-
-- **Loading:** a query's first read suspends into your `<Suspense>` boundary. After that it
-  renders straight from the cache.
-- **Errors:** failed fetches retry up to three times before the error reaches your
-  `ErrorBoundary`.
-- **Freshness:** results stay fresh for five minutes by default. Change it with `staleTime`.
-- **Outside React:** use the instance directly, for example `figbird.m` for writes and
-  `figbird.prepare` to load a screen's data ahead of time.
+A new reader can use cached data immediately. If the result is over five minutes old,
+the reader revalidates it in the background by default. To warm a screen ahead of time, pass the same query to `figbird.prepare`
+and `useQuery`. For example, `q.users.all()` loads every page of users. A plain `q.users`
+is a separate request that can stop at the server's page limit.
 
 ## Features
 
 - **Relational queries** — declare relations once, `.related()` assembles live entity graphs
 - **Live queries** — results update as records are created, modified, or removed
 - **Suspense-native** — loading states live in boundaries, not branches
-- **Optimistic mutations** — declared once per surface, rolled back on failure everywhere
+- **Optimistic mutations** — apply immediately, or use `.confirmed` to wait for the server
 - **Atomic transactions** — commit CRUD writes together through an adapter with server transaction support
 - **Ordered autosave queues** — buffer and merge edits across related records without losing optimism
 - **Prepare & prefetch** — routers and hover handlers warm the exact queries screens will read
@@ -94,7 +110,7 @@ Things to know:
 
 ## Documentation
 
-Visit [humaans.github.io/figbird](https://humaans.github.io/figbird/) for full documentation and API reference.
+See the [guide and API reference](https://humaans.github.io/figbird/), try the [issue tracker demo](demo/README.md), or read [the design principles](PHILOSOPHY.md).
 
 ## Package entry points
 

@@ -135,10 +135,10 @@ function emitterOf(figbird: ActionEventsHost | undefined | null): EmitFn | null 
  *   devtools speak the app's vocabulary ("reassign · 340ms"), not just the data
  *   layer's. Events are emitted through the context instance when one exists.
  *
- * One identity, one call site: hoisting a single `useAction` over N list rows
- * re-creates the shared-slot problem ("which row is pending?"). Give each row
- * component its own action. For "is anything mutating this entity" — the
- * cross-cutting question — use `useMutating` instead.
+ * Use one action per row for independent pending states. For a list-wide
+ * action that removes a row optimistically, the list can own the pending
+ * state and keep showing errors after that row unmounts. Use `useMutating`
+ * to track writes to a record across components.
  */
 export const useAction: UseActionHook = <TArgs extends unknown[], TResult>(
   fnOrName: string | ((...args: TArgs) => Promise<TResult> | TResult),
