@@ -484,3 +484,146 @@ for (const active of [false, true]) {
     })
   }
 }
+
+for (const queued of [false, true]) {
+  test('patch promotes an unseen row, second write queued = ' + queued, async t => {
+    const { client, clock, page, items } = fixture(t)
+    page.subscribe(() => {})
+    await clock.advance(0)
+    t.is(page.rootMetadata().total, 4)
+    const first = { ...row(3), rank: 0, updatedAt: 2 }
+    const second = { ...first, title: 'edit', updatedAt: 3 }
+    const a = deferred<Row>()
+    const b = deferred<Row>()
+    let calls = 0
+    items.patch = () => (++calls === 1 ? a.promise : b.promise)
+    const promote = client.m.items.patch(3, { rank: 0 })
+    const rename = queued ? client.m.items.patch(3, { title: 'edit' }) : undefined
+    await clock.advance(0)
+    items.data[3] = first
+    a.resolve(first)
+    await promote
+    if (queued) {
+      items.data[3] = second
+      b.resolve(second)
+      await rename
+    }
+    // Both socket echoes arrive after the replies.
+    items.emit('patched', first)
+    if (queued) items.emit('patched', second)
+    await clock.advance(10_000)
+    t.deepEqual(
+      page.getSnapshot().data?.map(r => r.id),
+      [3, 1],
+    )
+    t.is(page.rootMetadata().total, 4)
+  })
+}
+
+for (const notify of [false, true]) {
+  test(
+    'detail sees a newly qualifying row missing from an older page, event = ' + notify,
+    async t => {
+      const { client, clock, items, page } = fixture(t)
+      items.data[1] = { ...row(1), active: false }
+      const gate = deferred<void>()
+      const find = items.find.bind(items)
+      items.find = async params => {
+        const snapshot = await find(params)
+        await gate.promise
+        return snapshot
+      }
+      page.subscribe(() => {})
+      await clock.advance(0)
+      t.is(items.counts.find, 1)
+      items.data[1] = { ...row(1), updatedAt: 2 }
+      const detail = client.query(client.q.items.get(1))
+      detail.subscribe(() => {})
+      await clock.advance(0)
+      t.deepEqual(detail.getSnapshot().data, items.data[1])
+      if (notify) {
+        items.emit('patched', items.data[1])
+        await clock.advance(250)
+      }
+      gate.resolve()
+      await clock.advance(10_000)
+      t.deepEqual(
+        { ids: page.getSnapshot().data?.map(r => r.id), total: page.rootMetadata().total },
+        { ids: [1, 2], total: 4 },
+      )
+    },
+  )
+}
+
+test('an older event cannot undo a more recent detail during list loading', async t => {
+  const { client, clock, items, q } = fixture(t)
+  const gate = deferred<void>()
+  const refill = deferred<void>()
+  const find = items.find.bind(items)
+  items.find = async params => {
+    const snapshot = await find(params)
+    await (items.counts.find === 1 ? gate.promise : refill.promise)
+    return snapshot
+  }
+  const all = client.query(q.all())
+  const published: number[][] = []
+  all.subscribe(state => {
+    if (state.status === 'success') published.push(state.data.map(r => r.id))
+  })
+  await clock.advance(0)
+  items.data[1] = edits.hide(1)
+  items.emit('patched', items.data[1])
+  await clock.advance(250)
+  items.data[1] = { ...row(1), updatedAt: 3 }
+  const detail = client.query(client.q.items.get(1))
+  detail.subscribe(() => {})
+  await clock.advance(0)
+  if (detail.getSnapshot().data?.updatedAt !== 3) detail.refetch()
+  await clock.advance(0)
+  t.deepEqual(detail.getSnapshot().data, items.data[1])
+  gate.resolve()
+  await clock.advance(1000)
+  refill.resolve()
+  await clock.advance(10_000)
+  t.deepEqual(
+    all.getSnapshot().data?.map(r => r.id),
+    [1, 2, 3, 4],
+  )
+  for (const ids of published) t.deepEqual(ids, [1, 2, 3, 4])
+})
+
+for (const mode of ['page', 'all', 'all with reorder']) {
+  test('a single lagging find after a newer detail, ' + mode, async t => {
+    const { client, clock, items, q, page } = fixture(t)
+    items.data[1] = edits.hide(1)
+    const detail = client.query(client.q.items.get(1))
+    detail.subscribe(() => {})
+    await clock.advance(0)
+    t.deepEqual(detail.getSnapshot().data, edits.hide(1))
+    const gate = deferred<void>()
+    const find = items.find.bind(items)
+    items.find = async params => {
+      const snapshot = await find(params)
+      await gate.promise
+      return snapshot
+    }
+    // Only the first response comes from an older snapshot.
+    items.data[1] = row(1)
+    const list = mode === 'page' ? page : client.query(q.all())
+    list.subscribe(() => {})
+    await clock.advance(0)
+    items.data[1] = edits.hide(1)
+    if (mode === 'all with reorder') {
+      items.data[2] = edits.demote(2)
+      client.query(client.q.items.get(2)).subscribe(() => {})
+      await clock.advance(0)
+    }
+    gate.resolve()
+    await clock.advance(10_000)
+    const expected = mode === 'page' ? [2, 3] : mode === 'all' ? [2, 3, 4] : [3, 4, 2]
+    t.deepEqual(
+      { ids: list.getSnapshot().data?.map(r => r.id), total: list.rootMetadata().total },
+      { ids: expected, total: 3 },
+    )
+  })
+}

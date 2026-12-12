@@ -95,7 +95,6 @@ test('compiled policies preserve the original rules in all 1,024 combinations', 
                     realtime === 'merge' && !(method === 'find' && fetchPolicy === 'network-only'),
                   replayVisibleEvents:
                     realtime === 'refetch' || fetchPolicy === 'network-only' || serverMaintained,
-                  rebaseMembership: realtime === 'merge' && !serverMaintained,
                   refetchEvents: realtime === 'refetch',
                   realtimeStrategy:
                     realtime === 'disabled'
