@@ -311,12 +311,14 @@ function decideQueryChange<TMeta>(
       return { type: 'reconcile' }
     if (query.state.status !== 'success' || !Array.isArray(query.state.data))
       return { type: 'ignore' }
+    const hasFilter = windowHasFilter(query)
+    const { previousSource } = event
     const result = maintainWindow(
       {
         rows: query.rows.data,
         skip: query.maintenance.skip,
         limit: windowLimit(query),
-        hasFilter: windowHasFilter(query),
+        hasFilter,
         hidden: query.hiddenRows ?? 0,
         total: reportedTotal(query.state.meta),
       },
@@ -324,7 +326,11 @@ function decideQueryChange<TMeta>(
         type,
         item,
         previousItem,
-        previousUnconfirmed: event.previousUnconfirmed === true,
+        previousUnconfirmed:
+          previousSource === 'stale' ||
+          (hasFilter &&
+            typeof previousSource === 'object' &&
+            previousSource.fetchTick > (query.membershipSentAt ?? 0)),
         itemId,
         hasItem,
       },

@@ -216,7 +216,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const hadOverlay = replica.hasOverlay(key)
     const previous = replica.getVisible(key)
     const previousItem = replica.getSynced(key) ?? null
-    const previousUnconfirmed = replica.hasSynced(key) && !replica.isCurrent(key)
+    const previousSource = replica.sourceOf(key)
     const removedDuring = state.removedDuring === entry
     if (removedDuring) state.removedDuring = undefined
     // Realtime can overtake the response: a newer patch or a later removal of the
@@ -241,7 +241,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
           item: eventItem,
           previousItem,
           itemId: key,
-          ...(previousUnconfirmed ? { previousUnconfirmed: true } : {}),
+          previousSource,
           ...(entry.cause === undefined ? {} : { cause: entry.cause }),
         }
       }
@@ -334,33 +334,23 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       if (lane.serviceName !== serviceName || !lane.entries.some(entry => entry.optimistic))
         continue
       const replica = this.#replica(serviceName)
-      const previousItem = replica.getSynced(entityKey(lane.id)) ?? null
-      const visible = replica.getVisible(entityKey(lane.id))
+      const itemId = entityKey(lane.id)
+      const previousItem = replica.getSynced(itemId) ?? null
+      const visible = replica.getVisible(itemId)
       const cause = [...lane.entries].reverse().find(entry => entry.optimistic)?.cause
-      if (visible === undefined) {
-        if (!lane.lastPresent) continue
-        events.push({
-          mode: 'optimistic',
-          serviceName,
-          type: 'removed',
-          item: lane.lastPresent,
-          previousItem,
-          itemId: entityKey(lane.id),
-          mutationLaneKey: lane.key,
-          ...(cause === undefined ? {} : { cause }),
-        })
-      } else {
-        events.push({
-          mode: 'optimistic',
-          serviceName,
-          type: previousItem === null ? 'created' : 'patched',
-          item: visible,
-          previousItem,
-          itemId: entityKey(lane.id),
-          mutationLaneKey: lane.key,
-          ...(cause === undefined ? {} : { cause }),
-        })
-      }
+      const item = visible ?? lane.lastPresent
+      if (item == null) continue
+      events.push({
+        mode: 'optimistic',
+        serviceName,
+        type: visible === undefined ? 'removed' : previousItem === null ? 'created' : 'patched',
+        item,
+        previousItem,
+        previousSource: replica.sourceOf(itemId),
+        itemId,
+        mutationLaneKey: lane.key,
+        ...(cause === undefined ? {} : { cause }),
+      })
     }
     return events
   }
@@ -386,10 +376,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       type,
       previousItem: previous ?? null,
       item: next ?? previous,
-      ...(confirmed?.previousUnconfirmed ||
-      (!confirmed && replica.hasSynced(itemId) && !replica.isCurrent(itemId))
-        ? { previousUnconfirmed: true }
-        : {}),
+      previousSource: confirmed?.previousSource ?? replica.sourceOf(itemId),
       ...(confirmedItem === undefined ? {} : { confirmedItem }),
     }
   }

@@ -371,6 +371,18 @@ ask the server about the rest (`lib/core/windowDecision.ts`):
   optimistic removal or filter-out hides the row at once, leaving the page one row short until
   the server fills it.
 
+A detail read can see a filter change before its realtime event. A later write to the same row
+can even make that event stale. Comparing the two row values cannot tell us whether the page
+counted the row. For a filtered window, a previous version learned from a fetch is evidence
+only if the replica saw it before the window sent its request. Unchanged reads preserve that
+ordering. A first page showing every counted row can ignore an absent row that fails the filter
+regardless of when it was fetched.
+
+`test/event-orders.test.ts` checks this boundary by interleaving server changes, notifications
+or reconnects, detail reads and writes. Each step drains the test clock. At the end, the test
+filters and sorts the server rows from scratch and compares the live results without forcing
+a refresh.
+
 Sort position is judged by `$sort`, falling back to the configured `defaultSort` (the backend's
 implicit order — a correctness contract like custom operators).
 

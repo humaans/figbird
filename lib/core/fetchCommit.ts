@@ -214,6 +214,7 @@ export function buildFetchCommit<TMeta>({
       serverDecided,
       hiddenRows: source === 'server' ? undefined : query.hiddenRows,
       fetchedAt,
+      membershipSentAt: source === 'server' ? sentAt : query.membershipSentAt,
       state: {
         status: 'success',
         data: rebased,

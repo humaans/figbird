@@ -79,6 +79,10 @@ export type QueuedEvent = CacheEventBase & {
   sentAt?: number
 }
 
+// A live change reached all queries. A fetch only established membership for
+// the query that made the request. Its tick orders it against other requests.
+export type RowSource = 'stale' | 'live' | { fetchTick: number }
+
 /**
  * A realtime event after it has been applied to the entity cache. Carries the
  * previous entity so downstream invalidation logic (e.g. relational filters) can
@@ -86,8 +90,8 @@ export type QueuedEvent = CacheEventBase & {
  */
 interface ProcessedEventBase extends CacheEventBase {
   previousItem: unknown | null
-  /** The cached copy may predate missed changes or already include this event. */
-  previousUnconfirmed?: true
+  /** A fetch may have advanced the row since a page established its membership. */
+  previousSource?: RowSource
   /** Always defined — events whose item has no resolvable id are never applied. */
   itemId: EntityKey
 }
@@ -202,6 +206,8 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
   readonly rows: QueryRows
   /** Epoch ms of the last successful fetch — the seed of staleness decisions. */
   fetchedAt?: number
+  /** Replica stamp of the request that established this query's membership. */
+  membershipSentAt?: number | undefined
 }
 
 /**
