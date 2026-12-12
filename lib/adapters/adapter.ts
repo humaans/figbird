@@ -167,7 +167,7 @@ export interface Adapter<
    * entity without containing its complete value. ID-only create/update/patch
    * payloads are invalidations automatically and do not need to be classified here.
    */
-  isInvalidationEvent?(event: RealtimeEventContext): boolean
+  isInvalidationEvent?(event: RealtimeEventContext, current?: unknown): boolean
 
   // Optional reconnect support. Adapters should call the handler when the transport
   // reconnects after a period where realtime events may have been missed.

@@ -1227,30 +1227,13 @@ export class QueryStore<
     for (const item of Array.isArray(event.item) ? event.item : [event.item]) {
       const cause =
         source === 'realtime' ? this.#emitRealtime(serviceName, type, item) : mutationCause
-      const trace = cause ? { cause } : {}
-      if (source === 'realtime' && type !== 'removed') {
-        const id = this.#getIdWarn(serviceName, item)
-        if (
-          id !== undefined &&
-          (isIdOnlyPayload(item) ||
-            this.#adapter.isInvalidationEvent?.({ serviceName, type, item }) === true)
-        ) {
-          this.#eventsFor(serviceName).invalidations.push({
-            mode: 'invalidation',
-            serviceName,
-            itemId: entityKey(id),
-            ...trace,
-          })
-          continue
-        }
-      }
       this.#eventsFor(serviceName).incoming.push({
         mode: 'server',
         source,
         serviceName,
         type,
         item,
-        ...trace,
+        ...(cause ? { cause } : {}),
       })
     }
 
@@ -1269,11 +1252,35 @@ export class QueryStore<
     service: ServiceState<TMeta>,
     serviceName: string,
     events: QueuedEvent[],
+    invalidations?: RealtimeInvalidation[],
   ): ProcessedCacheEvent[] {
     const processedEvents: ProcessedCacheEvent[] = []
     replicaOf(service).applyEvents({
       serviceName,
       events,
+      accept: (event, itemId, current) => {
+        if (!invalidations || event.source !== 'realtime' || event.type === 'removed') return true
+        const { type, item, cause } = event
+        if (
+          !isIdOnlyPayload(item) &&
+          !this.#adapter.isInvalidationEvent?.({ serviceName, type, item }, current)
+        )
+          return true
+        // A relation can be watching this row without a query to reload it.
+        // Its old value can no longer prove that a subsequent edit changed nothing.
+        if (
+          this.#dependencyOwners.has(serviceName) &&
+          this.#isUnreferenced(service, serviceName, itemId)
+        )
+          replicaOf(service).deleteSynced(itemId)
+        invalidations.push({
+          mode: 'invalidation',
+          serviceName,
+          itemId,
+          ...(cause ? { cause } : {}),
+        })
+        return false
+      },
       getId: this.#getIdReader(serviceName),
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       rebase: (confirmed, previous) => {
@@ -1414,7 +1421,7 @@ export class QueryStore<
     const touched = new Set<string>()
     const changes = Array.from(batch, ([serviceName, { incoming, applied, invalidations }]) => {
       const service = this.#ensureService(serviceName)
-      const events = this.#applyEntityEvents(service, serviceName, incoming)
+      const events = this.#applyEntityEvents(service, serviceName, incoming, invalidations)
       // A removal carries the old row's timestamp. Apply it, but verify
       // whether a newer copy belongs to a subsequent lifetime of that ID.
       for (const event of events) {

@@ -205,6 +205,7 @@ export class EntityReplica {
     events,
     getId,
     isItemStale,
+    accept,
     processedEvents,
     rebase,
   }: {
@@ -212,6 +213,7 @@ export class EntityReplica {
     events: readonly QueuedEvent[]
     getId: (item: unknown) => ItemId | undefined
     isItemStale: (curr: unknown, next: unknown) => boolean
+    accept?: (event: QueuedEvent, id: EntityKey, current: unknown) => boolean
     processedEvents: ProcessedCacheEvent[]
     rebase?: (event: ProcessedServerEvent, previousVisible: unknown) => ProcessedServerEvent | null
   }): void {
@@ -221,6 +223,7 @@ export class EntityReplica {
       const itemId = entityKey(id)
 
       const previousSynced = this.#synced.get(itemId) ?? null
+      if (accept && !accept(queued, itemId, previousSynced)) continue
       let event = queued
       if (previousSynced && event.type !== 'removed' && isItemStale(previousSynced, event.item)) {
         // An older created still tells queries the row exists; they get the newer
