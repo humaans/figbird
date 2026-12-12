@@ -28,8 +28,9 @@ the server's data it holds. Several things make that hard.
   sends is not always the filter the server applied.
 - **Events are hints.** They carry no sequence the client can order against a response, they are
   lost while disconnected, and some writes never emit one.
-- **Rows carry only `updatedAt`.** That orders two versions of one row well enough. It does not
-  say whether a list response already includes a given change.
+- **A timestamp can order versions of one row.** Figbird assumes that a later write to the same
+  record never has an earlier `updatedAt`. If two patches disagree at the same time, Figbird asks
+  the server. The timestamp alone cannot say whether a list already includes a change.
 
 A sync engine (Zero, Replicache, ElectricSQL) removes these problems by moving them to the
 server: a versioned change log, the server tracking what each client holds, permissions
@@ -39,9 +40,8 @@ truth for us, and Figbird is built around it.
 
 ## The principles
 
-1. **A refetch is always correct.** Every query can be answered by asking the server. Everything
-   else Figbird does is an optimization on top of that, and must never be the only way to reach
-   a correct state.
+1. **The server can answer every query.** Local updates must leave a path back to the server's
+   answer. That assumes the server returns current rows with consistent identities and ordering.
 
 2. **Membership comes from the server.** A query's rows are the ones its own server response
    returned, maintained by events. The entity store shares row *values* between queries. It

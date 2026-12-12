@@ -1831,7 +1831,6 @@ export class QueryStore<
     this.#sync.invalidateService(serviceName)
     const replica = replicaOf(service)
     replica.invalidate()
-    if (this.#dependencyOwners.has(serviceName)) return
     const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
     for (const key of replica.synced.keys()) {
       if (this.#isUnreferenced(service, serviceName, key) && !journaled.has(key)) {

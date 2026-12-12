@@ -474,6 +474,7 @@ export interface FeathersAdapterOptions {
    * rows up by id. A string `idField` names itself; the default reads `id` or `_id`.
    */
   idFieldName?: string
+  /** Per-row ordering field. Dates compare in milliseconds, numbers compare directly. */
   updatedAtField?: UpdatedAtFieldType
   defaultPageSize?: number
   defaultPageSizeWhenFetchingAll?: number
