@@ -43,7 +43,6 @@ export class EntityReplica {
   #tick = 0
   readonly #confirmations = new Map<EntityKey, { at: number; source: RowSource }>()
   #invalidatedAt = 0
-  #lastChangedRead = 0
 
   constructor(visible: Map<EntityKey, unknown> = new Map()) {
     this.#visible = visible
@@ -90,15 +89,6 @@ export class EntityReplica {
   /** Whether the server confirmed the row after `tick`. */
   confirmedSince(key: EntityKey, tick: number): boolean {
     return (this.#confirmations.get(key)?.at ?? 0) > tick
-  }
-
-  /** Only overlapping reads that learned a different value can contradict an omission. */
-  *fetchedSince(tick: number): IterableIterator<EntityKey> {
-    if (this.#lastChangedRead <= tick) return
-    for (const [key, { source }] of this.#confirmations) {
-      if (typeof source === 'object' && source.fetchTick > Math.max(tick, this.#invalidatedAt))
-        yield key
-    }
   }
 
   /**
@@ -279,10 +269,7 @@ export class EntityReplica {
       // refresh a current row without changing when this version first appeared.
       if (sentAt < this.#invalidatedAt && prior === 'stale') source = 'stale'
       else if (prior !== 'stale' && this.#synced.get(key) === item) source = prior
-      else {
-        source = { fetchTick: at }
-        this.#lastChangedRead = at
-      }
+      else source = { fetchTick: at }
     }
     this.#synced.set(key, item)
     this.#confirmations.set(key, { at, source })

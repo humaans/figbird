@@ -358,6 +358,14 @@ function decideQueryChange<TMeta>(
     return hasItem ? { type: 'reconcile', interim: 'replace' } : { type: 'reconcile' }
   if (hasItem) return { type: matches ? 'replace' : 'remove' }
   if (matches && query.desc.method === 'find' && query.state.status === 'success') {
+    // A patch that already matched before the edit has no evidence for
+    // adding a missing row. Only a filter transition can do that locally.
+    if (
+      type === 'patched' &&
+      isUnprovenJoin(event, query.maintenance.matches) &&
+      (previousItem == null || query.maintenance.matches(previousItem) === true)
+    )
+      return { type: 'reconcile' }
     return {
       type: 'update',
       data: sortQueryRows(query.rows.data.concat(item), query),
@@ -420,6 +428,7 @@ export function updateQueriesFromEvent<TMeta>(
     excludeQueryId: string | undefined
     refetch: boolean
     record: (queryId: string, effect: 'merged' | 'reconcile') => void
+    observeRead: (query: Query<unknown, TMeta>) => void
   },
 ): void {
   for (const [queryId, query] of context.service.queries) {
@@ -427,6 +436,14 @@ export function updateQueriesFromEvent<TMeta>(
     const policy = queryPolicy(query.maintenance)
     if (policy.refetchEvents && plan?.refetch) plan.record(queryId, 'reconcile')
     if (!policy.mergeEvents) continue
+    if (
+      query.state.isFetching &&
+      query.desc.method === 'find' &&
+      policy.rowSource === 'entities' &&
+      !query.serverDecided &&
+      isFetchedValue(event)
+    )
+      plan?.observeRead(query)
     const result = applyMergeEventToQuery(context, query, event)
     if (result !== 'ignored') plan?.record(queryId, result === 'applied' ? 'merged' : 'reconcile')
   }

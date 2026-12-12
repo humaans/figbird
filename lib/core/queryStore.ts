@@ -1,7 +1,7 @@
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { replicaOf } from './entityReplica.js'
 import { compileQueryMaintenance, queryPolicy } from './queryMaintenance.js'
-import { buildFetchCommit, type StoreResponse } from './fetchCommit.js'
+import { buildFetchCommit, OverlappingReads, type StoreResponse } from './fetchCommit.js'
 import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
 import { commitQuery, deleteQuery } from './queryRows.js'
@@ -45,6 +45,7 @@ import {
   createServiceState,
   replayFetchedQueryFromEvents,
   updateQueriesFromEvent,
+  windowLimit,
 } from './windowMaintenance.js'
 import {
   entityKey,
@@ -124,6 +125,7 @@ interface QueryExecution<TMeta> extends FetchExecution {
   readonly retryHolds: Map<(state: QueryState<unknown, TMeta>) => void, () => boolean>
   fetchedRevision: number
   checkingMembership?: boolean
+  overlappingReads?: OverlappingReads
 }
 
 export const DEFAULT_STALE_TIME = 5 * 60_000
@@ -933,7 +935,10 @@ export class QueryStore<
   #fetching({ queryId }: { queryId: string }): void {
     this.#reconciliation.settle(queryId)
     const execution = this.#executions.get(queryId)
-    if (execution) delete execution.followup
+    if (execution) {
+      delete execution.followup
+      delete execution.overlappingReads
+    }
     // This is the only listener-notifying transition reachable synchronously from
     // a React render (useQuery → suspensePromise → root/relation setup → subscribe
     // → QueryFetchRunner → here); everything past `await` is already async. Deferring
@@ -996,6 +1001,7 @@ export class QueryStore<
       source,
       journalEvents,
       checkingMembership: execution.checkingMembership === true,
+      overlappingReads: execution.overlappingReads,
       pendingMutationEvents: this.#mutationExecutor.overlayEvents(query.desc.serviceName),
       getId,
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
@@ -1004,6 +1010,7 @@ export class QueryStore<
       sentAt,
       ...(cause === undefined ? {} : { cause }),
     })
+    delete execution.overlappingReads
     if (plan === 'stale') {
       return this.#fetchFailed({
         queryId,
@@ -1012,11 +1019,8 @@ export class QueryStore<
         ),
       })
     }
-    if (plan === 'check-membership') {
-      execution.checkingMembership = true
-      return this.#discardFetchedResponse(queryId)
-    }
-    if (!plan) return this.#discardFetchedResponse(queryId)
+    if (plan === 'check-membership' || plan === null)
+      return this.#discardFetchedResponse(queryId, plan === 'check-membership')
     delete execution.checkingMembership
     for (const laneKey of plan.deferredMutationLaneKeys) {
       this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
@@ -1084,7 +1088,10 @@ export class QueryStore<
   #fetchFailed({ queryId, error }: { queryId: string; error: Error }): void {
     const execution = this.#executions.get(queryId)
     const inFlight = execution?.inFlight
-    if (execution) delete execution.checkingMembership
+    if (execution) {
+      delete execution.checkingMembership
+      delete execution.overlappingReads
+    }
     const touched = this.#transactOverService(queryId, (service, query) => {
       if (!query) return
 
@@ -1112,7 +1119,10 @@ export class QueryStore<
   }
 
   /** Discard an unsafe response and reconcile from a fresh journal cursor. */
-  #discardFetchedResponse(queryId: string): void {
+  #discardFetchedResponse(queryId: string, checkingMembership = false): void {
+    // Journal overflow or a racing change invalidates even a verification read.
+    const execution = this.#executions.get(queryId)
+    if (execution) execution.checkingMembership = checkingMembership
     const touched = this.#transactOverService(queryId, (service, query) => {
       if (!query) return
       commitQuery(service, {
@@ -1272,6 +1282,13 @@ export class QueryStore<
     const isServerChange = (event: ProcessedCacheEvent) =>
       event.mode === 'server' && !isFetchedValue(event)
     const hasServerChange = processedEvents.some(isServerChange)
+    const source = excludeQueryId === undefined ? undefined : service.queries.get(excludeQueryId)
+    const fromPage =
+      source !== undefined &&
+      source.desc.method === 'find' &&
+      (source.desc.page !== undefined ||
+        source.maintenance.skip > 0 ||
+        windowLimit(source) !== undefined)
     return processedEvents.map(event => {
       const reconcileQueryIds = new Set<string>()
       const queryEffects = this.#telemetry.active
@@ -1282,6 +1299,12 @@ export class QueryStore<
         // An authoritative change already refreshes every refetch-on-event
         // query. A projection in the same batch needn't defer a second read.
         refetch: event.mode === 'optimistic' ? !hasServerChange : isServerChange(event),
+        observeRead: query => {
+          const execution = this.#executions.get(query.queryId)
+          if (!execution?.inFlight) return
+          execution.overlappingReads ??= new OverlappingReads()
+          execution.overlappingReads.observe(query, event, fromPage)
+        },
         record(id, effect) {
           if (effect === 'reconcile') reconcileQueryIds.add(id)
           queryEffects?.set(id, effect)

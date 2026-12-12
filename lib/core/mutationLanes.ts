@@ -255,10 +255,15 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       const current = replica.getSynced(key)
       if (current !== undefined) state.lastPresent = current
     } else {
-      visibleEvent = this.#reproject(state, previous, authoritativeEvent)
+      visibleEvent = this.#reproject(state, previous, authoritativeEvent, entry)
       // A patch without a cached base can have no visible optimistic value.
       // Its first visible row is still a patch, never proof of a new member.
-      if (authoritativeEvent && !state.entries.length && !this.#projectedEntries.has(entry)) {
+      if (
+        authoritativeEvent &&
+        previous == null &&
+        !state.entries.length &&
+        !this.#projectedEntries.has(entry)
+      ) {
         visibleEvent = authoritativeEvent
       }
     }
@@ -350,7 +355,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       events.push({
         mode: 'optimistic',
         serviceName,
-        type: this.#projectionType(lane, previousItem, visible, false),
+        type: this.#projectionType(lane, previousItem, visible),
         item,
         previousItem,
         previousSource: replica.sourceOf(itemId),
@@ -368,7 +373,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     lane: MutationLane,
     previous: unknown,
     next: unknown,
-    restoring: boolean,
+    restoring = false,
   ): EventType {
     if (next === undefined) return 'removed'
     if (previous != null) return 'patched'
@@ -379,6 +384,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     state: MutationLaneState<TEntry>,
     previous: unknown,
     confirmed: ProcessedServerEvent | null = null,
+    settled?: TEntry,
   ): ProcessedProjectionEvent | null {
     const { serviceName, id, key: mutationLaneKey } = state
     const itemId = entityKey(id)
@@ -386,14 +392,16 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const next = replica.project(itemId, state.entries, this.#getId)
     if (next !== undefined) state.lastPresent = next
     if (previous === next) return null
-    // Settlement has already written the reply. Only the base from before
-    // that write can tell us whether the projection is restoring a hidden row.
+    // The base before the reply lets lists check whether a join is proven.
+    // Only undoing a removal can restore a row. A detail arriving mid-patch
+    // can supply the base without making the patch a creation.
     const confirmedItem = confirmed ? confirmed.previousItem : replica.getSynced(itemId)
     const type = this.#projectionType(
       state,
       previous,
       next,
-      confirmedItem != null || confirmed?.type === 'created',
+      confirmed?.type === 'created' ||
+        (settled?.desc.method === 'remove' && !confirmed && this.#projectedEntries.has(settled)),
     )
     return {
       mode: 'optimistic',

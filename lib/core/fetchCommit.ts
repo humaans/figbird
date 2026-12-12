@@ -1,8 +1,8 @@
-import { servedPageCap } from '../adapters/queryPage.js'
+import { servedLimit, servedPageCap } from '../adapters/queryPage.js'
 import { sameValue } from './valueEquality.js'
 import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
 import { replicaOf } from './entityReplica.js'
-import { changesToReplay, overlayProjectionItem } from './fetchRebase.js'
+import { changesToReplay, overlayProjectionItem, MAX_FETCH_JOURNAL_EVENTS } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
 import {
   entityKey,
@@ -35,6 +35,67 @@ export interface FetchCommitPlan<TMeta> {
   deferredMutationLaneKeys: readonly string[]
 }
 
+/**
+ * While a list loads, remember only IDs whose omission could contradict a
+ * sibling read. A detail or related lookup can change a count or shift a
+ * later page without appearing on it. Neighboring pages normally discover
+ * disjoint rows, so check their position before asking for another read.
+ * Values stay in the replica. Many reads of one ID still cost one entry.
+ */
+export class OverlappingReads {
+  readonly #ids = new Map<EntityKey, 'position' | 'membership'>()
+
+  observe<TMeta>(
+    query: Query<unknown, TMeta>,
+    event: ProcessedCacheEvent,
+    fromPage: boolean,
+  ): void {
+    if (this.#ids.size > MAX_FETCH_JOURNAL_EVENTS) return
+    const { matches, compare } = query.maintenance
+    const { item, previousItem, itemId } = event
+    if (previousItem == null) {
+      if (!fromPage) this.#ids.set(itemId, 'membership')
+      else if (!this.#ids.has(itemId) && matches(item) === true) this.#ids.set(itemId, 'position')
+      return
+    }
+    const before = matches(previousItem)
+    const after = matches(item)
+    if (before !== after || (after === true && compare && compare(previousItem, item) !== 0))
+      this.#ids.set(itemId, 'membership')
+  }
+
+  conflicts<TMeta>(
+    query: Query<unknown, TMeta>,
+    service: ServiceState<TMeta>,
+    rows: unknown[],
+    meta: TMeta,
+  ): boolean {
+    if (!this.#ids.size) return false
+    if (this.#ids.size > MAX_FETCH_JOURNAL_EVENTS) return true
+    const { matches, compare, skip } = query.maintenance
+    const total = reportedTotal(meta)
+    const complete = !skip && total === rows.length
+    const limit = servedLimit(meta, query.maintenance.limit)
+    const atEnd =
+      total !== undefined ? skip + rows.length >= total : limit !== undefined && rows.length < limit
+    const returned = new Set<EntityKey>()
+    for (const item of rows) {
+      const id = service.getId(item)
+      if (id !== undefined) returned.add(entityKey(id))
+    }
+    for (const [key, reason] of this.#ids) {
+      if (returned.has(key)) continue
+      if (!complete && reason === 'membership') return true
+      const item = replicaOf(service).getSynced(key)
+      if (!item || matches(item) !== true) continue
+      if (complete || !rows.length || !compare) return true
+      if (skip && compare(item, rows[0]) < 0) continue
+      if (atEnd || compare(item, rows.at(-1)) <= 0) return true
+    }
+    return false
+  }
+}
+
 /** A missing plan means the request raced a change. A membership conflict
  * predating dispatch may persist, so it gets a single verification read. */
 export function buildFetchCommit<TMeta>({
@@ -44,6 +105,7 @@ export function buildFetchCommit<TMeta>({
   source,
   journalEvents,
   checkingMembership,
+  overlappingReads,
   pendingMutationEvents,
   getId,
   isItemStale,
@@ -58,6 +120,7 @@ export function buildFetchCommit<TMeta>({
   source: 'cache' | 'server'
   journalEvents: readonly ProcessedCacheEvent[]
   checkingMembership: boolean
+  overlappingReads: OverlappingReads | undefined
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
   fetchedAt: number
@@ -136,32 +199,10 @@ export function buildFetchCommit<TMeta>({
       ? query.serverDecided
       : Array.isArray(data) && data.some(item => query.maintenance.matchesLocal(item) === false)
 
-  // The detail cannot add a member. If it would sort into this answer,
-  // give the list one chance to confirm its own omission. The server can
-  // intentionally omit a row that passes the local filter.
   const entityList =
     policy.rowSource === 'entities' && query.desc.method === 'find' && !serverDecided
-  if (entityList && !checkingMembership && sentAt !== undefined) {
-    let returned: Set<EntityKey> | undefined
-    const { matches, compare, skip, limit } = query.maintenance
-    const complete = !skip && reportedTotal(meta) === rows.length
-    for (const key of replica.fetchedSince(sentAt)) {
-      returned ??= new Set(
-        rows.flatMap(item => {
-          const id = getId(item)
-          return id === undefined ? [] : [entityKey(id)]
-        }),
-      )
-      if (returned.has(key)) continue
-      const item = replica.getSynced(key)
-      if (matches(item) !== true) continue
-      if (complete || limit === 0 || !rows.length) return 'check-membership'
-      // A neighboring page can load at the same time as this one.
-      if (compare && skip && compare(item, rows[0]) < 0) continue
-      if (compare && compare(item, rows.at(-1)) > 0) continue
-      return 'check-membership'
-    }
-  }
+  if (entityList && sentAt !== undefined && overlappingReads?.conflicts(query, service, rows, meta))
+    return null
 
   const entityEvents: QueuedEvent[] = []
   // Replay alone cannot prove every page boundary.
@@ -191,7 +232,7 @@ export function buildFetchCommit<TMeta>({
         }
         // An entity answer will show the confirmed row. Even equal timestamps
         // cannot make an incompatible order or filter safe to publish.
-        if (query.desc.method === 'find') {
+        if (query.desc.method === 'find' && !serverDecided) {
           const { matches, compare } = query.maintenance
           if (matches(confirmed) !== true) return null
           if (compare && compare(item, confirmed) !== 0) {
