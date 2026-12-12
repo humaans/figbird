@@ -666,60 +666,68 @@ test('mutation lanes: optimistic remove of a row on a full page asks the server 
 
 for (const optimistic of [false, true])
   for (const age of ['missing', 'equal', 'older', 'newer'] as const)
-    test(`a late delete respects recreation without a removal echo (${age}, optimistic=${optimistic})`, async t => {
-      const clock = new TestClock()
-      const initial = services()
-      const old = { id: 1, content: 'old', ...(age === 'missing' ? {} : { updatedAt: 2 }) }
-      initial.notes.data[1] = old
-      const { figbird, feathers } = createTestApp(schema, initial, { clock })
-      const notes = feathers.service('notes')
-      const list = figbird.query(figbird.q.notes.all())
-      const detail = figbird.query(figbird.q.notes.get(1))
-      list.subscribe(() => {})
-      detail.subscribe(() => {})
-      await clock.advance(500)
-      const gate = deferred<MockItem>()
-      notes.remove = () => gate.promise
-      const remove = (optimistic ? figbird.m.notes : figbird.m.notes.confirmed).remove(1)
-      await clock.advance(500)
-      const replacement = {
-        id: 1,
-        content: 'new',
-        ...(age === 'missing' ? {} : { updatedAt: age === 'equal' ? 2 : age === 'older' ? 1 : 3 }),
-      }
-      notes.data[1] = replacement
-      notes.emit('created', replacement)
-      await clock.advance(500)
-      gate.resolve(old)
-      await remove
-      await clock.advance(5000)
-      t.is(list.getSnapshot().data?.find(note => note.id === 1)?.content, 'new')
-      t.is(detail.getSnapshot().data?.content, 'new')
-      figbird.dispose()
-    })
+    for (const echo of ['absent', 'first', 'last'])
+      test(`a late delete respects recreation (echo=${echo}, ${age}, optimistic=${optimistic})`, async t => {
+        const clock = new TestClock()
+        const initial = services()
+        const old = { id: 1, content: 'old', ...(age === 'missing' ? {} : { updatedAt: 2 }) }
+        initial.notes.data[1] = old
+        const { figbird, feathers } = createTestApp(schema, initial, { clock })
+        const notes = feathers.service('notes')
+        const list = figbird.query(figbird.q.notes.all())
+        const detail = figbird.query(figbird.q.notes.get(1))
+        list.subscribe(() => {})
+        detail.subscribe(() => {})
+        await clock.advance(500)
+        const gate = deferred<MockItem>()
+        notes.remove = () => gate.promise
+        const remove = (optimistic ? figbird.m.notes : figbird.m.notes.confirmed).remove(1)
+        await clock.advance(500)
+        const replacement = {
+          id: 1,
+          content: 'new',
+          ...(age === 'missing'
+            ? {}
+            : { updatedAt: age === 'equal' ? 2 : age === 'older' ? 1 : 3 }),
+        }
+        notes.data[1] = replacement
+        if (echo === 'first') notes.emit('removed', old)
+        notes.emit('created', replacement)
+        if (echo === 'last') notes.emit('removed', old)
+        await clock.advance(500)
+        gate.resolve(old)
+        await remove
+        await clock.advance(5000)
+        t.is(list.getSnapshot().data?.find(note => note.id === 1)?.content, 'new')
+        t.is(detail.getSnapshot().data?.content, 'new')
+        figbird.dispose()
+      })
 
-test('only edits queued after the recreation can target the replacement', async t => {
-  const clock = new TestClock()
-  const { figbird, feathers } = createTestApp(schema, services(), { clock })
-  const notes = feathers.service('notes')
-  const detail = figbird.query(figbird.q.notes.get(1))
-  detail.subscribe(() => {})
-  await clock.advance(500)
-  const gate = deferred<MockItem>()
-  notes.remove = () => gate.promise
-  const remove = figbird.m.notes.confirmed.remove(1)
-  await clock.advance(500)
-  const cancelled = t.throwsAsync(figbird.m.notes.confirmed.patch(1, { content: 'before' }))
-  const replacement = { id: 1, content: 'new' }
-  notes.data[1] = replacement
-  notes.emit('created', replacement)
-  await clock.advance(500)
-  t.is(detail.getSnapshot().data?.content, 'new')
-  const after = figbird.m.notes.confirmed.patch(1, { content: 'after' })
-  gate.resolve({ id: 1, content: 'hello' })
-  await Promise.all([remove, cancelled, after])
-  await clock.advance(500)
-  t.is(notes.counts.patch, 1)
-  t.is(detail.getSnapshot().data?.content, 'after')
-  figbird.dispose()
-})
+for (const echo of ['none', 'duplicate', 'stale'] as const)
+  test(`only edits queued after the recreation can target the replacement (${echo})`, async t => {
+    const clock = new TestClock()
+    const { figbird, feathers } = createTestApp(schema, services(), { clock })
+    const notes = feathers.service('notes')
+    const detail = figbird.query(figbird.q.notes.get(1))
+    detail.subscribe(() => {})
+    await clock.advance(500)
+    const gate = deferred<MockItem>()
+    notes.remove = () => gate.promise
+    const remove = figbird.m.notes.confirmed.remove(1)
+    await clock.advance(500)
+    const cancelled = t.throwsAsync(figbird.m.notes.confirmed.patch(1, { content: 'before' }))
+    const replacement = { id: 1, content: 'new', updatedAt: 2 }
+    notes.data[1] = replacement
+    notes.emit('created', replacement)
+    await clock.advance(500)
+    t.is(detail.getSnapshot().data?.content, 'new')
+    const after = figbird.m.notes.confirmed.patch(1, { content: 'after' })
+    if (echo === 'duplicate') notes.emit('created', replacement)
+    if (echo === 'stale') notes.emit('created', { id: 1, content: 'echo', updatedAt: 1 })
+    gate.resolve({ id: 1, content: 'hello' })
+    await Promise.all([remove, cancelled, after])
+    await clock.advance(500)
+    t.is(notes.counts.patch, 1)
+    t.is(detail.getSnapshot().data?.content, 'after')
+    figbird.dispose()
+  })
