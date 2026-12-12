@@ -268,14 +268,9 @@ export function applyVisibleEventToQuery<TMeta>({
   )
 }
 
-function hasTotal(meta: unknown): boolean {
-  return (
-    !!meta &&
-    typeof meta === 'object' &&
-    'total' in meta &&
-    typeof meta.total === 'number' &&
-    meta.total >= 0
-  )
+function reportedTotal(meta: unknown): number | undefined {
+  if (!meta || typeof meta !== 'object' || !('total' in meta)) return undefined
+  return typeof meta.total === 'number' && meta.total >= 0 ? meta.total : undefined
 }
 
 function windowHasFilter<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
@@ -323,7 +318,7 @@ function decideQueryChange<TMeta>(
         limit: windowLimit(query),
         hasFilter: windowHasFilter(query),
         hidden: query.hiddenRows ?? 0,
-        tracksTotal: hasTotal(query.state.meta),
+        total: reportedTotal(query.state.meta),
       },
       {
         type,

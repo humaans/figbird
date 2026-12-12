@@ -3,7 +3,6 @@ import {
   type EventType,
   type ItemId,
   type MutationDescriptor,
-  type ProcessedCacheEvent,
   type ProcessedProjectionEvent,
   type ProcessedServerEvent,
   type TraceCause,
@@ -38,11 +37,9 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
 export type MutationOutcome = { ok: true; item: unknown } | { ok: false; error: Error }
 
 export interface LaneSettlement<TEntry extends MutationLaneEntry> {
-  projection: ProcessedProjectionEvent | null
+  visibleEvent: ProcessedServerEvent | ProcessedProjectionEvent | null
   cancelled: TEntry[]
   authoritativeEvent: ProcessedServerEvent | null
-  /** True when the settling entry already projected a visible cache transition on enqueue. */
-  alreadyProjected: boolean
 }
 
 export interface ReleasedLaneEffects {
@@ -216,6 +213,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
 
     const replica = this.#replica(state.serviceName)
     const key = entityKey(state.id)
+    const hadOverlay = replica.hasOverlay(key)
     const previous = replica.getVisible(key)
     const previousItem = replica.getSynced(key) ?? null
     const previousUnconfirmed = replica.hasSynced(key) && !replica.isCurrent(key)
@@ -249,23 +247,48 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       }
     }
 
-    return {
-      projection: this.#reproject(state, previous, authoritativeEvent),
-      cancelled,
-      authoritativeEvent,
-      alreadyProjected: this.#projectedEntries.has(entry),
+    // Transport order alone never makes a confirmed write speculative. Publish
+    // each acknowledgement even when another confirmed write is queued.
+    let visibleEvent: LaneSettlement<TEntry>['visibleEvent']
+    if (!hadOverlay) {
+      visibleEvent = authoritativeEvent
+      const current = replica.getSynced(key)
+      if (current !== undefined) state.lastPresent = current
+    } else {
+      visibleEvent = this.#reproject(state, previous, authoritativeEvent)
+      // A patch without a cached base can have no visible optimistic value.
+      // Its first visible row is still a patch, never proof of a new member.
+      if (authoritativeEvent && !state.entries.length && !this.#projectedEntries.has(entry)) {
+        visibleEvent = authoritativeEvent
+      }
     }
+    return { visibleEvent, cancelled, authoritativeEvent }
   }
 
-  /** A later removal wins against the acknowledgement of an in-flight patch,
-   * even if another create for the same id arrives before that acknowledgement. */
-  rebase(event: ProcessedServerEvent, previous: unknown): ProcessedCacheEvent | null {
+  /** A server change retains its origin even when pending edits mask some of its fields. */
+  rebase(event: ProcessedServerEvent, previous: unknown): ProcessedServerEvent | null {
     if (this.#lanes.size === 0) return event
     const state = this.#lanes.get(this.#key(event.serviceName, event.itemId))
     if (!state) return event
-    if (event.type === 'removed' && state.inFlight && event.previousItem !== null)
+    // A later removal wins against an in-flight patch, even if the id is reused.
+    if (event.type === 'removed' && state.inFlight && event.previousItem !== null) {
       state.removedDuring = state.entries[0]
-    return this.#reproject(state, previous ?? undefined, event)
+    }
+    const replica = this.#replica(event.serviceName)
+    if (!replica.hasOverlay(event.itemId)) {
+      if (event.type !== 'removed') state.lastPresent = event.item
+      return event
+    }
+    const next = replica.project(event.itemId, state.entries, this.#getId)
+    if (next !== undefined) state.lastPresent = next
+    if (next === undefined && previous == null) return null
+    if (next === previous && !event.membershipOnly) return null
+    return {
+      ...event,
+      type: next === undefined ? 'removed' : event.type === 'removed' ? 'patched' : event.type,
+      item: next ?? previous,
+      previousItem: previous ?? null,
+    }
   }
 
   deferQueryIds(laneKey: string, queryIds: Iterable<string>): boolean {
@@ -352,13 +375,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const replica = this.#replica(serviceName)
     const next = replica.project(itemId, state.entries, this.#getId)
     if (next !== undefined) state.lastPresent = next
-    if (previous === next && (!confirmed?.membershipOnly || next === undefined)) return null
-    const type =
-      next === undefined
-        ? 'removed'
-        : previous === undefined || confirmed?.membershipOnly
-          ? 'created'
-          : 'patched'
+    if (previous === next) return null
+    const type = next === undefined ? 'removed' : previous === undefined ? 'created' : 'patched'
     const confirmedItem = confirmed ? undefined : replica.getSynced(itemId)
     return {
       mode: 'optimistic',
@@ -368,7 +386,6 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       type,
       previousItem: previous ?? null,
       item: next ?? previous,
-      ...(confirmed?.membershipOnly ? { membershipOnly: true } : {}),
       ...(confirmed?.previousUnconfirmed ||
       (!confirmed && replica.hasSynced(itemId) && !replica.isCurrent(itemId))
         ? { previousUnconfirmed: true }

@@ -47,19 +47,26 @@ test('mutation lanes: overlay-only fetch replay reconciles its server window aft
   )
 })
 
-test('mutation lanes: a batched projection still settles and refetches after its lane releases', async t => {
+test('mutation lanes: a batched realtime patch during a confirmed write refetches without a projection', async t => {
   const { figbird, feathers } = createTestApp(schema, services(), { eventBatchInterval: 20 })
+  t.teardown(() => figbird.dispose())
   const ref = figbird.queryDesc({ serviceName: 'notes', method: 'find' }, { realtime: 'refetch' })
   let latest: QueryState<Note[], Record<string, unknown>> | undefined
   ref.subscribe(state => {
     latest = state as QueryState<Note[], Record<string, unknown>>
   })
-  await new Promise(resolve => setTimeout(resolve, 30))
+  await waitFor(() => ref.getSnapshot()?.status === 'success', 'initial query')
   const initialFindCount = feathers.service('notes').counts.find
 
   const patchGate = deferred<MockItem>()
   const notes = feathers.service('notes')
-  notes.patch = (() => patchGate.promise) as never
+  notes.patch = () => patchGate.promise
+  const sources: string[] = []
+  t.teardown(
+    figbird.events.subscribe(event => {
+      if (event.kind === 'cache:updated') sources.push(event.source)
+    }),
+  )
   let settlements = 0
   figbird.queryStore.subscribeToProjectionSettlements(() => {
     settlements += 1
@@ -70,9 +77,10 @@ test('mutation lanes: a batched projection still settles and refetches after its
   notes.emit('patched', notes.data[1])
   patchGate.reject(new Error('mine failed'))
   await t.throwsAsync(() => pending, { message: 'mine failed' })
-  await new Promise(resolve => setTimeout(resolve, 40))
+  await waitFor(() => ref.getSnapshot()?.data?.[0]?.content === 'other client', 'remote edit')
 
-  t.is(settlements, 1)
+  t.is(settlements, 0)
+  t.deepEqual(sources, ['realtime'])
   t.is(feathers.service('notes').counts.find, initialFindCount + 1)
   t.is(latest?.data?.find(note => note.id === 1)?.content, 'other client')
 })

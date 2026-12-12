@@ -18,7 +18,7 @@ import {
   commitLocalAnswer,
   readLocal,
   seedFromCache,
-  confirmedGet,
+  planGetRefresh,
   type LocalAnswer,
   type LocalReadContext,
 } from './localQueryRead.js'
@@ -266,14 +266,11 @@ export class QueryStore<
         replica: serviceName => replicaOf(this.#ensureService(serviceName)),
         ingest: (serviceName, event, cause) => this.#processEvent(serviceName, event, cause),
         project: (change, immediate, cause) => this.#applyProjection(change, immediate, cause),
-        settle: (settlement, publishAuthoritative, cause) => {
+        settle: ({ authoritativeEvent, visibleEvent }, cause) => {
           // Acknowledgements protect in-flight fetches even when an overlay hides them.
-          const auth = settlement.authoritativeEvent
-          if (auth) this.#fetchEventJournal.record([auth])
-          const projected = this.#applyProjection(settlement.projection, false, cause)
-          if (!projected && !settlement.alreadyProjected && auth && publishAuthoritative) {
-            this.#appliedEventQueue.push(auth)
-          }
+          if (authoritativeEvent) this.#fetchEventJournal.record([authoritativeEvent])
+          if (visibleEvent?.mode === 'server') this.#appliedEventQueue.push(visibleEvent)
+          else this.#applyProjection(visibleEvent, false, cause)
         },
         flush: () => this.#processQueuedEvents(),
         release: effects => {
@@ -928,13 +925,12 @@ export class QueryStore<
     event: ProcessedProjectionEvent | null,
     immediate: boolean,
     cause?: TraceCause,
-  ): boolean {
-    if (this.#disposed || !event) return false
+  ): void {
+    if (this.#disposed || !event) return
     const change = cause ? { ...event, cause } : event
     this.#fetchEventJournal.record([change])
     this.#appliedEventQueue.push(change)
     if (immediate) this.#processQueuedEvents()
-    return true
   }
 
   // Query lifecycle
@@ -1107,16 +1103,6 @@ export class QueryStore<
         }),
       )
     })
-    // Discovering a row in another query does not establish that it was created
-    // during this fetch. Only revisions of already-known entities belong in replay.
-    this.#fetchEventJournal.record(
-      eventEffects
-        .map(({ event }) => event)
-        .filter(
-          event =>
-            !(event.mode === 'server' && event.source === 'fetch' && event.previousItem === null),
-        ),
-    )
     this.#notify(touched)
 
     // Fetch diffs share event publication with realtime, except they cannot
@@ -1379,10 +1365,12 @@ export class QueryStore<
       getId: this.#getIdReader(serviceName),
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       rebase: (confirmed, previous) => {
-        const change = this.#mutationExecutor.rebase(confirmed, previous)
-        if (change === confirmed) return change
-        this.#fetchEventJournal.record([confirmed])
-        return change && confirmed.cause ? { ...change, cause: confirmed.cause } : change
+        // Journal the server fact once, before projecting pending edits. Finding a
+        // previously unknown row does not prove it was created during another read.
+        if (confirmed.source !== 'fetch' || confirmed.previousItem !== null) {
+          this.#fetchEventJournal.record([confirmed])
+        }
+        return this.#mutationExecutor.rebase(confirmed, previous)
       },
       processedEvents,
     })
@@ -1570,7 +1558,6 @@ export class QueryStore<
           let effects: AppliedEventEffect[] = []
           const modifiedQueries = this.#transactOverServiceByName(serviceName, (service, touch) => {
             const changes = this.#applyEntityEvents(service, serviceName, events)
-            this.#fetchEventJournal.record(changes)
             effects = this.#updateQueriesForEvents({
               service,
               serviceName,
@@ -1749,39 +1736,24 @@ export class QueryStore<
     return preparation ?? { kind: this.#connection.isHidden() ? 'hidden' : 'network' }
   }
 
-  /**
-   * A get shows one row, so it needs no request of its own once another query's answer
-   * has brought that row back. While a find on its service is out it waits to see.
-   */
   #prepareGet(queryId: string, manual = false): ReconcilePreparation | undefined {
     const query = this.#getQuery(queryId)
     if (!query || query.desc.method !== 'get') return undefined
     const serviceName = query.desc.serviceName
-    const confirmed = confirmedGet(query, this.#localReadContext)
-    if (confirmed === null) return undefined
-    if (confirmed !== 'unconfirmed') {
-      this.#sync.recordAnswer(serviceName, queryId, confirmed)
+    const plan = planGetRefresh(
+      query,
+      this.#localReadContext,
+      id => !!this.#executions.get(id)?.attempts,
+    )
+    if (plan.kind === 'fetch') return undefined
+    if (plan.kind === 'confirmed') {
+      this.#sync.recordAnswer(serviceName, queryId, plan.at)
       return { kind: 'local', changed: false }
     }
-    if (!this.#hasFindOut(serviceName)) return undefined
     let waiting = this.#waitingGets.get(serviceName)
     if (!waiting) this.#waitingGets.set(serviceName, (waiting = new Map()))
     waiting.set(queryId, { manual: manual || waiting.get(queryId)?.manual === true })
     return { kind: 'wait' }
-  }
-
-  /** Whether a find on the service has a request out now (not one backing off to retry). */
-  #hasFindOut(serviceName: string): boolean {
-    for (const query of this.#state.get(serviceName)?.queries.values() ?? []) {
-      if (
-        query.desc.method === 'find' &&
-        queryPolicy(query.maintenance).rowSource === 'entities' &&
-        this.#executions.get(query.queryId)?.attempts
-      ) {
-        return true
-      }
-    }
-    return false
   }
 
   /** A request on the service ended: gets that waited on it look again. */

@@ -86,10 +86,7 @@ export type QueuedEvent = CacheEventBase & {
  */
 interface ProcessedEventBase extends CacheEventBase {
   previousItem: unknown | null
-  /**
-   * `previousItem` was cached before the service last may have missed changes and
-   * not confirmed since, so it does not say what the row was on the server.
-   */
+  /** The cached copy may predate missed changes or already include this event. */
   previousUnconfirmed?: true
   /** Always defined — events whose item has no resolvable id are never applied. */
   itemId: EntityKey

@@ -40,11 +40,11 @@ export class EntityReplica {
   readonly #visible: Map<EntityKey, unknown>
   /** Counts confirmations and invalidations, so each can be ordered against the others. */
   #tick = 0
-  /** The tick at which the server last confirmed each row. */
-  readonly #confirmedAt = new Map<EntityKey, number>()
+  readonly #confirmations = new Map<
+    EntityKey,
+    { at: number; fromFetch: boolean; current: boolean }
+  >()
   #invalidatedAt = 0
-  /** Rows last confirmed by a response whose request predates the last invalidation. */
-  readonly #sentBeforeGap = new Set<EntityKey>()
 
   constructor(visible: Map<EntityKey, unknown> = new Map()) {
     this.#visible = visible
@@ -90,7 +90,7 @@ export class EntityReplica {
 
   /** Whether the server confirmed the row after `tick`. */
   confirmedSince(key: EntityKey, tick: number): boolean {
-    return (this.#confirmedAt.get(key) ?? 0) > tick
+    return (this.#confirmations.get(key)?.at ?? 0) > tick
   }
 
   /**
@@ -99,12 +99,12 @@ export class EntityReplica {
    */
   invalidate(): void {
     this.#invalidatedAt = ++this.#tick
-    this.#sentBeforeGap.clear()
   }
 
   /** Whether the row is cached and was confirmed since the service last may have missed changes. */
   isCurrent(key: EntityKey): boolean {
-    return this.confirmedSince(key, this.#invalidatedAt) && !this.#sentBeforeGap.has(key)
+    const confirmation = this.#confirmations.get(key)
+    return !!confirmation?.current && confirmation.at > this.#invalidatedAt
   }
 
   /** Write a confirmed server row and refresh the visible view. */
@@ -210,7 +210,7 @@ export class EntityReplica {
     getId: (item: unknown) => ItemId | undefined
     isItemStale: (curr: unknown, next: unknown) => boolean
     processedEvents: ProcessedCacheEvent[]
-    rebase?: (event: ProcessedServerEvent, previousVisible: unknown) => ProcessedCacheEvent | null
+    rebase?: (event: ProcessedServerEvent, previousVisible: unknown) => ProcessedServerEvent | null
   }): void {
     for (const queued of events) {
       const id = getId(queued.item)
@@ -220,9 +220,14 @@ export class EntityReplica {
       // A copy nobody has confirmed since the service may have missed changes does
       // not say what the row was on the server before this event.
       const previousUnconfirmed = this.#synced.has(itemId) && !this.isCurrent(itemId)
-      const unconfirmed = previousUnconfirmed ? { previousUnconfirmed: true as const } : {}
 
       const previousSynced = this.#synced.get(itemId) ?? null
+      // A fetch can beat the event it describes. The matching copy cannot
+      // establish earlier membership. A write followed by its own echo can.
+      const fetchEcho =
+        queued.source === 'realtime' &&
+        this.#confirmations.get(itemId)?.fromFetch &&
+        sameValue(previousSynced, queued.item)
       let event = queued
       if (previousSynced && event.type !== 'removed' && isItemStale(previousSynced, event.item)) {
         // An older created still tells queries the row exists; they get the newer
@@ -232,6 +237,7 @@ export class EntityReplica {
       }
       const sentAt = event.source === 'fetch' ? event.sentAt : undefined
       if (
+        !event.membershipOnly &&
         event.source === 'fetch' &&
         event.type !== 'removed' &&
         sameValue(previousSynced, event.item)
@@ -243,7 +249,7 @@ export class EntityReplica {
       const previousVisible = this.#visible.get(itemId) ?? null
       if (event.type === 'removed') {
         this.deleteSynced(itemId)
-      } else {
+      } else if (!event.membershipOnly) {
         this.#confirm(itemId, event.item, sentAt)
         this.#syncVisible(itemId)
       }
@@ -252,7 +258,7 @@ export class EntityReplica {
         serviceName,
         previousItem: previousSynced,
         itemId,
-        ...unconfirmed,
+        ...(previousUnconfirmed || fetchEcho ? { previousUnconfirmed: true } : {}),
       }
       const change = rebase ? rebase(confirmed, previousVisible) : confirmed
       if (change) processedEvents.push(change)
@@ -264,16 +270,14 @@ export class EntityReplica {
     // A response from before the gap never makes a row current, and never takes that
     // away from a row something newer has confirmed since.
     const sentBeforeGap = sentAt !== undefined && sentAt < this.#invalidatedAt
-    if (sentBeforeGap && !this.isCurrent(key)) this.#sentBeforeGap.add(key)
-    else if (!sentBeforeGap) this.#sentBeforeGap.delete(key)
+    const current = !sentBeforeGap || this.isCurrent(key)
     this.#synced.set(key, item)
-    this.#confirmedAt.set(key, ++this.#tick)
+    this.#confirmations.set(key, { at: ++this.#tick, fromFetch: sentAt !== undefined, current })
   }
 
   #forget(key: EntityKey): void {
     this.#synced.delete(key)
-    this.#confirmedAt.delete(key)
-    this.#sentBeforeGap.delete(key)
+    this.#confirmations.delete(key)
   }
 
   #syncVisible(key: EntityKey): void {
