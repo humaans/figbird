@@ -7,10 +7,12 @@
 
 ## 0.25.5
 
+- Deletions found by an `.all()` refresh now update other pages and counts.
+- A late patch or update response no longer brings back a deleted record.
 - Sorted pages keep the right rows when several records change together.
 - Rolling back a transaction restores lists filtered by multiple related records.
 - ID-only removals update filtered pages and counts.
-- A newer detail read can no longer leave an older list out of order or with a stale total.
+- Lists loading alongside a newer detail read no longer briefly show the wrong rows or total.
 - Optimistic updates to off-page records no longer count them twice.
 - Resetting an error boundary retries failed parallel reads even when a sibling is still loading.
 - Optimistic changes and DevTools edits no longer add unrelated records to filtered lists.

@@ -1,4 +1,4 @@
-import { isIdOnlyPayload, type EventType, type MatchResult } from './queryTypes.js'
+import type { EventType, MatchResult } from './queryTypes.js'
 
 export interface WindowState {
   rows: readonly unknown[]
@@ -151,9 +151,6 @@ function wasInSetBefore(
   match: (item: unknown) => MatchResult,
   hasFilter: boolean,
 ): MatchResult {
-  // An ID-only deletion proves absence now. Only the old row can say
-  // whether a filtered page counted it before the deletion.
-  if (change.type === 'removed' && !isIdOnlyPayload(change.item)) return match(change.item)
   const { previousItem } = change
   // A cached copy of a row only now created came from another query's fetch: it says
   // nothing about whether this page's total counts the row.

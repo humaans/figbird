@@ -13,6 +13,8 @@ import {
 import { ItemRemovedError } from './errors.js'
 import {
   entityKey,
+  isFetchedValue,
+  isIdOnlyPayload,
   type EntityKey,
   type ItemId,
   queryOfParams,
@@ -261,6 +263,23 @@ type QueryDecision =
   | { type: 'reconcile'; interim?: 'replace' | 'hide' }
   | Extract<WindowDecision, { type: 'update' }>
 
+/** What can establish whether a window counted this row before the change? */
+function windowHistory(event: ProcessedCacheEvent, hasFilter: boolean, sentAt = 0) {
+  if (event.type === 'removed') {
+    // A verified omission proves absence now. Its payload is an old cached
+    // copy, unlike a full removal event carrying the row the server deleted.
+    if (event.mode === 'server' && event.source === 'fetch') return { previousItem: null }
+    if (!isIdOnlyPayload(event.item)) return { previousItem: event.item }
+  }
+  const { previousItem, previousSource } = event
+  return {
+    previousItem,
+    previousUnconfirmed:
+      previousSource === 'stale' ||
+      (hasFilter && typeof previousSource === 'object' && previousSource.fetchTick > sentAt),
+  }
+}
+
 /** Decide against the old snapshot. Only a query's own answer or a live change
  * can introduce a member. A sibling fetch can change a row already on screen. */
 function decideQueryChange<TMeta>(
@@ -272,11 +291,7 @@ function decideQueryChange<TMeta>(
   const { type, item, previousItem, itemId } = event
   if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== itemId)
     return { type: 'ignore' }
-  if (event.mode === 'server' && event.source === 'fetch') {
-    if (!hasItem || query.maintenance.isProjection) return { type: 'ignore' }
-    if (query.rows.kind === 'values')
-      return type === 'removed' ? { type: 'remove' } : { type: 'ignore' }
-  }
+  if (isFetchedValue(event) && (!hasItem || query.rows.kind === 'values')) return { type: 'ignore' }
   const classification = maintenanceClass(query)
   if (event.mode === 'local') {
     // DevTools edits have no server follow-up. They may update a visible
@@ -292,7 +307,6 @@ function decideQueryChange<TMeta>(
     if (query.state.status !== 'success' || !Array.isArray(query.state.data))
       return { type: 'ignore' }
     const hasFilter = windowHasFilter(query)
-    const { previousSource } = event
     const result = maintainWindow(
       {
         rows: query.rows.data,
@@ -305,12 +319,7 @@ function decideQueryChange<TMeta>(
       {
         type,
         item,
-        previousItem,
-        previousUnconfirmed:
-          previousSource === 'stale' ||
-          (hasFilter &&
-            typeof previousSource === 'object' &&
-            previousSource.fetchTick > (query.membershipSentAt ?? 0)),
+        ...windowHistory(event, hasFilter, query.membershipSentAt),
         itemId,
         hasItem,
       },
@@ -407,13 +416,19 @@ function applyMergeEventToQuery<TMeta>(
 export function updateQueriesFromEvent<TMeta>(
   context: QueryEventContext<TMeta>,
   event: ProcessedCacheEvent,
-  excludeQueryId?: string,
-  record?: (queryId: string, effect: 'merged' | 'reconcile') => void,
+  plan?: {
+    excludeQueryId: string | undefined
+    refetch: boolean
+    record: (queryId: string, effect: 'merged' | 'reconcile') => void
+  },
 ): void {
   for (const [queryId, query] of context.service.queries) {
-    if (queryId === excludeQueryId || !queryPolicy(query.maintenance).mergeEvents) continue
+    if (queryId === plan?.excludeQueryId) continue
+    const policy = queryPolicy(query.maintenance)
+    if (policy.refetchEvents && plan?.refetch) plan.record(queryId, 'reconcile')
+    if (!policy.mergeEvents) continue
     const result = applyMergeEventToQuery(context, query, event)
-    if (result !== 'ignored') record?.(queryId, result === 'applied' ? 'merged' : 'reconcile')
+    if (result !== 'ignored') plan?.record(queryId, result === 'applied' ? 'merged' : 'reconcile')
   }
 }
 

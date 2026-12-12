@@ -48,6 +48,7 @@ import {
 } from './windowMaintenance.js'
 import {
   entityKey,
+  isFetchedValue,
   isIdOnlyPayload,
   queryOfParams,
   type EntityKey,
@@ -1048,15 +1049,8 @@ export class QueryStore<
     this.#notify(touched)
 
     const requests: RefreshPlan = new Map()
-    this.#publishEffects(serviceName, eventEffects, requests)
+    this.#publishEffects(eventEffects, requests)
     for (const id of plan.recheck) this.#planRefresh(requests, id)
-    if (
-      (rebasePlan.events.length > 0 || plan.overlapped) &&
-      queryPolicy(query.maintenance).responseMode !== 'snapshot'
-    ) {
-      // Replay protects the visible answer, but cannot prove every page boundary.
-      this.#planRefresh(requests, queryId)
-    }
     this.#finishFetch(queryId, inFlight, requests)
     this.#requestAll(requests)
   }
@@ -1244,7 +1238,7 @@ export class QueryStore<
       rebase: (confirmed, previous) => {
         // Journal the server fact once, before projecting pending edits. Finding a
         // previously unknown row does not prove it was created during another read.
-        if (confirmed.source !== 'fetch' || confirmed.previousItem !== null) {
+        if (!isFetchedValue(confirmed) || confirmed.previousItem !== null) {
           this.#fetchEventJournal.record([confirmed])
         }
         return this.#mutationExecutor.rebase(confirmed, previous)
@@ -1276,14 +1270,23 @@ export class QueryStore<
   }): AppliedEventEffect[] {
     if (processedEvents.length === 0) return []
     const context = this.#eventContext(service, touch)
+    const isServerChange = (event: ProcessedCacheEvent) =>
+      event.mode === 'server' && !isFetchedValue(event)
+    const hasServerChange = processedEvents.some(isServerChange)
     return processedEvents.map(event => {
       const reconcileQueryIds = new Set<string>()
       const queryEffects = this.#telemetry.active
         ? new Map<string, 'merged' | 'reconcile'>()
         : undefined
-      updateQueriesFromEvent(context, event, excludeQueryId, (id, effect) => {
-        if (effect === 'reconcile') reconcileQueryIds.add(id)
-        queryEffects?.set(id, effect)
+      updateQueriesFromEvent(context, event, {
+        excludeQueryId,
+        // An authoritative change already refreshes every refetch-on-event
+        // query. A projection in the same batch needn't defer a second read.
+        refetch: event.mode === 'optimistic' ? !hasServerChange : isServerChange(event),
+        record(id, effect) {
+          if (effect === 'reconcile') reconcileQueryIds.add(id)
+          queryEffects?.set(id, effect)
+        },
       })
       return { event, reconcileQueryIds, ...(queryEffects ? { queryEffects } : {}) }
     })
@@ -1295,16 +1298,12 @@ export class QueryStore<
   }
 
   #publishEffects(
-    serviceName: string,
     effects: readonly AppliedEventEffect[],
     requests: RefreshPlan,
     beforeBatch?: PreviousRows,
   ): void {
-    const hasServerChange = effects.some(
-      ({ event }) => event.mode === 'server' && event.source !== 'fetch',
-    )
     for (const effect of effects) {
-      const { event, reconcileQueryIds, queryEffects } = effect
+      const { event, reconcileQueryIds } = effect
       const cause = event.cause ?? this.#telemetry.fallbackCause(event)
       if (cause) effect.cause = cause
       const deferred =
@@ -1327,22 +1326,6 @@ export class QueryStore<
       )
       if (projectionSettled)
         deliver('projection-settlement', this.#projectionSettlementListeners, event)
-
-      // A fetch can repair a sibling's window, but must never trigger
-      // refetch-on-event queries recursively.
-      if (event.mode === 'local') continue
-      if (event.mode === 'server' && event.source === 'fetch') continue
-      if (event.mode === 'optimistic' && hasServerChange) continue
-      const ids = this.#refetchableQueryIds(serviceName)
-      if (
-        event.mode === 'optimistic' &&
-        this.#mutationExecutor.deferQueryIds(event.mutationLaneKey, ids)
-      )
-        continue
-      for (const id of ids) {
-        queryEffects?.set(id, 'reconcile')
-        this.#planRefresh(requests, id, cause)
-      }
     }
 
     for (const { event, cause, queryEffects } of effects) {
@@ -1408,7 +1391,7 @@ export class QueryStore<
     const requests: RefreshPlan = new Map()
     const beforeBatch = this.#processedEventListeners.size ? rowsBeforeBatch(batch) : undefined
     for (const { serviceName, effects, invalidations } of changes) {
-      this.#publishEffects(serviceName, effects, requests, beforeBatch)
+      this.#publishEffects(effects, requests, beforeBatch)
       this.#planInvalidations(serviceName, invalidations, requests)
     }
     this.#requestAll(requests)
@@ -1441,16 +1424,6 @@ export class QueryStore<
         this.#planRefresh(requests, query.queryId, event.cause)
       }
     }
-  }
-
-  #refetchableQueryIds(serviceName: string): string[] {
-    const service = this.getState().get(serviceName)
-    if (!service) return []
-    // Include inactive refetch queries so ReconcileScheduler marks them pending for
-    // the next subscriber rather than serving stale data within staleTime.
-    return [...service.queries.values()]
-      .filter(query => queryPolicy(query.maintenance).refetchEvents)
-      .map(query => query.queryId)
   }
 
   /**

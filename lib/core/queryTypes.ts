@@ -130,6 +130,11 @@ export type ProcessedCacheEvent =
   | ProcessedProjectionEvent
   | (ProcessedEventBase & { mode: 'local' })
 
+/** A sibling read shares row values. A verified deletion also changes membership. */
+export function isFetchedValue(event: ProcessedCacheEvent): boolean {
+  return event.mode === 'server' && event.source === 'fetch' && event.type !== 'removed'
+}
+
 /** A realtime notification that carries identity but no cacheable entity value. */
 export interface RealtimeInvalidation {
   mode: 'invalidation'

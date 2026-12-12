@@ -270,9 +270,16 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     if (this.#lanes.size === 0) return event
     const state = this.#lanes.get(this.#key(event.serviceName, event.itemId))
     if (!state) return event
-    // A later removal wins against an in-flight patch, even if the id is reused.
-    if (event.type === 'removed' && state.inFlight && event.previousItem !== null) {
-      state.removedDuring = state.entries[0]
+    // Patches and updates target an existing row even when it was never cached.
+    // During a create, a removal with no confirmed row can echo the prior lifetime.
+    const head = state.entries[0]
+    if (
+      event.type === 'removed' &&
+      state.inFlight &&
+      head &&
+      (head.desc.method !== 'create' || event.previousItem !== null)
+    ) {
+      state.removedDuring = head
     }
     const replica = this.#replica(event.serviceName)
     if (!replica.hasOverlay(event.itemId)) {

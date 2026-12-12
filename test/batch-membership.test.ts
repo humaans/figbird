@@ -114,33 +114,108 @@ for (const method of ['update', 'patch'] as const) {
   })
 }
 
-for (const source of ['realtime', 'verified omission'] as const) {
-  for (const id of [1, 4]) {
-    test(`a deletion learned via ${source} repairs pages and counts, id=${id}`, async t => {
-      const { client, clock, items, q, page } = fixture(t)
-      const all = client.query(client.q.items.all())
-      const offset = client.query(q.skip(2).limit(2))
-      const count = client.query(q.limit(0))
-      all.subscribe(() => {})
-      await clock.advance(0)
-      for (const ref of [page, offset, count]) ref.subscribe(() => {})
-      await clock.advance(0)
-      t.deepEqual(offset.getSnapshot().data, [row(3), row(4)])
-      t.is(count.rootMetadata().total, 4)
+const removals = [
+  'realtime',
+  'ID only',
+  'optimistic',
+  'confirmed',
+  'verified omission',
+  'service refresh',
+] as const
+for (const source of removals) {
+  for (const filtered of [false, true]) {
+    test(`a deletion learned via ${source} repairs pages and counts, filtered=${filtered}`, async t => {
+      for (const id of [1, 2, 3, 4]) {
+        const { client, clock, items, q } = fixture(t)
+        const all = client.query(client.q.items.all())
+        const ordered = filtered ? q : client.q.items.orderBy('rank')
+        const page = client.query(ordered.limit(2))
+        const offset = client.query(ordered.skip(2).limit(2))
+        const count = client.query(ordered.limit(0))
+        all.subscribe(() => {})
+        await clock.advance(0)
+        for (const ref of [page, offset, count]) ref.subscribe(() => {})
+        await clock.advance(0)
+        t.deepEqual(offset.getSnapshot().data, [row(3), row(4)])
+        t.is(count.rootMetadata().total, 4)
 
-      delete items.data[id]
-      if (source === 'realtime') items.emit('removed', row(id))
-      else all.refetch()
-      await clock.advance(10_000)
+        if (source === 'optimistic') await client.m.items.remove(id)
+        else if (source === 'confirmed') await client.m.items.confirmed.remove(id)
+        else {
+          delete items.data[id]
+          if (source === 'realtime') items.emit('removed', row(id))
+          if (source === 'ID only') items.emit('removed', { id })
+          if (source === 'verified omission') all.refetch()
+          if (source === 'service refresh') client.refetch('items')
+        }
+        await clock.advance(10_000)
 
-      const remaining = [1, 2, 3, 4].filter(key => key !== id).map(row)
-      t.deepEqual(all.getSnapshot().data, remaining)
-      t.deepEqual(page.getSnapshot().data, remaining.slice(0, 2))
-      t.deepEqual(offset.getSnapshot().data, remaining.slice(2))
-      for (const ref of [page, offset, count]) t.is(ref.rootMetadata().total, remaining.length)
+        const remaining = [1, 2, 3, 4].filter(key => key !== id).map(row)
+        const label = `removed id ${id}`
+        t.deepEqual(all.getSnapshot().data, remaining, label)
+        t.deepEqual(page.getSnapshot().data, remaining.slice(0, 2), label)
+        t.deepEqual(offset.getSnapshot().data, remaining.slice(2), label)
+        for (const ref of [all, page, offset, count])
+          t.is(ref.rootMetadata().total, remaining.length, label)
+      }
     })
   }
 }
+
+test('an omission verifies absence even when the last cached row failed the filter', async t => {
+  const { client, clock, items, q } = fixture(t)
+  items.data[1] = { ...row(1), active: false }
+  const all = client.query(client.q.items.all())
+  all.subscribe(() => {})
+  await clock.advance(0)
+  // The server counts a newer version before the client sees its fields.
+  items.data[1] = { ...row(1), updatedAt: 2 }
+  const offset = client.query(q.skip(2).limit(2))
+  const count = client.query(q.limit(0))
+  offset.subscribe(() => {})
+  count.subscribe(() => {})
+  await clock.advance(0)
+  t.is(count.rootMetadata().total, 4)
+  t.deepEqual(offset.getSnapshot().data, [row(3), row(4)])
+
+  delete items.data[1]
+  all.refetch()
+  await clock.advance(10_000)
+  t.is(count.rootMetadata().total, 3)
+  t.deepEqual(offset.getSnapshot().data, [row(4)])
+})
+
+test('only verified deletions refresh a sibling that refetches on events', async t => {
+  const { client, clock, items, q } = fixture(t)
+  const all = client.queryDesc(
+    { serviceName: 'items', method: 'find' },
+    { allPages: true, realtime: 'refetch' },
+  )
+  const count = client.queryDesc(
+    { serviceName: 'items', method: 'find', params: { query: { $limit: 0 } } },
+    { realtime: 'refetch' },
+  )
+  const frozen = client.query(q.limit(0).snapshot())
+  all.subscribe(() => {})
+  await clock.advance(0)
+  count.subscribe(() => {})
+  frozen.subscribe(() => {})
+  await clock.advance(0)
+  t.is(count.getSnapshot()?.meta.total, 4)
+  const before = items.counts.find
+  items.data[1] = edits.rename(1)
+  all.refetch()
+  await clock.advance(10_000)
+  t.is(items.counts.find, before + 1)
+
+  delete items.data[1]
+  all.refetch()
+  await clock.advance(10_000)
+  t.is(count.getSnapshot()?.meta.total, 3)
+  t.is(frozen.rootMetadata().total, 4)
+  // One complete read, its verification lookup and one count refresh.
+  t.is(items.counts.find, before + 4)
+})
 
 for (const cached of [false, true]) {
   for (const optimistic of [false, true]) {
@@ -183,7 +258,7 @@ for (const cached of [false, true]) {
   }
 
   for (const mode of ['page', 'all'] as const) {
-    for (const action of ['rename', 'demote', 'hide'] as const) {
+    for (const action of ['rename', 'demote', 'hide', 'return'] as const) {
       test(`a newer detail overtakes a cold filtered ${mode}, action=${action}, cached=${cached}`, async t => {
         const { client, clock, items, q, page } = fixture(t)
         const detail = client.query(client.q.items.get(1))
@@ -208,16 +283,24 @@ for (const cached of [false, true]) {
         })
         await clock.advance(0)
         t.is(items.counts.find, 1)
-        const changed = edits[action](1)
-        items.data[1] = changed
+        const first = action === 'return' ? edits.hide(1) : edits[action](1)
+        items.data[1] = first
         if (cached) detail.refetch()
         else detail.subscribe(() => {})
         await clock.advance(0)
-        t.deepEqual(detail.getSnapshot().data, changed)
+        t.deepEqual(detail.getSnapshot().data, first)
+        // Two reads can see a row leave and reenter before the list arrives.
+        const changed = action === 'return' ? { ...edits.rename(1), updatedAt: 3 } : first
+        if (action === 'return') {
+          items.data[1] = changed
+          detail.refetch()
+          await clock.advance(0)
+          t.deepEqual(detail.getSnapshot().data, changed)
+        }
         gate.resolve()
         await clock.advance(10_000)
         // The list can safely use a newer title without another request.
-        t.is(items.counts.find, action === 'rename' ? 1 : 2)
+        t.is(items.counts.find, action === 'rename' || action === 'return' ? 1 : 2)
         t.true(answers.length > 0)
         const active = [changed, row(2), row(3), row(4)]
           .filter(r => r.active)

@@ -6,6 +6,7 @@ import { rebaseResponseData, type FetchRebasePlan } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
 import {
   entityKey,
+  isFetchedValue,
   type EntityKey,
   type ItemId,
   type ProcessedCacheEvent,
@@ -33,8 +34,6 @@ export interface FetchCommitPlan<TMeta> {
   recheck: Set<string>
   replayEvents: readonly ProcessedCacheEvent[]
   deferredMutationLaneKeys: readonly string[]
-  /** The response held a row that something confirmed after the request was sent. */
-  overlapped: boolean
 }
 
 /** Plan without mutating the cache. A null plan requires a fresh response. */
@@ -71,9 +70,16 @@ export function buildFetchCommit<TMeta>({
   // would double-count off-page optimistic creates/removes in meta.total. Keep
   // queryMutationEvents for deferredMutationLaneKeys so rollbacks still reconcile.
   const overlayReplayEvents = source === 'cache' ? [] : queryMutationEvents
+  // Entity queries take the latest value from the replica. Replaying each
+  // intermediate read as a membership change could remove a row that already
+  // matches again. Validate the final value against the response below.
+  const changes =
+    policy.rowSource === 'entities'
+      ? rebasePlan.events.filter(event => !isFetchedValue(event))
+      : rebasePlan.events
   // A server-owned answer may contain computed fields absent from other responses.
   // Only a write or a confirmed deletion can change it before the next fetch.
-  const events = [...rebasePlan.events, ...overlayReplayEvents]
+  const events = [...changes, ...overlayReplayEvents]
   const applicable =
     mode === 'fetch-owned'
       ? events.filter(
@@ -85,12 +91,11 @@ export function buildFetchCommit<TMeta>({
       : events
   const latestEventById = new Map<EntityKey, ProcessedCacheEvent>()
   for (const event of applicable) latestEventById.set(event.itemId, event)
-  // Only server events journaled during the fetch are newer than its response, so
-  // only they keep a fetched row out of confirmed storage. An optimistic write that
-  // started meanwhile lives in the overlay and says nothing about the server's row.
-  const ignoredItemIds = new Set<EntityKey>()
+  // All journaled server facts protect confirmed storage, including sibling
+  // values omitted from membership replay. Optimistic writes live in the overlay.
+  const protectedIds = new Set<EntityKey>()
   for (const event of rebasePlan.events) {
-    if (event.mode === 'server') ignoredItemIds.add(event.itemId)
+    if (event.mode === 'server') protectedIds.add(event.itemId)
   }
 
   // Observe the raw server page before concurrent events rebase its membership.
@@ -145,37 +150,38 @@ export function buildFetchCommit<TMeta>({
     : result.data == null
       ? []
       : [result.data]
-  let overlapped = false
+  // Replay alone cannot prove every page boundary.
+  let needsRefresh = changes.length > 0
   if (source === 'server' && !query.maintenance.isProjection) {
     for (const item of rawServerItems) {
       const id = getId(item)
-      if (id === undefined || ignoredItemIds.has(entityKey(id))) continue
-      // An overlapping confirmation wins unless this response is newer.
-      const confirmed = replica.getSynced(entityKey(id))
+      if (id === undefined) continue
+      const key = entityKey(id)
+      // The journal protects a row from replacement. It cannot prove that
+      // the page still has the right members, order or total.
+      const confirmed = replica.getSynced(key)
       if (
         sentAt !== undefined &&
-        replica.confirmedSince(entityKey(id), sentAt) &&
+        replica.confirmedSince(key, sentAt) &&
         !sameValue(confirmed, item) &&
         !isItemStale(item, confirmed)
       ) {
         if (!isItemStale(confirmed, item)) {
           // Neither version wins. Recheck after publishing the cached row.
-          overlapped = true
+          needsRefresh = true
         } else if (mode === 'entity' && query.desc.method === 'find') {
-          // A detail can discover this row while the list is in flight, so
-          // there is no journal event to replay. Never publish a known-stale
-          // membership, total or order alongside the newer value.
           const { matches, compare } = query.maintenance
           if (matches(confirmed) !== true || (compare && compare(item, confirmed) !== 0))
             return null
         }
         continue
       }
+      if (protectedIds.has(key)) continue
       entityEvents.push({
         mode: 'server',
         source: 'fetch',
         serviceName: query.desc.serviceName,
-        type: replica.hasSynced(entityKey(id)) ? 'updated' : 'created',
+        type: replica.hasSynced(key) ? 'updated' : 'created',
         item,
         ...(sentAt === undefined ? {} : { sentAt }),
         ...(cause === undefined ? {} : { cause }),
@@ -188,11 +194,11 @@ export function buildFetchCommit<TMeta>({
   const recheck = new Set<string>()
   if (result.omissions) {
     for (const key of result.omissions.ids) {
-      if (ignoredItemIds.has(key)) continue
+      if (protectedIds.has(key)) continue
       const item = replica.getSynced(key)
       if (item === undefined) continue
       if (sentAt !== undefined && replica.confirmedSince(key, sentAt)) {
-        overlapped = true
+        needsRefresh = true
         continue
       }
       if (result.omissions.kind === 'unknown') {
@@ -213,6 +219,7 @@ export function buildFetchCommit<TMeta>({
     }
   }
 
+  if (needsRefresh && mode !== 'snapshot') recheck.add(query.queryId)
   const pageInfo = 'pageInfo' in result ? result.pageInfo : undefined
   return {
     query: {
@@ -235,6 +242,5 @@ export function buildFetchCommit<TMeta>({
     recheck,
     replayEvents: mode === 'entity' || mode === 'fetch-owned' ? applicable : [],
     deferredMutationLaneKeys: queryMutationEvents.map(event => event.mutationLaneKey),
-    overlapped,
   }
 }
