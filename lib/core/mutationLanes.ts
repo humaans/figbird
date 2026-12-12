@@ -225,8 +225,10 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // row is already the base, and the older acknowledgement must not replace it.
     const superseded =
       outcome.ok &&
-      entry.desc.method !== 'remove' &&
-      (removedDuring || (previousItem !== null && this.#isItemStale(previousItem, outcome.item)))
+      ((removedDuring && (entry.desc.method !== 'remove' || previousItem !== null)) ||
+        (previousItem !== null &&
+          outcome.item != null &&
+          this.#isItemStale(previousItem, outcome.item)))
 
     if (outcome.ok && !superseded) {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
