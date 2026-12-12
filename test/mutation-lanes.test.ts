@@ -731,3 +731,43 @@ for (const echo of ['none', 'duplicate', 'stale'] as const)
     t.is(detail.getSnapshot().data?.content, 'after')
     figbird.dispose()
   })
+
+for (const first of ['old echo', 'stale echo', 'other creation', 'removed replacement'] as const)
+  test(`queued edits cannot cross a later creation after a ${first}`, async t => {
+    const clock = new TestClock()
+    const initial = services()
+    const old = { id: 1, content: 'old', updatedAt: 2 }
+    initial.notes.data[1] = old
+    const { figbird, feathers } = createTestApp(schema, initial, { clock })
+    const notes = feathers.service('notes')
+    const detail = figbird.query(figbird.q.notes.get(1))
+    detail.subscribe(() => {})
+    await clock.advance(500)
+    const gate = deferred<MockItem>()
+    notes.remove = () => gate.promise
+    const remove = figbird.m.notes.confirmed.remove(1)
+    await clock.advance(500)
+    const earlier =
+      first === 'old echo'
+        ? old
+        : first === 'stale echo'
+          ? { ...old, updatedAt: 1 }
+          : { ...old, content: 'middle', updatedAt: 3 }
+    notes.emit('created', earlier)
+    await clock.advance(500)
+    const cancelled = t.throwsAsync(
+      figbird.m.notes.confirmed.patch(1, { content: 'wrong lifetime' }),
+    )
+    if (first === 'removed replacement') notes.emit('removed', earlier)
+    const final = { ...old, content: 'final', updatedAt: 4 }
+    notes.data[1] = final
+    notes.emit('created', final)
+    await clock.advance(500)
+    const edit = figbird.m.notes.confirmed.patch(1, { content: 'correct lifetime' })
+    gate.resolve(old)
+    await Promise.all([remove, cancelled, edit])
+    await clock.advance(5000)
+    t.is(notes.counts.patch, 1)
+    t.is(detail.getSnapshot().data?.content, 'correct lifetime')
+    figbird.dispose()
+  })
