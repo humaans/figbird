@@ -123,6 +123,7 @@ interface QueryExecution<TMeta> extends FetchExecution {
   /** Listeners that may stop holding an unbounded retry chain; see `holdsRetry`. */
   readonly retryHolds: Map<(state: QueryState<unknown, TMeta>) => void, () => boolean>
   fetchedRevision: number
+  checkingMembership?: boolean
 }
 
 export const DEFAULT_STALE_TIME = 5 * 60_000
@@ -994,6 +995,7 @@ export class QueryStore<
       result,
       source,
       journalEvents,
+      checkingMembership: execution.checkingMembership === true,
       pendingMutationEvents: this.#mutationExecutor.overlayEvents(query.desc.serviceName),
       getId,
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
@@ -1002,7 +1004,20 @@ export class QueryStore<
       sentAt,
       ...(cause === undefined ? {} : { cause }),
     })
+    if (plan === 'stale') {
+      return this.#fetchFailed({
+        queryId,
+        error: new Error(
+          `figbird: ${serviceName} returned an older row that conflicts with the list after a second read`,
+        ),
+      })
+    }
+    if (plan === 'check-membership') {
+      execution.checkingMembership = true
+      return this.#discardFetchedResponse(queryId)
+    }
     if (!plan) return this.#discardFetchedResponse(queryId)
+    delete execution.checkingMembership
     for (const laneKey of plan.deferredMutationLaneKeys) {
       this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
     }
@@ -1067,7 +1082,9 @@ export class QueryStore<
   }
 
   #fetchFailed({ queryId, error }: { queryId: string; error: Error }): void {
-    const inFlight = this.#executions.get(queryId)?.inFlight
+    const execution = this.#executions.get(queryId)
+    const inFlight = execution?.inFlight
+    if (execution) delete execution.checkingMembership
     const touched = this.#transactOverService(queryId, (service, query) => {
       if (!query) return
 

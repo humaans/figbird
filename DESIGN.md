@@ -281,10 +281,19 @@ update can supply a complete record that the client has never seen. Its ID alone
 does not establish a new member of the set.
 
 If a detail read discovers a newer version of a row while a list is loading, the
-list can use the newer value when it still matches and sorts in place. Otherwise
-Figbird discards the conflicting response and requests a fresh list. This holds whether
-the detail was cached or newly loaded. The journal protects confirmed values from older
-responses. Only the latest value matters when checking the list against sibling reads.
+list can use the newer value when it still matches and sorts in place. A complete
+list can also sort its rows again. An older event cannot undo a later confirmation.
+
+If a newly discovered row appears to belong inside the returned window, Figbird
+asks the list once to confirm its omission. The server may have applied a hidden
+filter. Only the list can add the row. A detail read by itself cannot prove a
+change outside the window or replace missed realtime notifications.
+
+A list endpoint can lag behind a record the client already held when it sent the
+request. If the older version would contradict the filter or order, Figbird asks
+again. If the endpoint still returns a conflicting older version, the read fails.
+A warm reader keeps the last good page with a refresh error. A cold reader uses
+the usual error path. A later refetch can recover.
 
 `test/event-orders.test.ts` checks this boundary by interleaving server changes, notifications
 or reconnects, detail reads and writes. Each step drains the test clock. At the end, the test

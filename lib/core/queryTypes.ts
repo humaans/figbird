@@ -115,7 +115,7 @@ export type ProcessedProjectionEvent = ProcessedEventBase & {
   mutationLaneKey: string
   /** Available to relationship filters while the batch is being delivered. */
   beforeBatch?: PreviousRows
-  /** The confirmed copy under this pending change, when the event brought no new one. */
+  /** The confirmed row before this change, even when a reply replaced it. */
   confirmedItem?: unknown
 }
 

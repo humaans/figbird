@@ -35,13 +35,15 @@ export interface FetchCommitPlan<TMeta> {
   deferredMutationLaneKeys: readonly string[]
 }
 
-/** Plan without mutating the cache. A null plan requires a fresh response. */
+/** A missing plan means the request raced a change. A membership conflict
+ * predating dispatch may persist, so it gets a single verification read. */
 export function buildFetchCommit<TMeta>({
   service,
   query,
   result,
   source,
   journalEvents,
+  checkingMembership,
   pendingMutationEvents,
   getId,
   isItemStale,
@@ -55,13 +57,14 @@ export function buildFetchCommit<TMeta>({
   result: StoreResponse<TMeta>
   source: 'cache' | 'server'
   journalEvents: readonly ProcessedCacheEvent[]
+  checkingMembership: boolean
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
   fetchedAt: number
   /** The replica's stamp of the request. */
   sentAt: number | undefined
   cause?: TraceCause
-}): FetchCommitPlan<TMeta> | null {
+}): FetchCommitPlan<TMeta> | 'check-membership' | 'stale' | null {
   const policy = queryPolicy(query.maintenance)
   const mode = policy.responseMode
   const queryMutationEvents = mode === 'snapshot' ? [] : pendingMutationEvents
@@ -73,6 +76,7 @@ export function buildFetchCommit<TMeta>({
   const { data } = result
   const rows = Array.isArray(data) ? [...data] : data == null ? [] : [data]
   const ownKey = query.desc.method === 'get' ? entityKey(query.desc.resourceId) : undefined
+  const replica = replicaOf(service)
   const changes = changesToReplay(
     ownKey === undefined ? journalEvents : journalEvents.filter(event => event.itemId === ownKey),
     rows,
@@ -80,9 +84,19 @@ export function buildFetchCommit<TMeta>({
     isItemStale,
   )
 
-  // A realtime payload may lack computed fields. Refresh server-owned
+  // A detail can overtake a change that itself overtook this request.
+  // Keep the obligation to refresh, but never replay the superseded change
+  // over that detail. Pending edits are reapplied from the current lanes.
+  const currentChanges =
+    mode === 'entity' && sentAt !== undefined
+      ? changes.filter(event => {
+          const source = replica.sourceOf(event.itemId)
+          return typeof source !== 'object' || source.fetchTick <= sentAt
+        })
+      : changes
+  const events = [...currentChanges, ...overlayReplayEvents]
+  // Realtime payloads can lack computed fields. Refresh server-owned
   // results for these events, but only replay writes and verified deletions.
-  const events = [...changes, ...overlayReplayEvents]
   const applicable =
     mode === 'fetch-owned'
       ? events.filter(event => event.mode !== 'server' || event.source !== 'realtime')
@@ -93,7 +107,7 @@ export function buildFetchCommit<TMeta>({
   // Only a server change protects a row from replacement. Pending writes
   // still need the fetched value as the base for a possible rollback.
   const protectedIds = new Set<EntityKey>()
-  for (const event of changes) {
+  for (const event of currentChanges) {
     if (event.mode === 'server') protectedIds.add(event.itemId)
   }
 
@@ -122,8 +136,34 @@ export function buildFetchCommit<TMeta>({
       ? query.serverDecided
       : Array.isArray(data) && data.some(item => query.maintenance.matchesLocal(item) === false)
 
+  // The detail cannot add a member. If it would sort into this answer,
+  // give the list one chance to confirm its own omission. The server can
+  // intentionally omit a row that passes the local filter.
+  const entityList =
+    policy.rowSource === 'entities' && query.desc.method === 'find' && !serverDecided
+  if (entityList && !checkingMembership && sentAt !== undefined) {
+    let returned: Set<EntityKey> | undefined
+    const { matches, compare, skip, limit } = query.maintenance
+    const complete = !skip && reportedTotal(meta) === rows.length
+    for (const key of replica.fetchedSince(sentAt)) {
+      returned ??= new Set(
+        rows.flatMap(item => {
+          const id = getId(item)
+          return id === undefined ? [] : [entityKey(id)]
+        }),
+      )
+      if (returned.has(key)) continue
+      const item = replica.getSynced(key)
+      if (matches(item) !== true) continue
+      if (complete || limit === 0 || !rows.length) return 'check-membership'
+      // A neighboring page can load at the same time as this one.
+      if (compare && skip && compare(item, rows[0]) < 0) continue
+      if (compare && compare(item, rows.at(-1)) > 0) continue
+      return 'check-membership'
+    }
+  }
+
   const entityEvents: QueuedEvent[] = []
-  const replica = replicaOf(service)
   // Replay alone cannot prove every page boundary.
   let needsRefresh = changes.length > 0
   let reorder = false
@@ -168,15 +208,17 @@ export function buildFetchCommit<TMeta>({
       }
       if (query.maintenance.isProjection || protectedIds.has(key)) continue
 
-      // A stale response may predate even the value we had at dispatch.
-      const visible = service.entities.get(key)
-      if (mode === 'entity' && !change && visible && isItemStale(visible, item)) {
-        const exclude =
-          query.desc.method === 'find' &&
-          policy.rebaseMembership &&
-          observedPageCap === undefined &&
-          query.maintenance.matches(visible) === false
-        rows[index] = exclude ? undefined : visible
+      // Even before dispatch we may have held a newer revision. Replacing
+      // the row alone could contradict the server's order, filter or total.
+      if (mode === 'entity' && !change && confirmed && isItemStale(confirmed, item)) {
+        const { matches, compare } = query.maintenance
+        if (
+          entityList &&
+          (matches(confirmed) === false || (compare && compare(item, confirmed) !== 0))
+        )
+          return checkingMembership ? 'stale' : 'check-membership'
+        rows[index] = confirmed
+        continue
       }
       entityEvents.push({
         mode: 'server',
@@ -220,7 +262,6 @@ export function buildFetchCommit<TMeta>({
     }
   }
 
-  if (reorder) rows.sort(query.maintenance.compare)
   if ((needsRefresh || reorder) && mode !== 'snapshot') recheck.add(query.queryId)
 
   const rebased = Array.isArray(data)
@@ -228,6 +269,7 @@ export function buildFetchCommit<TMeta>({
     : data == null
       ? data
       : rows[0]
+  if (reorder && Array.isArray(rebased)) rebased.sort(query.maintenance.compare)
   const pageInfo = 'pageInfo' in result ? result.pageInfo : undefined
   return {
     query: {

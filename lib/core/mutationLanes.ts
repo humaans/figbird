@@ -350,7 +350,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       events.push({
         mode: 'optimistic',
         serviceName,
-        type: this.#projectionType(lane, previousItem, visible),
+        type: this.#projectionType(lane, previousItem, visible, false),
         item,
         previousItem,
         previousSource: replica.sourceOf(itemId),
@@ -364,14 +364,15 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
 
   /** An update carrying an ID can project an uncached row. Reserve "created"
    * for an actual create or the return of a previously hidden confirmed row. */
-  #projectionType(lane: MutationLane, previous: unknown, next: unknown): EventType {
+  #projectionType(
+    lane: MutationLane,
+    previous: unknown,
+    next: unknown,
+    restoring: boolean,
+  ): EventType {
     if (next === undefined) return 'removed'
     if (previous != null) return 'patched'
-    const { serviceName, id } = lane
-    return this.#replica(serviceName).hasSynced(entityKey(id)) ||
-      this.hasOptimisticCreate(serviceName, id)
-      ? 'created'
-      : 'patched'
+    return restoring || this.hasOptimisticCreate(lane.serviceName, lane.id) ? 'created' : 'patched'
   }
 
   #reproject(
@@ -385,8 +386,15 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const next = replica.project(itemId, state.entries, this.#getId)
     if (next !== undefined) state.lastPresent = next
     if (previous === next) return null
-    const type = this.#projectionType(state, previous, next)
-    const confirmedItem = confirmed ? undefined : replica.getSynced(itemId)
+    // Settlement has already written the reply. Only the base from before
+    // that write can tell us whether the projection is restoring a hidden row.
+    const confirmedItem = confirmed ? confirmed.previousItem : replica.getSynced(itemId)
+    const type = this.#projectionType(
+      state,
+      previous,
+      next,
+      confirmedItem != null || confirmed?.type === 'created',
+    )
     return {
       mode: 'optimistic',
       serviceName,
@@ -396,7 +404,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       previousItem: previous ?? null,
       item: next ?? previous,
       previousSource: confirmed?.previousSource ?? replica.sourceOf(itemId),
-      ...(confirmedItem === undefined ? {} : { confirmedItem }),
+      ...(confirmedItem == null ? {} : { confirmedItem }),
     }
   }
 
