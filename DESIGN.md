@@ -236,8 +236,7 @@ the reverse transition. An unrelated issue loaded
 by a detail view stays out, even if its fields satisfy the local filter. A rollback uses
 the same rule in reverse. If the confirmed row already matched before the write,
 the client cannot distinguish restoring a hidden row from adding a row the server
-omitted. As with a direct edit, it shows the provisional result and checks membership
-after settlement. Unknowns keep their membership until reconciliation. DevTools edits
+omitted. As with a direct edit, it checks membership before adding the row. Unknowns keep their membership until reconciliation. DevTools edits
 perform only the local step.
 
 See [the membership regressions](test/related-membership.test.ts) for the list, the detail
@@ -291,6 +290,13 @@ evidence cannot trigger another request. A new change during the check can.
 Neighboring pages normally discover disjoint rows. They check the sort bounds
 before requesting a refill. This only covers overlapping reads. A silent change
 after the list settles still needs a notification or a refresh.
+
+A manual refresh or reconnect drains already received notifications first.
+A notification delivered later can still describe older data. A patch whose
+previous row also matched cannot explain why a complete list omitted it, so
+the list asks again. A removal carrying an older row also needs verification
+because an ID can be reused. With no previous row or event sequence, a delayed
+creation and a genuinely new record can look identical.
 
 A list endpoint can lag behind a record the client already held when it sent the
 request. If the older version would contradict the filter or order, Figbird asks

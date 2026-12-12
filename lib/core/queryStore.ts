@@ -1,7 +1,12 @@
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { replicaOf } from './entityReplica.js'
 import { compileQueryMaintenance, queryPolicy } from './queryMaintenance.js'
-import { buildFetchCommit, OverlappingReads, type StoreResponse } from './fetchCommit.js'
+import {
+  buildFetchCommit,
+  neighboringPage,
+  OverlappingReads,
+  type StoreResponse,
+} from './fetchCommit.js'
 import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
 import { commitQuery, deleteQuery } from './queryRows.js'
@@ -45,7 +50,6 @@ import {
   createServiceState,
   replayFetchedQueryFromEvents,
   updateQueriesFromEvent,
-  windowLimit,
 } from './windowMaintenance.js'
 import {
   entityKey,
@@ -776,6 +780,12 @@ export class QueryStore<
       ...(options.graph ? { graph: [options.graph] } : {}),
     }
 
+    if (fetchContext.reason === 'manual' && this.#batch.has(q.desc.serviceName)) {
+      const before = this.#executions.get(queryId)?.inFlight
+      this.#flushEvents()
+      // A refill started by this batch already covers the manual request.
+      if (before !== this.#executions.get(queryId)?.inFlight) return
+    }
     this.#fetchRunner.dispatch(queryId, fetchContext)
   }
 
@@ -1283,12 +1293,7 @@ export class QueryStore<
       event.mode === 'server' && !isFetchedValue(event)
     const hasServerChange = processedEvents.some(isServerChange)
     const source = excludeQueryId === undefined ? undefined : service.queries.get(excludeQueryId)
-    const fromPage =
-      source !== undefined &&
-      source.desc.method === 'find' &&
-      (source.desc.page !== undefined ||
-        source.maintenance.skip > 0 ||
-        windowLimit(source) !== undefined)
+    const neighbor = neighboringPage(source)
     return processedEvents.map(event => {
       const reconcileQueryIds = new Set<string>()
       const queryEffects = this.#telemetry.active
@@ -1303,7 +1308,7 @@ export class QueryStore<
           const execution = this.#executions.get(query.queryId)
           if (!execution?.inFlight) return
           execution.overlappingReads ??= new OverlappingReads()
-          execution.overlappingReads.observe(query, event, fromPage)
+          execution.overlappingReads.observe(query, event, neighbor?.(query) ?? false)
         },
         record(id, effect) {
           if (effect === 'reconcile') reconcileQueryIds.add(id)
@@ -1400,6 +1405,24 @@ export class QueryStore<
     const changes = Array.from(batch, ([serviceName, { incoming, applied, invalidations }]) => {
       const service = this.#ensureService(serviceName)
       const events = this.#applyEntityEvents(service, serviceName, incoming)
+      // A removal carries the old row's timestamp. Apply it, but verify
+      // whether a newer copy belongs to a subsequent lifetime of that ID.
+      for (const event of events) {
+        if (
+          event.mode === 'server' &&
+          event.source === 'realtime' &&
+          event.type === 'removed' &&
+          event.previousItem != null &&
+          this.#adapter.isItemStale(event.previousItem, event.item)
+        ) {
+          invalidations.push({
+            mode: 'invalidation',
+            serviceName,
+            itemId: event.itemId,
+            ...(event.cause ? { cause: event.cause } : {}),
+          })
+        }
+      }
       const effects = this.#updateQueriesForEvents({
         service,
         touch: id => touched.add(id),
@@ -1783,6 +1806,9 @@ export class QueryStore<
    * another read until it is synced again, and rows no query holds, which nothing will refetch, leave the cache.
    */
   #invalidateService(serviceName: string): void {
+    // A notification received before the gap must not run after the answer
+    // that repairs it. Drain the batch before taking the new sync stamp.
+    if (this.#batch.has(serviceName)) this.#flushEvents()
     const service = this.#state.get(serviceName)
     if (!service) return
     this.#sync.invalidateService(serviceName)

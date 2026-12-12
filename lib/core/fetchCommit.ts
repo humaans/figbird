@@ -6,6 +6,7 @@ import { changesToReplay, overlayProjectionItem, MAX_FETCH_JOURNAL_EVENTS } from
 import { queryPolicy } from './queryMaintenance.js'
 import {
   entityKey,
+  queryOfParams,
   type EntityKey,
   type ItemId,
   type ProcessedCacheEvent,
@@ -15,7 +16,7 @@ import {
   type ServiceState,
   type TraceCause,
 } from './queryTypes.js'
-import { isWholeRowAllQuery, reportedTotal } from './windowMaintenance.js'
+import { isWholeRowAllQuery, reportedTotal, windowLimit } from './windowMaintenance.js'
 
 export type StoreResponse<TMeta> = (
   | QueryResponse<unknown, TMeta | undefined>
@@ -33,6 +34,35 @@ export interface FetchCommitPlan<TMeta> {
   recheck: Set<string>
   replayEvents: readonly ProcessedCacheEvent[]
   deferredMutationLaneKeys: readonly string[]
+}
+
+// Only a page of the same ordered result can explain a disjoint set of
+// new IDs. A limit on a different filter is still an independent lookup.
+function pageCriteria<TMeta>(query: Query<unknown, TMeta>) {
+  const { $sort, ...filters } = queryOfParams(query.desc.params) ?? {}
+  delete filters.$limit
+  delete filters.$skip
+  return { filters, order: $sort && typeof $sort === 'object' ? Object.entries($sort) : undefined }
+}
+
+export function neighboringPage<TMeta>(source: Query<unknown, TMeta> | undefined) {
+  if (
+    !source ||
+    source.desc.method !== 'find' ||
+    (!source.desc.page && !source.maintenance.skip && windowLimit(source) === undefined)
+  )
+    return undefined
+  const criteria = pageCriteria(source)
+  const matches = new Map<string, boolean>()
+  return (query: Query<unknown, TMeta>) => {
+    let same = matches.get(query.queryId)
+    if (same === undefined) {
+      same =
+        source.config.matcher === query.config.matcher && sameValue(criteria, pageCriteria(query))
+      matches.set(query.queryId, same)
+    }
+    return same
+  }
 }
 
 /**

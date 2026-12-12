@@ -14,6 +14,7 @@
 - Selected fields keep their server formatting during realtime updates.
 - Lists with server-defined filters keep refreshing after an empty result.
 - Reconnecting leaves snapshots untouched and refreshes server-computed results independently.
+- A queued realtime update no longer undoes a newer refresh.
 - Resetting an error boundary retries failed parallel reads together.
 - Realtime changes and refreshes avoid duplicate requests for the same page.
 - Unrelated lists no longer delay a `.get(id)` refresh.
