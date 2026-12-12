@@ -96,19 +96,30 @@ Install the extension from `extensions/build/chrome` or `extensions/build/firefo
 the browser's developer tools, and select the **Figbird** panel. It exposes live queries,
 the fetch timeline, events, writes, and the element inspector without any demo-only code.
 
+## Try it in the Figbird panel
+
+1. Let the app load, then open **New issue**. The pickers read the same `allUsers`,
+   `allTeams` and `allLabels` queries the shell prepared. While those lists are fresh,
+   opening the modal needs no second set of list requests.
+2. Open an issue. Its title can come from the list, but Figbird still asks which comments
+   belong to the issue. The comment query uses `.all()` to load the entire thread.
+3. Turn on slow responses, arm **Fail next mutation** and edit the title. Watch the
+   list and detail change together, then revert when the server rejects the edit.
+
 ## Where each feature lives
 
-- **Preloaded reference data** — users, teams, and labels are `.all()`-preloaded at the
-  shell (`src/figbird.ts`), so team chips, assignee pickers, reaction tooltips, and label
-  relations are answered locally from the materialized cache with zero roundtrips.
+- **Preloaded reference data** — `src/figbird.ts` pins three `.all()` lists for the
+  pickers. These services return arrays, so `defaultPageSizeWhenFetchingAll` lets
+  the adapter recognize the last short page without an extra request.
+  An assignee lookup by id can reuse a loaded user. A team roster still
+  needs its own membership query, as do the junction rows connecting issues to labels.
 - **Paginated live list** — one `.paginate({ pageSize: 25, includeTotal: true })` query
   ordered by recency. Comment counts come from `issue.commentIds`, a server-maintained id
   list — no comments are fetched for the list at all.
 - **Server-authoritative search vs custom operators** — the search box sends `title.$regex`,
   which is unregistered so figbird classifies it server-authoritative automatically. By
   contrast, **high priority** sends `$priorityBand: 'high'`, registered in
-  `FeathersAdapter({ operators })`, so figbird evaluates it locally and stays
-  realtime-mergeable. Active filters stay combined with search.
+  `FeathersAdapter({ operators })`, so Figbird can evaluate the filter locally. Page boundaries can still require a refetch. Active filters stay combined with search.
 - **Relational filters** — the team chips filter by `'assignee.teamId'`, a field on the
   _related_ user. The server resolves the dotted path with a join; the client matcher
   evaluates it against the entity cache for realtime freshness.
