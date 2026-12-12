@@ -41,7 +41,10 @@ export interface MutationCache {
   ingest(serviceName: string, event: Event, cause?: TraceCause): void
   project(change: ProcessedProjectionEvent | null, immediate: boolean, cause?: TraceCause): void
   settle(
-    settlement: Pick<LaneSettlement<QueuedMutation>, 'authoritativeEvent' | 'visibleEvent'>,
+    settlement: Pick<
+      LaneSettlement<QueuedMutation>,
+      'authoritativeEvent' | 'visibleEvent' | 'recheck'
+    >,
     cause?: TraceCause,
   ): void
   flush(): void
@@ -856,12 +859,6 @@ export class MutationExecutor {
     lanes.add(lane)
 
     this.#cache.settle(settlement, cause)
-    if (outcome.ok && this.#adapter.revisions?.needsRead(lane.serviceName, outcome.item))
-      this.#cache.ingest(
-        lane.serviceName,
-        { type: MUTATION_EVENT_TYPE[entry.desc.method], item: outcome.item },
-        cause,
-      )
 
     this.#cancelSettledDependants(lane, entry, outcome, settlement.cancelled, lanes)
     if (!outcome.ok) this.#abortReferencingWrites(lane, entry, lanes)

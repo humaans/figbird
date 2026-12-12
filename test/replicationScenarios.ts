@@ -155,7 +155,7 @@ export async function compareScreens(protocol: Protocol = 'ordinary') {
           'reply',
         ])) {
           const { client, clock, q, items, model, commit, emit } = setup(protocol)
-          const list = client.query(q.all())
+          const list = client.query(q.orderBy('rank').all())
           list.subscribe(() => {})
           await clock.advance(300)
           const get = detail ? client.query(client.q.items.get(1)) : undefined
@@ -184,11 +184,11 @@ export async function compareScreens(protocol: Protocol = 'ordinary') {
             'ID reuse',
             { optimistic, detail, order },
             [
-              list.rootMetadata().total,
+              snap(list),
               rows?.find(r => r.id === 1)?.updatedAt,
               get?.getSnapshot().data?.updatedAt,
             ],
-            [model.page().total, 2, detail ? 2 : undefined],
+            [model.page(), 2, detail ? 2 : undefined],
           )
           client.dispose()
         }
