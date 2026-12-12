@@ -1258,28 +1258,21 @@ export class QueryStore<
     replicaOf(service).applyEvents({
       serviceName,
       events,
-      accept: (event, itemId, current) => {
-        if (!invalidations || event.source !== 'realtime' || event.type === 'removed') return true
+      isInvalidation: (event, itemId, current) => {
+        if (!invalidations || event.source !== 'realtime' || event.type === 'removed') return false
         const { type, item, cause } = event
         if (
           !isIdOnlyPayload(item) &&
           !this.#adapter.isInvalidationEvent?.({ serviceName, type, item }, current)
         )
-          return true
-        // A relation can be watching this row without a query to reload it.
-        // Its old value can no longer prove that a subsequent edit changed nothing.
-        if (
-          this.#dependencyOwners.has(serviceName) &&
-          this.#isUnreferenced(service, serviceName, itemId)
-        )
-          replicaOf(service).deleteSynced(itemId)
+          return false
         invalidations.push({
           mode: 'invalidation',
           serviceName,
           itemId,
           ...(cause ? { cause } : {}),
         })
-        return false
+        return true
       },
       getId: this.#getIdReader(serviceName),
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),

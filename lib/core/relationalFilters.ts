@@ -1,3 +1,4 @@
+import { replicaOf } from './entityReplica.js'
 import type { QueryAST } from './queryBuilder.js'
 import type { ClassificationReason } from './queryClassification.js'
 import type { RelationshipDef, Schema } from './schema.js'
@@ -377,7 +378,10 @@ export function shouldRefetchRelationalFilterQuery(
 
   if (event.type === 'created' || event.type === 'removed') return true
 
-  return itemChangedFields(event.previousItem, event.item, fields)
+  // A related query may have refreshed while this row was inactive.
+  return (
+    event.previousSource === 'stale' || itemChangedFields(event.previousItem, event.item, fields)
+  )
 }
 
 /** What relation hops are followed through: the schema, the entity cache, and its keys. */
@@ -476,31 +480,26 @@ function resolveRelatedItem<TMeta extends Record<string, unknown>>(
   const destState = state.get(destService)
   if (!destState) return undefined
 
-  // Fast path: the entity cache is keyed by adapter id, and destField is nearly always
-  // that id field — a direct map hit avoids scanning the whole service. This runs
-  // inside the matcher (per item, per relation path), so on a busy service the scan
-  // below would make merge decisions O(items × entities).
+  // Inactive queries retain rows for display across a gap. Only a current
+  // row can decide membership. An optimistic create has no synced row yet.
+  const replica = replicaOf(destState)
+  const usable = (id: string) => !replica.hasSynced(id) || replica.isCurrent(id)
   const previous = before?.get(destService)
-  const key = entityKey(sourceValue)
-  const direct = previous?.has(key) ? (previous.get(key) ?? undefined) : destState.entities.get(key)
-  // When destField is the id field, the map key is the only place the row can be,
-  // and entity keys match a string FK '10' to id 10 the way the server's join does.
-  if (isIdField(destService, relDef.destField)) return direct
-  // Otherwise the map key and destField are different fields; verify the candidate.
-  if (direct !== undefined && getFieldValue(direct, relDef.destField) === sourceValue) {
-    return direct
+  // The common ID join needs just one lookup, even with a string FK and numeric ID.
+  if (isIdField(destService, relDef.destField)) {
+    const key = entityKey(sourceValue)
+    if (!usable(key)) return undefined
+    return previous?.has(key) ? (previous.get(key) ?? undefined) : destState.entities.get(key)
   }
-
+  // Otherwise the map key and destField are different fields. Check the join field.
   if (previous) {
-    for (const candidate of previous.values()) {
-      if (getFieldValue(candidate, relDef.destField) === sourceValue) return candidate
+    for (const [id, candidate] of previous) {
+      if (getFieldValue(candidate, relDef.destField) === sourceValue && usable(id)) return candidate
     }
   }
   for (const [id, candidate] of destState.entities) {
     if (previous?.has(id)) continue
-    if (getFieldValue(candidate, relDef.destField) === sourceValue) {
-      return candidate
-    }
+    if (getFieldValue(candidate, relDef.destField) === sourceValue && usable(id)) return candidate
   }
 
   return undefined

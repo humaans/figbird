@@ -41,7 +41,10 @@ export class EntityReplica {
   readonly #visible: Map<EntityKey, unknown>
   /** Counts confirmations and invalidations, so each can be ordered against the others. */
   #tick = 0
-  readonly #confirmations = new Map<EntityKey, { at: number; source: RowSource }>()
+  readonly #confirmations = new Map<
+    EntityKey,
+    { at: number; source: RowSource; invalidatedAt: number | undefined }
+  >()
   #invalidatedAt = 0
 
   constructor(visible: Map<EntityKey, unknown> = new Map()) {
@@ -107,7 +110,9 @@ export class EntityReplica {
   /** Where queries learned the current version, before applying the next change. */
   sourceOf(key: EntityKey): RowSource {
     const confirmation = this.#confirmations.get(key)
-    return confirmation && confirmation.at > this.#invalidatedAt ? confirmation.source : 'stale'
+    if (!confirmation || confirmation.invalidatedAt || confirmation.at <= this.#invalidatedAt)
+      return 'stale'
+    return confirmation.source
   }
 
   /** Write a confirmed server row and refresh the visible view. */
@@ -205,7 +210,7 @@ export class EntityReplica {
     events,
     getId,
     isItemStale,
-    accept,
+    isInvalidation,
     processedEvents,
     rebase,
   }: {
@@ -213,7 +218,7 @@ export class EntityReplica {
     events: readonly QueuedEvent[]
     getId: (item: unknown) => ItemId | undefined
     isItemStale: (curr: unknown, next: unknown) => boolean
-    accept?: (event: QueuedEvent, id: EntityKey, current: unknown) => boolean
+    isInvalidation?: (event: QueuedEvent, id: EntityKey, current: unknown) => boolean
     processedEvents: ProcessedCacheEvent[]
     rebase?: (event: ProcessedServerEvent, previousVisible: unknown) => ProcessedServerEvent | null
   }): void {
@@ -223,7 +228,13 @@ export class EntityReplica {
       const itemId = entityKey(id)
 
       const previousSynced = this.#synced.get(itemId) ?? null
-      if (accept && !accept(queued, itemId, previousSynced)) continue
+      if (isInvalidation?.(queued, itemId, previousSynced)) {
+        // A cached query can still display the row. It no longer establishes
+        // which fields changed, even if nothing is actively fetching it.
+        const confirmation = this.#confirmations.get(itemId)
+        if (confirmation) confirmation.invalidatedAt = ++this.#tick
+        continue
+      }
       let event = queued
       if (previousSynced && event.type !== 'removed' && isItemStale(previousSynced, event.item)) {
         // An older created still tells queries the row exists; they get the newer
@@ -266,16 +277,17 @@ export class EntityReplica {
   #confirm(key: EntityKey, item: unknown, sentAt?: number): void {
     const at = ++this.#tick
     let source: RowSource = 'live'
+    let invalidatedAt: number | undefined
     if (sentAt !== undefined) {
       const prior = this.sourceOf(key)
-      // Requests sent before a gap cannot establish freshness. Equal responses
-      // refresh a current row without changing when this version first appeared.
-      if (sentAt < this.#invalidatedAt && prior === 'stale') source = 'stale'
-      else if (prior !== 'stale' && this.#synced.get(key) === item) source = prior
-      else source = { fetchTick: at }
+      // A read sent before a row or service invalidation cannot repair it.
+      const gap = Math.max(this.#invalidatedAt, this.#confirmations.get(key)?.invalidatedAt ?? 0)
+      if (sentAt < gap && prior === 'stale') invalidatedAt = gap
+      // Equal responses preserve when the current version first appeared.
+      source = prior !== 'stale' && this.#synced.get(key) === item ? prior : { fetchTick: at }
     }
     this.#synced.set(key, item)
-    this.#confirmations.set(key, { at, source })
+    this.#confirmations.set(key, { at, source, invalidatedAt })
   }
 
   #forget(key: EntityKey): void {
