@@ -232,8 +232,11 @@ When an optimistic edit changes a related person, the root filter compares its a
 before and after that change. A cached issue can enter only if the answer changed from
 false to true. A member leaves only on the reverse transition. An unrelated issue loaded
 by a detail view stays out, even if its fields satisfy the local filter. A rollback uses
-the same rule in reverse. Unknowns keep their membership until reconciliation. A DevTools
-edit performs the local step only, without scheduling network work.
+the same rule in reverse. If the confirmed row already matched before the write,
+the client cannot distinguish restoring a hidden row from adding a row the server
+omitted. As with a direct edit, it shows the provisional result and checks membership
+after settlement. Unknowns keep their membership until reconciliation. DevTools edits
+perform only the local step.
 
 See [the membership regressions](test/related-membership.test.ts) for the list, the detail
 and the write together.
