@@ -133,8 +133,7 @@ export function inspectQueryMaintenance<TMeta>(query: Query<unknown, TMeta, unkn
  * Whether a pending write is adding a row to a list on no new evidence: the confirmed
  * copy under the write already matches, and the list did not hold the row. Either the
  * server left the row out and the cached copy is out of date, or the write itself had
- * taken the row out and is now being undone. The client can't tell which, so the list
- * shows the row and asks the server.
+ * taken the row out and is now being undone. The list checks before adding the row.
  */
 function isUnprovenJoin(event: ProcessedCacheEvent, matches: (item: unknown) => unknown): boolean {
   return (
@@ -349,6 +348,12 @@ function decideQueryChange<TMeta>(
     ) {
       return { type: 'reconcile' }
     }
+    if (
+      result.type === 'update' &&
+      result.metaOp === 'added' &&
+      isUnprovenJoin(event, query.maintenance.matches)
+    )
+      return { type: 'reconcile' }
     return result.type === 'noop' ? { type: 'ignore' } : result
   }
 
@@ -358,12 +363,14 @@ function decideQueryChange<TMeta>(
     return hasItem ? { type: 'reconcile', interim: 'replace' } : { type: 'reconcile' }
   if (hasItem) return { type: matches ? 'replace' : 'remove' }
   if (matches && query.desc.method === 'find' && query.state.status === 'success') {
-    // A patch that already matched before the edit has no evidence for
-    // adding a missing row. Only a filter transition can do that locally.
+    // A record the server omitted cannot enter just because an optimistic
+    // edit ended or an already matching record was patched again.
     if (
-      type === 'patched' &&
-      isUnprovenJoin(event, query.maintenance.matches) &&
-      (previousItem == null || query.maintenance.matches(previousItem) === true)
+      (isUnprovenJoin(event, query.maintenance.matches) && !isCompleteSetQuery(query)) ||
+      (event.mode === 'server' &&
+        type !== 'created' &&
+        previousItem != null &&
+        query.maintenance.matches(previousItem) === true)
     )
       return { type: 'reconcile' }
     return {
@@ -414,9 +421,7 @@ function applyMergeEventToQuery<TMeta>(
             : query.state.meta
       commitQuery(service, { ...query, state: { ...query.state, meta, data } })
       touch(queryId)
-      return metaOp === 'added' && isUnprovenJoin(event, query.maintenance.matches)
-        ? 'reconcile'
-        : 'applied'
+      return 'applied'
     }
   }
 }
@@ -498,7 +503,10 @@ export function applyRelatedChange<TMeta>(
     if (service.itemQueryIndex.get(key)?.has(queryId) || !crossesFilter(item, false)) continue
     // The confirmed dependency may already match. As with a direct edit,
     // this could restore a hidden row or introduce one the server omitted.
-    if (confirmed && matches(item, confirmed) === true) undecided = true
+    if (confirmed && matches(item, confirmed) === true) {
+      undecided = true
+      continue
+    }
     data.push(item)
     meta = itemAdded(meta)
     changed = true

@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import test from 'ava'
 import { createSchema, FeathersAdapter, Figbird, service } from '../lib/index.js'
 import { MAX_FETCH_JOURNAL_EVENTS } from '../lib/core/fetchRebase.js'
@@ -15,11 +16,17 @@ function fixture(t: { teardown(fn: () => void): void }) {
   )
   const items = f.service('items')
   const clock = new TestClock()
-  const client = new Figbird({ schema, adapter: new FeathersAdapter(f), clock })
+  const io = new EventEmitter()
+  const client = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(Object.assign(f, { io })),
+    clock,
+    reconnectJitter: 0,
+  })
   t.teardown(() => client.dispose())
   const q = client.q.items.where({ active: true }).orderBy('rank')
   const page = client.query(q.limit(2))
-  return { client, clock, items, page, q }
+  return { client, clock, items, page, q, io }
 }
 
 // Compare the page against a fresh server answer after every pair of edits,
@@ -522,7 +529,7 @@ for (const queued of [false, true]) {
 
 // Compare each published answer, including counts and later pages, against
 // a fresh sort of the server rows. A second request must be automatic.
-for (const source of ['get', 'find by ID']) {
+for (const source of ['get', 'find by ID', 'limited find by ID']) {
   for (const notify of [false, true]) {
     test(`a ${source} overtakes a page, including changes outside its bounds, event=${notify}`, async t => {
       for (const [skip, limit] of [
@@ -558,7 +565,9 @@ for (const source of ['get', 'find by ID']) {
           const current = { ...next, updatedAt: 2 }
           items.data[id] = current
           if (source === 'get') client.query(client.q.items.get(id)).subscribe(() => {})
-          else client.query(client.q.items.where({ id }).all()).subscribe(() => {})
+          else if (source === 'find by ID')
+            client.query(client.q.items.where({ id }).all()).subscribe(() => {})
+          else client.query(client.q.items.where({ id }).limit(1)).subscribe(() => {})
           await clock.advance(0)
           if (notify) {
             items.emit('patched', current)
@@ -776,4 +785,38 @@ for (const queued of [false, true]) {
       t.is(list.rootMetadata().total, 2)
     },
   )
+}
+
+for (const refresh of ['reconnect', 'service', 'list']) {
+  test(`a ${refresh} refresh overtakes buffered events and verifies conflicting late events`, async t => {
+    for (const type of ['created', 'patched', 'removed'] as const) {
+      for (const late of [false, true]) {
+        // A first-ever creation arriving after the read has no older row
+        // against which to detect a conflict.
+        if (late && type === 'created') continue
+        const { client, clock, items, q, io } = fixture(t)
+        if (type === 'created') delete items.data[1]
+        const list = client.query(q.all())
+        list.subscribe(() => {})
+        await clock.advance(0)
+        const previous = edits.rename(1)
+        if (!late) items.emit(type, previous)
+        // The endpoint is already one change ahead of the event.
+        const present = type === 'removed'
+        items.data[1] = { ...row(1), updatedAt: 3, active: present }
+        if (refresh === 'reconnect') io.emit('reconnect')
+        else if (refresh === 'service') client.refetch('items')
+        else list.refetch()
+        await clock.advance(0)
+        if (late) items.emit(type, previous)
+        await clock.advance(10000)
+        const expected = present
+          ? [items.data[1], row(2), row(3), row(4)]
+          : [row(2), row(3), row(4)]
+        t.deepEqual(list.getSnapshot().data, expected, `${type} late=${late}`)
+        t.is(list.rootMetadata().total, expected.length)
+        client.dispose()
+      }
+    }
+  })
 }

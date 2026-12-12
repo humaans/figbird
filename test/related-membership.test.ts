@@ -118,31 +118,48 @@ test('a related edit follows the destination field when it differs from the id',
   t.is(docs.counts.find, 1)
 })
 
-for (const via of ['author', 'document']) {
-  test('server keeps original value after optimistic edit to ' + via, async t => {
-    const { client, ids, list, docs, authors, clock } = await fixture(
-      via === 'author' ? 'author.active' : 'active',
+for (const rejected of [true, false]) {
+  for (const via of ['author', 'document']) {
+    test(
+      'an omitted row stays out during an edit to ' + via + ', rejected=' + rejected,
+      async t => {
+        const { client, ids, list, docs, authors, clock } = await fixture(
+          via === 'author' ? 'author.active' : 'active',
+        )
+        t.teardown(() => client.dispose())
+        t.deepEqual(ids(), [1])
+        const answers: number[][] = []
+        t.teardown(
+          list.subscribe(state => {
+            if (state.status === 'success') answers.push(state.data.map(doc => doc.id))
+          }),
+        )
+        const gate = deferred<void>()
+        authors.patch = async () => {
+          await gate.promise
+          return { id: 2, code: 1, active: true }
+        }
+        docs.patch = async () => {
+          await gate.promise
+          return { id: 2, authorId: 2, title: 'B', active: true }
+        }
+        const write =
+          via === 'author'
+            ? client.m.authors.patch(2, { active: false })
+            : client.m.docs.patch(2, { active: false })
+        await clock.advance(0)
+        t.deepEqual(ids(), [1])
+        if (rejected) {
+          gate.reject(new Error('rejected'))
+          await t.throwsAsync(write, { message: 'rejected' })
+        } else {
+          gate.resolve()
+          await write
+        }
+        await clock.advance(10_000)
+        for (const answer of answers) t.deepEqual(answer, [1])
+        t.deepEqual({ ids: ids(), total: list.rootMetadata().total }, { ids: [1], total: 1 })
+      },
     )
-    t.teardown(() => client.dispose())
-    t.deepEqual(ids(), [1])
-    const gate = deferred<void>()
-    authors.patch = async () => {
-      await gate.promise
-      return { id: 2, code: 1, active: true }
-    }
-    docs.patch = async () => {
-      await gate.promise
-      return { id: 2, authorId: 2, title: 'B', active: true }
-    }
-    const write =
-      via === 'author'
-        ? client.m.authors.patch(2, { active: false })
-        : client.m.docs.patch(2, { active: false })
-    await clock.advance(0)
-    t.deepEqual(ids(), [1])
-    gate.resolve()
-    await write
-    await clock.advance(10_000)
-    t.deepEqual({ ids: ids(), total: list.rootMetadata().total }, { ids: [1], total: 1 })
-  })
+  }
 }
