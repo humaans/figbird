@@ -645,8 +645,7 @@ it('suspensePromiseAll deferred cleanup does not evict a sibling claimed by a ne
   const secondAll = suspensePromiseAll([refB, refC])
   secondAll.catch(() => {})
 
-  // B settles now: read #1's deferred releaseColdStart(false) runs after allSettled + setTimeout(0)
-  // and must not evict B out from under read #2.
+  // B succeeds. Read #1's deferred cleanup must respect read #2's claim.
   gateB.resolve({ id: 2, status: 'first-B' })
   await new Promise(resolve => setTimeout(resolve, 20))
 

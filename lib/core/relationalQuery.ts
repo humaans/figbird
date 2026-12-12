@@ -973,11 +973,9 @@ export class RelationalQueryRef<
  * Combine several refs' cold-start promises into one aggregate suspension for a
  * multi-query hook. Calling `suspensePromise()` on each ref materializes its root, so
  * every fetch starts before the aggregate is thrown — the parallelism a multi-query
- * hook exists for. If the set fails, every started ref is released once the whole set
- * has settled, deferred a tick so a committed subscriber (or an error render that
- * releases errored refs itself) wins the race. That defer-so-a-committer-can-cancel
- * ordering is the same contract as `releaseColdStart`/`#scheduleCleanup` — owned here,
- * next to that contract, so hooks don't re-encode it with their own timers.
+ * hook exists for. Once the group fails, each sibling releases independently.
+ * A later failure must be ready for a boundary reset even when another sibling
+ * is still loading. A successful read gets a turn to find a committed owner.
  */
 export function suspensePromiseAll(
   refs: readonly {
@@ -992,17 +990,14 @@ export function suspensePromiseAll(
   const promises = refs.map(ref => ref.suspensePromise())
   const aggregate = Promise.all(promises)
   void aggregate.catch(() => {
-    void Promise.allSettled(promises).then(() => {
-      setTimeout(() => {
-        // No reader has thrown these failures yet; the hook reports the one it throws.
-        // Skip any ref already claimed by a newer parallel read.
-        for (const ref of refs) {
-          if (ref.coldReadGroup === undefined || ref.coldReadGroup === group) {
-            ref.releaseColdStart(false)
-          }
-        }
-      }, 0)
-    })
+    for (const [i, ref] of refs.entries()) {
+      const release = () => {
+        // A newer parallel read may have claimed this sibling in the meantime.
+        if (ref.coldReadGroup === undefined || ref.coldReadGroup === group)
+          ref.releaseColdStart(false)
+      }
+      void promises[i]!.then(() => setTimeout(release, 0), release)
+    }
   })
   return aggregate
 }
