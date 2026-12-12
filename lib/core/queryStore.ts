@@ -13,7 +13,7 @@ import { QueryTelemetry } from './queryTelemetry.js'
 import type { MutationActivity } from './mutationTracker.js'
 import { MutationExecutor } from './mutationExecutor.js'
 import { type RegisteredMutation, type ScheduledMutationControl } from './mutationQueue.js'
-import { FetchEventJournal, planFetchRebase } from './fetchRebase.js'
+import { FetchEventJournal } from './fetchRebase.js'
 import {
   commitLocalAnswer,
   readLocal,
@@ -988,26 +988,12 @@ export class QueryStore<
     const touch = (id: string) => touched.add(id)
     const fetchedAt = this.#clock.now()
     const getId = this.#getIdReader(query.desc.serviceName)
-    const data = result.data
-    const responseItems = Array.isArray(data) ? data : data == null ? [] : [data]
-    // A get shows one row: changes to other rows while it was out don't touch it.
-    const ownKey = query.desc.method === 'get' ? entityKey(query.desc.resourceId) : undefined
-    const rebasePlan = planFetchRebase({
-      responseItems,
-      journalEvents:
-        ownKey === undefined
-          ? journalEvents
-          : journalEvents.filter(event => event.itemId === ownKey),
-      getId,
-      isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
-    })
-
     const plan = buildFetchCommit({
       service,
       query,
       result,
       source,
-      rebasePlan,
+      journalEvents,
       pendingMutationEvents: this.#mutationExecutor.overlayEvents(query.desc.serviceName),
       getId,
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
@@ -1236,11 +1222,7 @@ export class QueryStore<
       getId: this.#getIdReader(serviceName),
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       rebase: (confirmed, previous) => {
-        // Journal the server fact once, before projecting pending edits. Finding a
-        // previously unknown row does not prove it was created during another read.
-        if (!isFetchedValue(confirmed) || confirmed.previousItem !== null) {
-          this.#fetchEventJournal.record([confirmed])
-        }
+        this.#fetchEventJournal.record([confirmed])
         return this.#mutationExecutor.rebase(confirmed, previous)
       },
       processedEvents,

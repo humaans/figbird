@@ -1,4 +1,3 @@
-import type { FetchResponseMode } from './queryMaintenance.js'
 import { CappedBuffer } from './cappedBuffer.js'
 import {
   entityKey,
@@ -98,6 +97,9 @@ export class FetchEventJournal {
 
   record(events: readonly ProcessedCacheEvent[]): void {
     for (const event of events) {
+      // Read values already live in the replica. Only changes, including
+      // verified deletions, can affect membership outside a response.
+      if (isFetchedValue(event)) continue
       const journal = this.#services.get(event.serviceName)
       if (!journal) continue
 
@@ -107,61 +109,34 @@ export class FetchEventJournal {
   }
 }
 
-export interface FetchRebasePlan {
-  readonly events: readonly ProcessedCacheEvent[]
+/** Keep the whole sequence for each row unless the response supersedes its last change. */
+export function changesToReplay(
+  events: readonly ProcessedCacheEvent[],
+  rows: readonly unknown[],
+  getId: (row: unknown) => ItemId | undefined,
+  isItemStale: (current: unknown, next: unknown) => boolean,
+): readonly ProcessedCacheEvent[] {
+  if (!events.length) return events
+  const latest = new Map<EntityKey, ProcessedCacheEvent>()
+  for (const event of events) latest.set(event.itemId, event)
+  for (const row of rows) {
+    const id = getId(row)
+    if (id === undefined) continue
+    const key = entityKey(id)
+    const event = latest.get(key)
+    // A deletion carries the old row's timestamp, not the time of deletion.
+    if (event && event.type !== 'removed' && isItemStale(row, event.item)) latest.delete(key)
+  }
+  return events.filter(event => latest.has(event.itemId))
 }
 
-/** Drop journal events that the response is provably newer than. */
-export function planFetchRebase({
-  responseItems,
-  journalEvents,
-  getId,
-  isItemStale,
-}: {
-  responseItems: readonly unknown[]
-  journalEvents: readonly ProcessedCacheEvent[]
-  getId: (item: unknown) => ItemId | undefined
-  isItemStale: (current: unknown, next: unknown) => boolean
-}): FetchRebasePlan {
-  const responseItemsById = new Map<EntityKey, unknown>()
-  for (const item of responseItems) {
-    const itemId = getId(item)
-    if (itemId !== undefined) responseItemsById.set(entityKey(itemId), item)
-  }
-
-  // A sibling response updates only rows the query actually returned. An
-  // unrelated get finishing in parallel cannot invalidate the whole list.
-  const relevant = journalEvents.filter(
-    event => !isFetchedValue(event) || responseItemsById.has(event.itemId),
-  )
-  const latestJournalEventById = new Map<EntityKey, ProcessedCacheEvent>()
-  for (const event of relevant) {
-    latestJournalEventById.set(event.itemId, event)
-  }
-
-  // isItemStale(current, next) means `next` is older. If the event is older
-  // than the response row, the server computed that row after the event and no
-  // replay is needed. Missing or equal timestamps remain conservative.
-  const supersededItemIds = new Set<EntityKey>()
-  for (const [itemId, event] of latestJournalEventById) {
-    // A removal payload carries the pre-deletion row's older updatedAt, so a slower
-    // response carrying a newer revision must never supersede a journaled removal.
-    if (event.type === 'removed') continue
-    const responseItem = responseItemsById.get(itemId)
-    if (responseItem !== undefined && isItemStale(responseItem, event.item)) {
-      supersededItemIds.add(itemId)
-    }
-  }
-
-  const events = relevant.filter(event => !supersededItemIds.has(event.itemId))
-  return { events }
-}
-
-function overlayProjectionItem(
+export function overlayProjectionItem(
   responseItem: unknown,
   event: ProcessedCacheEvent,
 ): unknown | undefined {
   if (event.type === 'removed') return undefined
+  // A server event may carry an unformatted value. The follow-up read owns that field.
+  if (event.mode === 'server') return responseItem
   if (
     !responseItem ||
     typeof responseItem !== 'object' ||
@@ -175,70 +150,9 @@ function overlayProjectionItem(
 
   const response = responseItem as Record<string, unknown>
   const projected = { ...response }
-  const authoritative = event.item as Record<string, unknown>
+  const edit = event.item as Record<string, unknown>
   for (const key of Object.keys(response)) {
-    if (Object.prototype.hasOwnProperty.call(authoritative, key)) {
-      projected[key] = authoritative[key]
-    }
+    if (Object.hasOwn(edit, key)) projected[key] = edit[key]
   }
   return projected
-}
-
-/**
- * Rebase response values over newer cached entities for realtime-aware queries.
- * Snapshots preserve exact server values. Entity responses may reuse newer cached
- * rows. Projections apply known newer values only within the server-returned shape;
- * a partial row must never be promoted to canonical entity authority.
- */
-export function rebaseResponseData({
-  data,
-  mode,
-  latestEventById,
-  entities,
-  getId,
-  isItemStale,
-  canKeepCurrentItem,
-}: {
-  data: unknown
-  mode: FetchResponseMode
-  latestEventById: ReadonlyMap<EntityKey, ProcessedCacheEvent>
-  entities: ReadonlyMap<EntityKey, unknown>
-  getId: (item: unknown) => ItemId | undefined
-  isItemStale: (current: unknown, next: unknown) => boolean
-  canKeepCurrentItem: (item: unknown) => boolean
-}): unknown {
-  const rebaseItem = (item: unknown): unknown | undefined => {
-    if (mode === 'snapshot') return item
-
-    const itemId = getId(item)
-    if (itemId === undefined) return item
-    const key = entityKey(itemId)
-
-    const journalEvent = latestEventById.get(key)
-    if (mode === 'projection') {
-      return journalEvent ? overlayProjectionItem(item, journalEvent) : item
-    }
-
-    if (mode === 'fetch-owned' && !journalEvent) return item
-
-    const currentItem = entities.get(key)
-    if (journalEvent) {
-      // Preserve response membership until ordered replay updates meta and get
-      // errors. The stale response value itself never replaces the cache value.
-      return journalEvent.type === 'removed' ? item : (currentItem ?? item)
-    }
-    if (!currentItem || !isItemStale(currentItem, item)) return item
-    return canKeepCurrentItem(currentItem) ? currentItem : undefined
-  }
-
-  const rebasedData = Array.isArray(data)
-    ? data.reduce<unknown[]>((items, item) => {
-        const rebasedItem = rebaseItem(item)
-        if (rebasedItem !== undefined) items.push(rebasedItem)
-        return items
-      }, [])
-    : data == null
-      ? data
-      : rebaseItem(data)
-  return rebasedData
 }
