@@ -156,97 +156,34 @@ test('underfilled window: creates insert at their sorted position', async t => {
   unsub()
 })
 
-test('query reapply rebuilds membership directly and keeps meta totals exact', async t => {
-  const { figbird } = createApp()
-  const ref = figbird.queryDesc(
-    { serviceName: 'notes', method: 'find', params: { query: { tag: 'x' } } },
-    { realtime: 'merge' },
-  )
-  const unsub = ref.subscribe(() => {})
-  await settle()
-  const queryId = ref.details().queryId
-  const serviceState = figbird.getState().get('notes')!
-  serviceState.entities.set('5', {
-    id: 5,
-    text: 'new',
-    rank: 5,
-    tag: 'x',
-    updatedAt: 1,
-  })
-
-  figbird.queryStore.reapplyQuery(queryId, new Set())
-  let state = ref.getSnapshot()
-  if (!state || state.status !== 'success') {
-    t.fail('expected a successful query snapshot')
-    return
-  }
-  t.deepEqual(
-    (state.data as Note[]).map(note => note.id),
-    [1, 2, 3, 4, 5],
-  )
-  t.is((state.meta as { total: number }).total, 5)
-
-  serviceState.entities.delete('1')
-  figbird.queryStore.reapplyQuery(queryId, new Set())
-  state = ref.getSnapshot()
-  if (!state || state.status !== 'success') {
-    t.fail('expected a successful query snapshot after removal')
-    return
-  }
-  t.deepEqual(
-    (state.data as Note[]).map(note => note.id),
-    [2, 3, 4, 5],
-  )
-  t.is((state.meta as { total: number }).total, 4)
-  t.false(serviceState.itemQueryIndex.get('1')?.has(queryId) ?? false)
-  unsub()
+test('local edits change only the edited membership and keep totals exact', async t => {
+  const { figbird, notes } = createApp()
+  const { texts, total, unsub } = await watch(figbird, { tag: 'x' })
+  t.teardown(unsub)
+  const finds = notes.counts.find
+  const note = seed()[1]!
+  // Numeric and string ids name the same row, even when it leaves and re-enters.
+  figbird.editCacheEntity('notes', '1', { ...note, text: 'edited' })
+  t.deepEqual(texts(), ['edited', 'b', 'c', 'd'])
+  figbird.editCacheEntity('notes', 1, { ...note, tag: 'y' })
+  t.deepEqual(texts(), ['b', 'c', 'd'])
+  t.is(total(), 3)
+  t.false(figbird.getState().get('notes')!.itemQueryIndex.has('1'))
+  figbird.editCacheEntity('notes', '1', note)
+  t.deepEqual(texts(), ['b', 'c', 'd', 'a'])
+  t.is(total(), 4)
+  t.is(notes.counts.find, finds)
 })
 
-test('query reapply uses canonical string keys for numeric item ids', async t => {
-  const { figbird } = createApp()
-  const ref = figbird.queryDesc(
-    { serviceName: 'notes', method: 'find', params: { query: { tag: 'x' } } },
-    { realtime: 'merge' },
-  )
-  const unsub = ref.subscribe(() => {})
-  await settle()
-  const queryId = ref.details().queryId
-  const serviceState = figbird.getState().get('notes')!
-  serviceState.entities.delete('1')
-  serviceState.entities.set('1', {
-    id: 1,
-    text: 'string-keyed',
-    rank: 1,
-    tag: 'x',
-    updatedAt: 2,
-  })
-
-  figbird.queryStore.reapplyQuery(queryId, new Set())
-  let state = ref.getSnapshot()
-  if (!state || state.status !== 'success') {
-    t.fail('expected a successful query snapshot')
-    return
-  }
-  t.deepEqual(
-    (state.data as Note[]).map(note => note.id),
-    [1, 2, 3, 4],
-  )
-  t.is((state.data as Note[])[0]?.text, 'string-keyed')
-
-  serviceState.entities.delete('1')
-  figbird.queryStore.reapplyQuery(queryId, new Set())
-  state = ref.getSnapshot()
-  if (!state || state.status !== 'success') {
-    t.fail('expected a successful query snapshot after removal')
-    return
-  }
-  t.deepEqual(
-    (state.data as Note[]).map(note => note.id),
-    [2, 3, 4],
-  )
-  t.false(serviceState.itemQueryIndex.get('1')?.has(queryId) ?? false)
-  unsub()
-})
+const relatedPatch = {
+  mode: 'optimistic',
+  serviceName: 'authors',
+  mutationLaneKey: 'authors/1',
+  type: 'patched',
+  itemId: '1',
+  item: { id: 1, active: true },
+  previousItem: { id: 1, active: false },
+} as const
 
 test('query reapply routes server-maintained queries to reconciliation', async t => {
   const { figbird, notes } = createApp()
@@ -258,7 +195,7 @@ test('query reapply routes server-maintained queries to reconciliation', async t
   await settle()
   const findCount = notes.counts.find
 
-  figbird.queryStore.reapplyQuery(ref.details().queryId, new Set())
+  figbird.queryStore.reapplyQuery(ref.details().queryId, relatedPatch)
   await settle()
   t.is(notes.counts.find, findCount + 1)
   unsub()
@@ -737,7 +674,7 @@ test('server page cap: query reapply reconciles instead of rebuilding from the e
     .get('notes')!
     .entities.set('4', { id: 4, text: 'd', rank: 4, tag: 'x', updatedAt: 1 })
 
-  figbird.queryStore.reapplyQuery(ref.details().queryId, new Set())
+  figbird.queryStore.reapplyQuery(ref.details().queryId, relatedPatch)
   t.deepEqual(
     ((ref.getSnapshot()?.data ?? []) as Note[]).map(note => note.text),
     ['a', 'b'],
