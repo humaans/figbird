@@ -1681,3 +1681,17 @@ does, it shows the cached rows and refetches at once.
 When a list's refetch drops a row (it changed with no event), the row leaves that list only.
 Other queries holding it are not asked again: each relies on its own refetch. A dropped row
 nothing else holds leaves the cache.
+
+### Comparing the cache with a reference screen
+
+Run `node --import tsx tasks/check-model.ts`. The reference screen keeps the server's
+whole list, applies the remaining pending edits in call order and reruns the query
+from scratch. It imports no runtime code. The driver exercises a real client against
+a separate mock service. It reports the first failing schedule in each family.
+
+The bound is four starting rows, two concurrent pages, an optional detail reader
+and at most two overlapping writes in the driver. The schedules vary notification
+delivery, request completion, delete and recreation, and rollback order. A separate
+model test enumerates the start and settlement orders of three concurrent edits.
+This is exhaustive within the specified orderings. It does not cover arbitrary
+programs or silent changes that leave no evidence in any client observation.
