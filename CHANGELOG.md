@@ -2,27 +2,38 @@
 
 ## 0.26.0
 
-- Conflicting realtime updates with the same timestamp now trigger a refresh.
-- Parallel pages and delayed changes no longer leave lists with stale rows or totals.
-- Undoing multiple edits restores server order, and late delete replies preserve recreated records.
-- Lists filtered by related records stay accurate after ID-only events and refreshes.
-- Narrower finds now fetch their own results even when an `.all()` list is loaded.
-- Enable `batchGets` on the Feathers adapter to combine simultaneous plain gets per service.
-- Lists recheck their rows and totals when a newer detail read conflicts with the page.
-- If two reads return conflicting older rows, Figbird keeps the last good page and reports a refresh error.
-- Queued edits to off-page records no longer count them twice.
-- Filtered lists stay accurate when edits to related records are rolled back or changed by the server.
-- A failed optimistic edit preserves newer changes to the same record.
-- Late write replies no longer bring back deleted records.
-- Deletions discovered during an `.all()` refresh update other pages and counts.
-- Selected fields keep their server formatting during realtime updates.
+### Upgrading
+
+- `.all()` no longer preloads other filters or pages. Use `figbird.prepare(query)` for the exact list you need.
+- `.get(id)` can still show a row from `.all()` immediately and now respects `staleTime`.
+- On reconnect, active lists refresh independently. Idle `.all()` lists wait until you reopen them.
+
+### Adapters and inspection
+
+- `FeathersAdapter` can batch plain `.get(id)` calls. Enable `batchGets` only where `find` and `get`
+  return the same data to the same users.
+- Custom adapters now receive the last confirmed row as a second argument to `isInvalidationEvent`.
+- `figbird.inspectCache()` no longer returns the `materialized` field on each service.
+- `figbird.inspect()` can report `server-decided` when a server result disagrees with the local filter.
+
+### Lists and realtime updates
+
+- Overlapping reads and realtime updates now keep page order and totals in sync.
+- Full pages keep all rows visible while Figbird replaces a record someone else removed.
+- If older data still conflicts after a retry, Figbird keeps the last good page and reports a refresh error.
+- Lists filtered by related records stay in sync after refreshes, rollbacks and ID-only events.
 - Lists with server-defined filters keep refreshing after an empty result.
-- Reconnecting leaves snapshots untouched and refreshes server-computed results independently.
-- A queued realtime update no longer undoes a newer refresh.
-- Resetting an error boundary retries failed parallel reads together.
-- Revisiting an abandoned window retries failed pages after the render lease expires.
-- Realtime changes and refreshes avoid duplicate requests for the same page.
-- Unrelated lists no longer delay a `.get(id)` refresh.
+- Conflicting realtime updates with the same timestamp trigger a refresh.
+- `$select` results keep their server formatting during realtime updates.
+- Realtime updates trigger fewer duplicate page requests.
+- `.get(id)` refreshes no longer wait for unrelated lists.
+
+### Mutations and retries
+
+- Rolling back an optimistic edit restores the row's position and preserves newer changes.
+- Late write responses no longer undo deletions or remove recreated records.
+- Resetting an error boundary retries failed queries even while another query is loading.
+- `useWindowQuery` retries failed pages when you return after an interrupted render.
 
 ## 0.25.4
 
