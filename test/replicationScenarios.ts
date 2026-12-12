@@ -20,18 +20,16 @@ function setup(protocol: Protocol) {
   const f = Object.assign(mockFeathers({ items: { data } }, { queryAwareFind: true }), { io })
   const items = f.service('items')
   const clock = new TestClock()
-  let revision = 0
   const events = new EventEmitter()
   const commit = (edit: Parameters<typeof model.commit>[0]) => {
-    revision++
     model.commit(edit)
   }
-  function emit(event: string, item: unknown, at = revision) {
+  function emit(event: string, item: unknown, at = model.revision) {
     if (protocol === 'ordinary') items.emit(event, item)
     else events.emit(event, item, 100, protocol === 'stamped' ? String(at) : undefined)
   }
   // Capture the cut at dispatch. Responses can be released in either order.
-  async function answer(result: Promise<unknown>, at = revision) {
+  async function answer(result: Promise<unknown>, at = model.revision) {
     return protocol === 'stamped'
       ? { __figbird: { revision: String(at) }, result: await result }
       : result

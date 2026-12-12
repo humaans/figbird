@@ -172,3 +172,44 @@ test('an offset walk cannot claim the last page revision for the entire result',
   await t.throwsAsync(adapter.findAll('items'), { message: /changed during/ })
   client.dispose()
 })
+
+test('a newer revision can replace a reused ID even when its row timestamp went backwards', async t => {
+  const { items, settle, client, list } = setup()
+  await settle()
+  items.find = async () => stamp('2', [{ id: 1, title: 'old', updatedAt: 300 }])
+  list.refetch()
+  await settle()
+  items.find = async () => stamp('3', [{ id: 1, title: 'replacement', updatedAt: 100 }])
+  items.emit('created', { id: 1 }, 4, '3')
+  await settle()
+  t.is(list.getSnapshot().data?.[0]?.title, 'replacement')
+  client.dispose()
+})
+
+test('an uncovered removal rechecks a get and clears unavailable data', async t => {
+  const { items, settle, client } = setup()
+  const detail = client.query(client.q.items.get(1))
+  detail.subscribe(() => {})
+  await settle()
+  items.get = async () => {
+    throw Object.assign(new Error('gone'), { code: 404 })
+  }
+  items.find = async () => stamp('2', [])
+  items.emit('removed', { id: 1 }, 3, '2')
+  await settle()
+  t.falsy(detail.getSnapshot().data)
+  t.is(detail.getSnapshot().error?.message, 'gone')
+  t.is(detail.getSnapshot(), detail.getSnapshot())
+  client.dispose()
+})
+
+test('an unstamped delete reply without a body still rechecks the affected list', async t => {
+  const { items, settle, client, list } = setup()
+  await settle()
+  Object.assign(items, { remove: async () => null })
+  items.find = async () => []
+  await client.m.items.confirmed.remove(1)
+  await settle()
+  t.deepEqual(list.getSnapshot().data, [])
+  client.dispose()
+})

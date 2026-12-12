@@ -69,7 +69,7 @@ import {
   type ServiceState,
 } from './queryTypes.js'
 import { defaultRetryDelay } from './retryDelay.js'
-import { normalizeError } from './errors.js'
+import { normalizeError, unavailable } from './errors.js'
 import { BoundaryFailures } from './renderReadLease.js'
 import { isWithinStaleTime } from './staleTime.js'
 import { SyncLedger } from './syncLedger.js'
@@ -1040,7 +1040,11 @@ export class QueryStore<
     }
     const visibleChanges = this.#applyEntityEvents(service, serviceName, plan.entityEvents)
     commitQuery(service, plan.query, 'fetch')
-    if (source === 'server' && result.revision !== undefined)
+    if (
+      source === 'server' &&
+      result.revision !== undefined &&
+      this.#adapter.revisions?.enabled(serviceName)
+    )
       execution.coveredThrough = BigInt(result.revision)
     else delete execution.coveredThrough
     execution.fetchedRevision = ++this.#fetchRevision
@@ -1134,8 +1138,7 @@ export class QueryStore<
           !(
             query.desc.method === 'get' &&
             this.#adapter.revisions?.enabled(query.desc.serviceName) &&
-            'code' in error &&
-            (error.code === 404 || error.code === 403)
+            unavailable(error)
           )
             ? { ...query.state, isFetching: false, error }
             : {

@@ -740,7 +740,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       throw new Error(`Method find not found on service ${serviceName}`)
     }
     const { data: res, ...stamp } = this.revisions?.enabled(serviceName)
-      ? this.revisions.read(serviceName, await service.find(withRevision(params)))
+      ? this.revisions.read(serviceName, await service.find(withRevision(params)), true)
       : { data: await service.find(params as FeathersParams) }
     const requested = (params?.query as Record<string, unknown> | undefined)?.$limit
     const normalized = this.#normalizeFind(
@@ -810,7 +810,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     }
     const input = this.#mergeQueryParams(params, pagination.query(page))
     const { data: raw, ...stamp } = this.revisions?.enabled(serviceName)
-      ? this.revisions.read(serviceName, await service.find(withRevision(input)))
+      ? this.revisions.read(serviceName, await service.find(withRevision(input)), true)
       : { data: await service.find(input as FeathersParams) }
     const normalized = this.#normalizeFind(raw as FeathersFindResult)
     const pageInfo = pagination.pageInfo(raw)
@@ -1245,6 +1245,8 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   isItemStale(currItem: unknown, nextItem: unknown): boolean {
+    const older = this.revisions?.older(currItem, nextItem)
+    if (older !== undefined) return older
     const currMs = toEpochMs(this.#getUpdatedAt(currItem))
     const nextMs = toEpochMs(this.#getUpdatedAt(nextItem))
 

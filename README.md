@@ -113,6 +113,15 @@ is a separate request that can stop at the server's page limit.
 - **Custom service queries** — read non-CRUD service methods through the same hooks
 - **Full TypeScript** — define a schema once, get inference through builders, relations, and mutations
 
+## Experimental commit revisions
+
+A server that orders writes at commit time can tell Figbird which changes a
+read already includes. Enable this per service with
+`new FeathersAdapter(app, { revisions: name => name === 'issues' })`.
+Each query skips notifications covered by its own answer. Otherwise Figbird
+checks with the server, including when the notification has no revision.
+The [wire protocol and limitations](REVISIONS.md) describe what the server must guarantee.
+
 ## Documentation
 
 See the [guide and API reference](https://humaans.github.io/figbird/), try the [issue tracker demo](demo/README.md), or read [the design principles](PHILOSOPHY.md).

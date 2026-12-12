@@ -26,7 +26,7 @@ export function withRevision(params: unknown): FeathersParams {
 export class FeathersRevisions {
   readonly enabled: (name: string) => boolean
   readonly #floor = new Map<string, bigint>()
-  readonly #writes = new WeakMap<object, string>()
+  readonly #rows = new WeakMap<object, string>()
   constructor(enabled: boolean | ((name: string) => boolean)) {
     this.enabled = typeof enabled === 'function' ? enabled : () => enabled
   }
@@ -44,25 +44,39 @@ export class FeathersRevisions {
 
   needsRead(service: string, item: unknown): boolean {
     if (!this.enabled(service)) return false
-    const revision = record(item) ? this.#writes.get(item) : undefined
+    const revision = record(item) ? this.#rows.get(item) : undefined
     return revision === undefined || this.behind(service, revision)
   }
 
-  read(service: string, raw: unknown): { data: unknown; revision?: string } {
+  older(current: unknown, next: unknown): boolean | undefined {
+    const before = record(current) ? this.#rows.get(current) : undefined
+    const after = record(next) ? this.#rows.get(next) : undefined
+    if (before === undefined || after === undefined) return undefined
+    return BigInt(after) < BigInt(before)
+  }
+
+  #remember(data: unknown, revision: string): void {
+    for (const item of Array.isArray(data) ? data : [data])
+      if (record(item)) this.#rows.set(item, revision)
+  }
+
+  read(service: string, raw: unknown, find = false): { data: unknown; revision?: string } {
     if (!record(raw) || !record(raw.__figbird) || !('result' in raw)) return { data: raw }
     const revision = this.observe(service, raw.__figbird.revision)
     if (raw.__figbird.unstable || revision === undefined || this.behind(service, revision))
       throw new ChangedDuringRead(service)
-    return { data: raw.result, revision }
+    const result = raw.result
+    this.#remember(
+      find && record(result) && Array.isArray(result.data) ? result.data : result,
+      revision,
+    )
+    return { data: result, revision }
   }
 
   write(service: string, raw: unknown): unknown {
     if (!record(raw) || !record(raw.__figbird) || !('result' in raw)) return raw
     const revision = this.observe(service, raw.__figbird.revision)
-    if (revision !== undefined) {
-      for (const item of Array.isArray(raw.result) ? raw.result : [raw.result])
-        if (record(item)) this.#writes.set(item, revision)
-    }
+    if (revision !== undefined) this.#remember(raw.result, revision)
     return raw.result
   }
 }

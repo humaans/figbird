@@ -40,6 +40,7 @@ import {
   relationalFilterServerReasons,
 } from './relationalFilters.js'
 import type { AnySchema, Schema } from './schema.js'
+import { unavailable } from './errors.js'
 import { resolveServicePath } from './schema.js'
 import type { ValueComparator } from './sort.js'
 
@@ -57,6 +58,7 @@ export type { ColdReadGroup } from './relationalQueryLifetime.js'
  */
 export interface RelationalQueryHost<TParams, TMeta extends Record<string, unknown>, TQuery> {
   adapter: {
+    revisions?: { enabled(serviceName: string): boolean } | undefined
     getId(item: unknown): string | number | undefined
     isIdField?(serviceName: string, field: string): boolean
     matcher(
@@ -454,7 +456,17 @@ export class RelationalQueryRef<
     if (!this.#root) return this.#fetchingSnapshot()
 
     const root = this.#root.snapshot()
-    if (root.phase === 'error') return this.#errorSnapshot(root.error!)
+    if (root.phase === 'error') {
+      // A denied or missing detail must not be kept alive by the assembled snapshot.
+      if (
+        this.#lastSnapshot?.status === 'success' &&
+        this.#ast.kind === 'get' &&
+        unavailable(root.error!) &&
+        this.#host.adapter.revisions?.enabled(resolveServicePath(this.#schema, this.#ast.service))
+      )
+        this.#lastSnapshot = null
+      return this.#errorSnapshot(root.error!)
+    }
     if (root.phase === 'loading') return this.#fetchingSnapshot()
 
     const gathered = this.#relations.gather(this.#relationPlans, this.#lastRelationAssembly)

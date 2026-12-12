@@ -123,3 +123,8 @@ export function isItemRemovedError(error: unknown): error is ItemRemovedError {
     (typeof candidate.itemId === 'string' || typeof candidate.itemId === 'number')
   )
 }
+
+/** A verified detail read may establish absence instead of a temporary failure. */
+export function unavailable(error: Error): boolean {
+  return 'code' in error && (error.code === 404 || error.code === 403)
+}
