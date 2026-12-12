@@ -6,6 +6,7 @@ import type {
   OptimisticOverlayEntry,
   ProcessedCacheEvent,
   QueuedEvent,
+  RowSource,
   ServiceState,
 } from './queryTypes.js'
 import { entityKey } from './queryTypes.js'
@@ -40,10 +41,7 @@ export class EntityReplica {
   readonly #visible: Map<EntityKey, unknown>
   /** Counts confirmations and invalidations, so each can be ordered against the others. */
   #tick = 0
-  readonly #confirmations = new Map<
-    EntityKey,
-    { at: number; fromFetch: boolean; current: boolean }
-  >()
+  readonly #confirmations = new Map<EntityKey, { at: number; source: RowSource }>()
   #invalidatedAt = 0
 
   constructor(visible: Map<EntityKey, unknown> = new Map()) {
@@ -103,8 +101,13 @@ export class EntityReplica {
 
   /** Whether the row is cached and was confirmed since the service last may have missed changes. */
   isCurrent(key: EntityKey): boolean {
+    return this.sourceOf(key) !== 'stale'
+  }
+
+  /** Where queries learned the current version, before applying the next change. */
+  sourceOf(key: EntityKey): RowSource {
     const confirmation = this.#confirmations.get(key)
-    return !!confirmation?.current && confirmation.at > this.#invalidatedAt
+    return confirmation && confirmation.at > this.#invalidatedAt ? confirmation.source : 'stale'
   }
 
   /** Write a confirmed server row and refresh the visible view. */
@@ -217,17 +220,7 @@ export class EntityReplica {
       if (id === undefined) continue
       const itemId = entityKey(id)
 
-      // A copy nobody has confirmed since the service may have missed changes does
-      // not say what the row was on the server before this event.
-      const previousUnconfirmed = this.#synced.has(itemId) && !this.isCurrent(itemId)
-
       const previousSynced = this.#synced.get(itemId) ?? null
-      // A fetch can beat the event it describes. The matching copy cannot
-      // establish earlier membership. A write followed by its own echo can.
-      const fetchEcho =
-        queued.source === 'realtime' &&
-        this.#confirmations.get(itemId)?.fromFetch &&
-        sameValue(previousSynced, queued.item)
       let event = queued
       if (previousSynced && event.type !== 'removed' && isItemStale(previousSynced, event.item)) {
         // An older created still tells queries the row exists; they get the newer
@@ -246,6 +239,7 @@ export class EntityReplica {
         continue
       }
 
+      const previousSource = this.sourceOf(itemId)
       const previousVisible = this.#visible.get(itemId) ?? null
       if (event.type === 'removed') {
         this.deleteSynced(itemId)
@@ -258,7 +252,7 @@ export class EntityReplica {
         serviceName,
         previousItem: previousSynced,
         itemId,
-        ...(previousUnconfirmed || fetchEcho ? { previousUnconfirmed: true } : {}),
+        previousSource,
       }
       const change = rebase ? rebase(confirmed, previousVisible) : confirmed
       if (change) processedEvents.push(change)
@@ -267,12 +261,18 @@ export class EntityReplica {
 
   /** Store a confirmed row. `sentAt` is the stamp of the request that fetched it, if one did. */
   #confirm(key: EntityKey, item: unknown, sentAt?: number): void {
-    // A response from before the gap never makes a row current, and never takes that
-    // away from a row something newer has confirmed since.
-    const sentBeforeGap = sentAt !== undefined && sentAt < this.#invalidatedAt
-    const current = !sentBeforeGap || this.isCurrent(key)
+    const at = ++this.#tick
+    let source: RowSource = 'live'
+    if (sentAt !== undefined) {
+      const prior = this.sourceOf(key)
+      // Requests sent before a gap cannot establish freshness. Equal responses
+      // refresh a current row without changing when this version first appeared.
+      if (sentAt < this.#invalidatedAt && prior === 'stale') source = 'stale'
+      else if (prior !== 'stale' && this.#synced.get(key) === item) source = prior
+      else source = { fetchTick: at }
+    }
     this.#synced.set(key, item)
-    this.#confirmations.set(key, { at: ++this.#tick, fromFetch: sentAt !== undefined, current })
+    this.#confirmations.set(key, { at, source })
   }
 
   #forget(key: EntityKey): void {

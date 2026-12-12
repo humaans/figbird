@@ -196,10 +196,10 @@ test('EntityReplica: a row cached before an invalidation is unconfirmed until th
   t.false(replica.confirmedSince('1', sentAt))
 
   // The event that confirms the row says its previous copy could not be relied on.
-  t.is(apply({ id: 1, title: 'v2', count: 1, updatedAt: 2 })[0]?.previousUnconfirmed, true)
+  t.is(apply({ id: 1, title: 'v2', count: 1, updatedAt: 2 })[0]?.previousSource, 'stale')
   t.true(replica.isCurrent('1'))
   t.true(replica.confirmedSince('1', sentAt))
-  t.is(apply({ id: 1, title: 'v3', count: 1, updatedAt: 3 })[0]?.previousUnconfirmed, undefined)
+  t.is(apply({ id: 1, title: 'v3', count: 1, updatedAt: 3 })[0]?.previousSource, 'live')
 })
 
 test('a fetched row is confirmed when it lands, and is not current if sent before a gap', t => {
