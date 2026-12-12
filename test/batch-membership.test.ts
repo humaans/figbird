@@ -855,3 +855,48 @@ for (const [skip, limit] of [
     t.is(list.rootMetadata().total, 4)
   })
 }
+
+for (const [skip, otherSkip] of [
+  [0, 2],
+  [2, 0],
+  [0, 4],
+  [4, 0],
+] as const) {
+  test(`parallel pages at offsets ${skip} and ${otherSkip} agree on totals and positions`, async t => {
+    for (const change of ['none', 'add', 'remove', 'move']) {
+      // A move into an entirely unobserved part of the list leaves no evidence.
+      if (change === 'move' && otherSkip === 4) continue
+      const { client, items, clock, q } = fixture(t)
+      const gate = deferred<void>()
+      const find = items.find.bind(items)
+      items.find = async params => {
+        const result = await find(params)
+        if (items.counts.find === 1) await gate.promise
+        return result
+      }
+      const list = client.query(q.skip(skip).limit(2))
+      const answers: unknown[] = []
+      list.subscribe(state => {
+        if (state.status === 'success')
+          answers.push({ ids: state.data.map(r => r.id), total: list.rootMetadata().total })
+      })
+      await clock.advance(0)
+      if (change === 'add') items.data[5] = row(5)
+      if (change === 'remove') delete items.data[2]
+      if (change === 'move') items.data[1] = edits.demote(1)
+      client.query(q.skip(otherSkip).limit(2)).subscribe(() => {})
+      await clock.advance(0)
+      gate.resolve()
+      await clock.advance(10000)
+      const rows = Object.values(items.data)
+        .map(item => item as Row)
+        .sort((a, b) => a.rank - b.rank)
+      const expected = { ids: rows.slice(skip, skip + 2).map(r => r.id), total: rows.length }
+      t.true(answers.length > 0)
+      for (const answer of answers) t.deepEqual(answer, expected, change)
+      if (change === 'none') t.is(items.counts.find, 2)
+      else t.true(items.counts.find <= 3)
+      client.dispose()
+    }
+  })
+}

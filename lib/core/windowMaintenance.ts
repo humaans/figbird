@@ -475,7 +475,6 @@ export function updateQueriesFromEvent<TMeta>(
     excludeQueryId: string | undefined
     refetch: boolean
     record: (queryId: string, effect: 'merged' | 'reconcile') => void
-    observeRead: (query: Query<unknown, TMeta>) => void
   },
 ): void {
   for (const [queryId, query] of context.service.queries) {
@@ -483,14 +482,6 @@ export function updateQueriesFromEvent<TMeta>(
     const policy = queryPolicy(query.maintenance)
     if (policy.refetchEvents && plan?.refetch) plan.record(queryId, 'reconcile')
     if (!policy.mergeEvents) continue
-    if (
-      query.state.isFetching &&
-      query.desc.method === 'find' &&
-      policy.rowSource === 'entities' &&
-      !query.serverDecided &&
-      isFetchedValue(event)
-    )
-      plan?.observeRead(query)
     const result = applyMergeEventToQuery(context, query, event)
     if (result !== 'ignored') plan?.record(queryId, result === 'applied' ? 'merged' : 'reconcile')
   }
@@ -541,6 +532,7 @@ export function applyRelatedChange<TMeta>(
     meta = itemRemoved(meta)
     return false
   })
+  const returning: { index: number; item: unknown }[] = []
   let changed = data.length !== query.rows.data.length
   for (const [key, item] of service.entities) {
     if (service.itemQueryIndex.get(key)?.has(queryId) || !crossesFilter(item, false)) continue
@@ -549,11 +541,16 @@ export function applyRelatedChange<TMeta>(
       undecided = true
       continue
     }
-    data.splice(position?.index ?? data.length, 0, item)
+    if (position) returning.push({ index: position.index, item })
+    else data.push(item)
     meta = itemAdded(meta)
     changed = true
   }
   if (changed) {
+    // Restore from left to right so each original index counts the rows
+    // before it, regardless of the order the cache learned their IDs.
+    for (const { index, item } of returning.sort((a, b) => a.index - b.index))
+      data.splice(index, 0, item)
     sortQueryRows(data, query)
     commitQuery(service, { ...query, state: { ...query.state, data, meta } })
     touch(queryId)

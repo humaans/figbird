@@ -251,3 +251,23 @@ test('a new list answer supersedes the membership before a pending edit', async 
   for (const answer of answers) t.deepEqual(answer, [])
   t.deepEqual(ids(), [])
 })
+
+test('rollback restores multiple related rows in server order even when details loaded in reverse', async t => {
+  const { client, list, ids, authors, docs, a, clock } = await fixture()
+  t.teardown(() => client.dispose())
+  const rows = [{ ...a, id: 3 }, a, { ...a, id: 2, authorId: 2 }]
+  docs.find = async () => ({ data: rows, total: 3, limit: 100, skip: 0 })
+  list.refetch()
+  await clock.advance(0)
+  t.deepEqual(ids(), [3, 1, 2])
+  const gate = deferred<Author>()
+  authors.patch = () => gate.promise
+  const write = client.m.authors.patch(1, { active: false })
+  await clock.advance(0)
+  t.deepEqual(ids(), [2])
+  gate.reject(new Error('rejected'))
+  await t.throwsAsync(write, { message: 'rejected' })
+  await clock.advance(0)
+  t.deepEqual(ids(), [3, 1, 2])
+  t.is(list.rootMetadata().total, 3)
+})

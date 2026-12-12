@@ -8,6 +8,7 @@ import {
   entityKey,
   queryOfParams,
   type EntityKey,
+  isFetchedValue,
   type ItemId,
   type ProcessedCacheEvent,
   type ProcessedProjectionEvent,
@@ -45,26 +46,6 @@ function pageCriteria<TMeta>(query: Query<unknown, TMeta>) {
   return { filters, order: $sort && typeof $sort === 'object' ? Object.entries($sort) : undefined }
 }
 
-export function neighboringPage<TMeta>(source: Query<unknown, TMeta> | undefined) {
-  if (
-    !source ||
-    source.desc.method !== 'find' ||
-    (!source.desc.page && !source.maintenance.skip && windowLimit(source) === undefined)
-  )
-    return undefined
-  const criteria = pageCriteria(source)
-  const matches = new Map<string, boolean>()
-  return (query: Query<unknown, TMeta>) => {
-    let same = matches.get(query.queryId)
-    if (same === undefined) {
-      same =
-        source.config.matcher === query.config.matcher && sameValue(criteria, pageCriteria(query))
-      matches.set(query.queryId, same)
-    }
-    return same
-  }
-}
-
 /**
  * While a list loads, remember only IDs whose omission could contradict a
  * sibling read. A detail or related lookup can change a count or shift a
@@ -74,8 +55,38 @@ export function neighboringPage<TMeta>(source: Query<unknown, TMeta> | undefined
  */
 export class OverlappingReads {
   readonly #ids = new Map<EntityKey, 'position' | 'membership'>()
+  readonly #pages = new Set<string>()
 
   observe<TMeta>(
+    query: Query<unknown, TMeta>,
+    source: Query<unknown, TMeta>,
+    events: readonly ProcessedCacheEvent[],
+  ): void {
+    const fromPage =
+      source.desc.method === 'find' &&
+      (source.desc.page !== undefined ||
+        source.maintenance.skip > 0 ||
+        windowLimit(source) !== undefined) &&
+      source.config.matcher === query.config.matcher &&
+      sameValue(pageCriteria(source), pageCriteria(query))
+    // Even an empty page can contradict another page's total. A cursor
+    // has no absolute position to compare with an offset.
+    if (
+      fromPage &&
+      source.desc.method === 'find' &&
+      !source.desc.page &&
+      query.desc.method === 'find' &&
+      !query.desc.page &&
+      source.rows.kind === 'entities' &&
+      this.#pages.size <= MAX_FETCH_JOURNAL_EVENTS
+    )
+      this.#pages.add(source.queryId)
+    for (const event of events) {
+      if (isFetchedValue(event)) this.#observeRow(query, event, fromPage)
+    }
+  }
+
+  #observeRow<TMeta>(
     query: Query<unknown, TMeta>,
     event: ProcessedCacheEvent,
     fromPage: boolean,
@@ -100,21 +111,36 @@ export class OverlappingReads {
     rows: unknown[],
     meta: TMeta,
   ): boolean {
-    if (!this.#ids.size) return false
-    if (this.#ids.size > MAX_FETCH_JOURNAL_EVENTS) return true
+    if (!this.#ids.size && !this.#pages.size) return false
+    if (this.#ids.size > MAX_FETCH_JOURNAL_EVENTS || this.#pages.size > MAX_FETCH_JOURNAL_EVENTS)
+      return true
     const { matches, compare, skip } = query.maintenance
     const total = reportedTotal(meta)
     const complete = !skip && total === rows.length
     const limit = servedLimit(meta, query.maintenance.limit)
     const atEnd =
       total !== undefined ? skip + rows.length >= total : limit !== undefined && rows.length < limit
-    const returned = new Set<EntityKey>()
-    for (const item of rows) {
+    const returned = new Map<EntityKey, number>()
+    for (const [i, item] of rows.entries()) {
       const id = service.getId(item)
-      if (id !== undefined) returned.add(entityKey(id))
+      if (id !== undefined) returned.set(entityKey(id), skip + i)
+    }
+    for (const id of this.#pages) {
+      const page = service.queries.get(id)
+      if (page?.state.status !== 'success') continue
+      const otherTotal = reportedTotal(page.state.meta)
+      if (total !== undefined && otherTotal !== undefined && total !== otherTotal) return true
+      if (!compare) continue
+      for (const [i, key] of page.rows.ids.entries()) {
+        const index = page.maintenance.skip + i
+        const here = returned.get(key)
+        if (here !== undefined ? here !== index : index >= skip && index < skip + rows.length)
+          return true
+      }
     }
     for (const [key, reason] of this.#ids) {
       if (returned.has(key)) continue
+      if (reason === 'position' && !rows.length && total !== undefined && skip >= total) continue
       if (!complete && reason === 'membership') return true
       const item = replicaOf(service).getSynced(key)
       if (!item || matches(item) !== true) continue

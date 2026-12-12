@@ -1,12 +1,7 @@
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { replicaOf } from './entityReplica.js'
 import { compileQueryMaintenance, queryPolicy } from './queryMaintenance.js'
-import {
-  buildFetchCommit,
-  neighboringPage,
-  OverlappingReads,
-  type StoreResponse,
-} from './fetchCommit.js'
+import { buildFetchCommit, OverlappingReads, type StoreResponse } from './fetchCommit.js'
 import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
 import { commitQuery, deleteQuery } from './queryRows.js'
@@ -1055,6 +1050,22 @@ export class QueryStore<
     if (source === 'server' && syncedAt !== undefined) {
       this.#sync.recordAnswer(serviceName, queryId, syncedAt)
     }
+    if (
+      source === 'server' &&
+      (visibleChanges.length || queryPolicy(query.maintenance).rowSource === 'entities')
+    ) {
+      const answer = service.queries.get(queryId)!
+      for (const sibling of service.queries.values()) {
+        if (!sibling.state.isFetching || sibling.desc.method !== 'find' || sibling.serverDecided)
+          continue
+        const policy = queryPolicy(sibling.maintenance)
+        if (!policy.mergeEvents || policy.rowSource !== 'entities') continue
+        const pending = this.#executions.get(sibling.queryId)
+        if (!pending?.inFlight) continue
+        pending.overlappingReads ??= new OverlappingReads()
+        pending.overlappingReads.observe(sibling, answer, visibleChanges)
+      }
+    }
     const eventEffects = this.#updateQueriesForEvents({
       service,
       processedEvents: visibleChanges,
@@ -1292,8 +1303,6 @@ export class QueryStore<
     const isServerChange = (event: ProcessedCacheEvent) =>
       event.mode === 'server' && !isFetchedValue(event)
     const hasServerChange = processedEvents.some(isServerChange)
-    const source = excludeQueryId === undefined ? undefined : service.queries.get(excludeQueryId)
-    const neighbor = neighboringPage(source)
     return processedEvents.map(event => {
       const reconcileQueryIds = new Set<string>()
       const queryEffects = this.#telemetry.active
@@ -1304,12 +1313,6 @@ export class QueryStore<
         // An authoritative change already refreshes every refetch-on-event
         // query. A projection in the same batch needn't defer a second read.
         refetch: event.mode === 'optimistic' ? !hasServerChange : isServerChange(event),
-        observeRead: query => {
-          const execution = this.#executions.get(query.queryId)
-          if (!execution?.inFlight) return
-          execution.overlappingReads ??= new OverlappingReads()
-          execution.overlappingReads.observe(query, event, neighbor?.(query) ?? false)
-        },
         record(id, effect) {
           if (effect === 'reconcile') reconcileQueryIds.add(id)
           queryEffects?.set(id, effect)
