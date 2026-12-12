@@ -19,8 +19,10 @@ import { useRef } from 'react'
 import { isItemRemovedError } from 'figbird'
 import { useNavigate, useRoute } from 'react-space-router'
 import {
+  allLabels,
+  allTeams,
+  allUsers,
   nextClientId,
-  q,
   useAction,
   useFigbird,
   useMutating,
@@ -75,9 +77,7 @@ function IssueDetailLoaded({ issueId }: { issueId: number }) {
     refetch,
   } = useQueryResult(issueDetailQuery({ id: issueId }))
 
-  // Reference sets. Each is its own query and fetches from the server; the rows are
-  // shared with the preloaded `.all()` lists.
-  const [users, teams, labels] = useQueries([q.users, q.teams, q.labels])
+  const [users, teams, labels] = useQueries([allUsers, allTeams, allLabels])
 
   // Confirmed write with local pending/error UI: destructive deletion waits for
   // the server ack before removing the record from cache and leaving the screen.
@@ -316,7 +316,8 @@ queries: ({ params }) => [
           label='Serialized optimistic writes, transactions & confirmed'
           query={`// optimistic writes call m directly — writes to one
 // record serialize and rebase automatically:
-m.issues.patch(issue.id, { priorityScore: next })
+void m.issues.patch(issue.id, { priorityScore: next })
+  .catch(() => {}) // Global toast handles mutate:error
 
 // Archive moves across two services atomically:
 figbird.transaction(tx => {

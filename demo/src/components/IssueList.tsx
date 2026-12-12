@@ -9,6 +9,7 @@ import { Suspense, useState, useTransition } from 'react'
 import { Link, useRoute } from 'react-space-router'
 import { useDebouncedTransition } from 'figbird'
 import {
+  allTeams,
   q,
   useMutating,
   useQuery,
@@ -56,7 +57,7 @@ export function IssueListPane() {
   const [highPriority, setHighPriority] = useState(false)
   const [isPending, filterTransition] = useTransition()
 
-  const teams = useQuery(q.teams)
+  const teams = useQuery(allTeams)
 
   const setStatusFilter = (next: StatusFilter) => filterTransition(() => setStatus(next))
   const setTeamFilter = (next: number | null) => filterTransition(() => setTeamId(next))
@@ -135,10 +136,9 @@ export function IssueListPane() {
           <Explain label='Relational filter & custom operator' query={filterSnippet}>
             Team chips filter by <code>'assignee.teamId'</code> — a field on the <em>related</em>{' '}
             user, resolved with a join on the server and evaluated against the entity cache locally.{' '}
-            <strong>high priority</strong> sends <code>$priorityBand: 'high'</code>, a custom
-            operator registered in <code>FeathersAdapter({'{ operators }'})</code>: unlike
-            unregistered <code>$regex</code>, figbird knows how to evaluate it locally so queries
-            using it stay realtime-mergeable.
+            <strong>high priority</strong> sends <code>$priorityBand: 'high'</code>, a custom filter
+            registered on the adapter. Figbird can check the score locally. A full page may still
+            need the server to tell it which issue belongs at the boundary.
           </Explain>
         </div>
       </div>
@@ -192,13 +192,12 @@ function PaginatedIssueRows({ filters }: { filters: ListFilters }) {
   .related('team')
   .related('labels') // two-hop via issueLabels`}
         >
-          The list is one <code>.paginate({'{ pageSize: 25 }'})</code> query — each page is its own
-          window on the server. Windowed queries are <em>server-window</em> class: realtime events
-          can change membership invisibly (a row you can't see may now belong), so figbird refetches
-          the affected pages instead of guessing. Comment counts come from{' '}
-          <code>issue.commentIds</code>, a server-maintained id list — no comments are fetched here
-          at all. Each row also calls <code>useMutating({'{ service: "issues", id }'})</code> to
-          pulse while writes from any screen are in flight, and hover prefetches the detail route.
+          Each page has its own membership and order. A title edit that leaves a row in place can
+          update locally. If a teammate removes an issue from a full page, Figbird asks the server
+          which issue fills the gap. Comment counts come from <code>issue.commentIds</code>, a
+          server-maintained id list — no comments are fetched here at all. Each row also calls{' '}
+          <code>useMutating({'{ service: "issues", id }'})</code> to pulse while writes from any
+          screen are in flight, and hover prefetches the detail route.
         </Explain>
       </header>
       {issues.length === 0 ? (
