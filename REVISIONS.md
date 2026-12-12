@@ -54,6 +54,16 @@ counter in the same snapshot as the data or bracket the entire primary
 read with two counter reads and reject a change. Measure contention before
 enabling this on a busy service.
 
+## Identity and deletes
+
+Use stable, non-recycled entity IDs. A service counter orders commits but
+cannot identify the incarnation of a row that a user meant to edit. If a
+backend can recycle IDs, enforce a generation or version precondition on
+writes there. In this mode a notification is only an invalidation. A create
+notification alone cannot authorize an edit queued behind a successful
+delete. The caller can issue a new edit after the delete settles and the
+replacement is loaded.
+
 ## What the client knows
 
 The largest observed revision of a service is a lower bound for subsequent

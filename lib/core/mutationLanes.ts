@@ -7,6 +7,7 @@ import {
   type ProcessedServerEvent,
   type TraceCause,
 } from './queryTypes.js'
+import { sameValue } from './valueEquality.js'
 import type { EntityReplica } from './entityReplica.js'
 
 export interface MutationLaneEntry {
@@ -56,8 +57,9 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   readonly #isItemStale: (current: unknown, next: unknown) => boolean
   readonly #replica: (serviceName: string) => EntityReplica
   readonly #needsRead: (service: string, item: unknown) => boolean
-  // Entries already queued at the time of a recreation target the old lifetime.
-  readonly #recreations = new WeakMap<TEntry, { prior: Set<TEntry>; membershipOnly: boolean }>()
+  // A create during a delete always requires a read. Only a distinct, still
+  // present replacement can keep subsequent edits alive across that delete.
+  readonly #recreations = new WeakMap<TEntry, { prior: Set<TEntry>; item: unknown } | null>()
   readonly #projectedEntries = new WeakSet<TEntry>()
 
   constructor(
@@ -214,9 +216,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       previousItem !== null &&
       outcome.item != null &&
       this.#isItemStale(previousItem, outcome.item)
-    const replaced =
-      previousItem !== null &&
-      (removedDuring || older || (recreation && !recreation.membershipOnly))
+    const replaced = previousItem !== null && (removedDuring || older || recreation != null)
     let cancelled: TEntry[] = []
     if (!outcome.ok && entry.desc.method === 'create') {
       cancelled = state.entries.splice(index)
@@ -230,7 +230,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
         (queued, queuedIndex) =>
           queuedIndex >= index &&
           (queued.desc.method === 'create' ||
-            (recreation ? !recreation.prior.has(queued) : replaced)),
+            (recreation != null && !recreation.prior.has(queued))),
       )
       const end = nextLifetime === -1 ? state.entries.length : nextLifetime
       cancelled = state.entries.splice(index, end - index)
@@ -245,7 +245,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // A create might also be an old echo, and clocks can restart with an ID.
     // Confirm membership from the server after settling the delete.
     const recheck =
-      verify || (outcome.ok && entry.desc.method === 'remove' && (recreation || replaced))
+      verify ||
+      (outcome.ok && entry.desc.method === 'remove' && (recreation !== undefined || replaced))
 
     if (outcome.ok && !superseded) {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
@@ -304,21 +305,17 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // Patches and updates target an existing row even when it was never cached.
     // During a create, a removal with no confirmed row can echo the prior lifetime.
     const head = state.entries[0]
-    if (
-      head?.desc.method === 'remove' &&
-      state.inFlight &&
-      event.source === 'realtime' &&
-      event.type === 'created'
-    ) {
-      // The first evidence fixes the queue boundary. Neither a duplicate create
-      // nor a delayed removal echo can revoke the need to verify this lifetime.
-      const seen = this.#recreations.get(head)
-      if (!seen)
-        this.#recreations.set(head, {
-          prior: new Set(state.entries),
-          membershipOnly: !!event.membershipOnly,
-        })
-      else if (!event.membershipOnly) seen.membershipOnly = false
+    if (head?.desc.method === 'remove' && state.inFlight && event.source === 'realtime') {
+      const present = this.#recreations.get(head)
+      if (event.type === 'removed' && present) this.#recreations.set(head, null)
+      if (event.type === 'created') {
+        // A late duplicate is evidence for verification, never a new queue boundary.
+        if (event.membershipOnly || sameValue(event.item, present?.item ?? event.previousItem)) {
+          if (present === undefined) this.#recreations.set(head, null)
+        } else {
+          this.#recreations.set(head, { prior: new Set(state.entries), item: event.item })
+        }
+      }
     }
     if (
       event.type === 'removed' &&
