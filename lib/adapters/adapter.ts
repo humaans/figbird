@@ -5,6 +5,8 @@
  */
 export type QueryResponse<TData, TMeta = undefined> = {
   data: TData
+  /** Decimal commit revision covering this whole response. */
+  revision?: string
 } & (TMeta extends undefined ? Record<never, never> : { meta: TMeta })
 
 /** A native page response always carries normalized continuation information. */
@@ -55,10 +57,10 @@ export interface PageSource<TParams, TMeta> {
  * Event handlers for real-time updates
  */
 export interface EventHandlers {
-  created: (item: unknown) => void
-  updated: (item: unknown) => void
-  patched: (item: unknown) => void
-  removed: (item: unknown) => void
+  created: (item: unknown, revision?: string) => void
+  updated: (item: unknown, revision?: string) => void
+  patched: (item: unknown, revision?: string) => void
+  removed: (item: unknown, revision?: string) => void
 }
 
 /** A transport event before Figbird decides whether its payload is a complete entity. */
@@ -107,6 +109,14 @@ export interface Adapter<
   TMeta extends Record<string, unknown> = Record<string, unknown>,
   TQuery = Record<string, unknown>,
 > {
+  /** Optional commit ordering for an authenticated service scope. */
+  revisions?:
+    | {
+        enabled(serviceName: string): boolean
+        behind(serviceName: string, revision: string): boolean
+        needsRead(serviceName: string, item: unknown): boolean
+      }
+    | undefined
   // Required core methods
   get(
     serviceName: string,

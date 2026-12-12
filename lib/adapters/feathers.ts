@@ -15,6 +15,8 @@ import type {
 import { matcher, type PrepareQueryOptions, type Query } from './matcher.js'
 import type { Schema, ServiceDefinitionByPath, ServicePaths } from '../core/schema.js'
 
+import { FeathersRevisions, includePage, withRevision } from './revisions.js'
+
 // Helper types for field extraction
 type IdExtractor = (item: unknown) => string | number | undefined
 type IdFieldType = string | IdExtractor
@@ -466,6 +468,8 @@ export type ConnectionEventsSubscriber = (
 ) => () => void
 
 export interface FeathersAdapterOptions {
+  /** Experimental. Request commit revisions and reconcile uncovered events on these services. */
+  revisions?: boolean | ((serviceName: string) => boolean)
   idField?: IdFieldType
   /**
    * The field a function `idField` reads, which figbird can't see into. Naming it
@@ -539,6 +543,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   feathers: FeathersClient
   #idField: IdFieldType
   #idFieldNames: ReadonlySet<string>
+  readonly revisions?: FeathersRevisions
   #batchGets: (serviceName: string) => boolean
   readonly #getBatches = new Map<string, Map<string | number, PendingGet>>()
   #updatedAtField: UpdatedAtFieldType
@@ -600,9 +605,11 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       isInvalidationEvent,
       connectionEvents,
       batchGets = false,
+      revisions,
     }: FeathersAdapterOptions = {},
   ) {
     this.feathers = feathers as unknown as FeathersClient
+    if (revisions) this.revisions = new FeathersRevisions(revisions)
     this.#idField = idField
     const namedIdField = typeof idField === 'string' ? idField : idFieldName
     this.#idFieldNames = new Set(
@@ -654,6 +661,9 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (typeof service.get !== 'function') {
       throw new Error(`Method get not found on service ${serviceName}`)
     }
+    // A get needs its own evidence. Batched ids do not carry page coverage.
+    if (this.revisions?.enabled(serviceName))
+      return this.revisions.read(serviceName, await service.get(resourceId, withRevision(params)))
     const res = await (this.findByIds && isPlainGet(params) && this.#batchGets(serviceName)
       ? this.#batchedGet(serviceName, service, resourceId)
       : service.get(resourceId, params as FeathersParams))
@@ -729,12 +739,15 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (typeof service.find !== 'function') {
       throw new Error(`Method find not found on service ${serviceName}`)
     }
-    const res = await service.find(params as FeathersParams)
+    const { data: res, ...stamp } = this.revisions?.enabled(serviceName)
+      ? this.revisions.read(serviceName, await service.find(withRevision(params)))
+      : { data: await service.find(params as FeathersParams) }
     const requested = (params?.query as Record<string, unknown> | undefined)?.$limit
-    return this.#normalizeFind(
+    const normalized = this.#normalizeFind(
       res as FeathersFindResult,
       typeof requested === 'number' ? requested : undefined,
     )
+    return { ...normalized, ...stamp }
   }
 
   /**
@@ -795,9 +808,10 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (typeof service.find !== 'function') {
       throw new Error(`Method find not found on service ${serviceName}`)
     }
-    const raw = await service.find(
-      this.#mergeQueryParams(params, pagination.query(page)) as FeathersParams,
-    )
+    const input = this.#mergeQueryParams(params, pagination.query(page))
+    const { data: raw, ...stamp } = this.revisions?.enabled(serviceName)
+      ? this.revisions.read(serviceName, await service.find(withRevision(input)))
+      : { data: await service.find(input as FeathersParams) }
     const normalized = this.#normalizeFind(raw as FeathersFindResult)
     const pageInfo = pagination.pageInfo(raw)
     if (typeof pageInfo.hasMore !== 'boolean') {
@@ -811,6 +825,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     }
     return {
       ...normalized,
+      ...stamp,
       pageInfo,
       meta:
         pageInfo.total === undefined
@@ -864,11 +879,10 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     let $skip = 0
 
     while (true) {
-      const { data, meta } = await this.#_find(
-        serviceName,
-        this.#mergeQueryParams(baseParams, { $skip }),
-      )
+      const page = await this.#_find(serviceName, this.#mergeQueryParams(baseParams, { $skip }))
 
+      includePage(serviceName, result, page, $skip === 0)
+      const { data, meta } = page
       result.meta = { ...result.meta, ...meta }
       let progressed = false
       for (const item of data) {
@@ -936,6 +950,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
         ...(after !== undefined ? { after } : {}),
         includeTotal: false,
       })
+      includePage(serviceName, result, page, after === undefined)
       for (const item of page.data) {
         const id = this.getId(item)
         if (id !== undefined) {
@@ -960,6 +975,16 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   mutate(serviceName: string, method: string, args: unknown[]): Promise<unknown> {
+    if (
+      this.revisions?.enabled(serviceName) &&
+      ['create', 'patch', 'update', 'remove'].includes(method)
+    ) {
+      const index = method === 'patch' || method === 'update' ? 2 : 1
+      const input = args.slice()
+      input[index] = withRevision(input[index])
+      const revisions = this.revisions
+      return this.call(serviceName, method, input).then(raw => revisions.write(serviceName, raw))
+    }
     return this.call(serviceName, method, args)
   }
 
@@ -975,6 +1000,18 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   subscribe(serviceName: string, handlers: EventHandlers): () => void {
     const service = this.#service(serviceName)
 
+    const revisions = this.revisions
+    if (revisions?.enabled(serviceName)) {
+      const wrap =
+        (fn: EventHandlers['created']) => (item: unknown, _seq?: unknown, stamp?: unknown) =>
+          fn(item, revisions.observe(serviceName, stamp))
+      handlers = {
+        created: wrap(handlers.created),
+        patched: wrap(handlers.patched),
+        updated: wrap(handlers.updated),
+        removed: wrap(handlers.removed),
+      }
+    }
     service.on('created', handlers.created)
     service.on('updated', handlers.updated)
     service.on('patched', handlers.patched)

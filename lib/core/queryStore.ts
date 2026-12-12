@@ -123,6 +123,7 @@ interface QueryExecution<TMeta> extends FetchExecution {
   /** Listeners that may stop holding an unbounded retry chain; see `holdsRetry`. */
   readonly retryHolds: Map<(state: QueryState<unknown, TMeta>) => void, () => boolean>
   fetchedRevision: number
+  coveredThrough?: bigint
   checkingMembership?: boolean
   overlappingReads?: OverlappingReads
 }
@@ -1034,6 +1035,9 @@ export class QueryStore<
     }
     const visibleChanges = this.#applyEntityEvents(service, serviceName, plan.entityEvents)
     commitQuery(service, plan.query, 'fetch')
+    if (source === 'server' && result.revision !== undefined)
+      execution.coveredThrough = BigInt(result.revision)
+    else delete execution.coveredThrough
     execution.fetchedRevision = ++this.#fetchRevision
     // Replay changes that arrived while the request was in flight.
     if (plan.replayEvents.length > 0) {
@@ -1121,7 +1125,13 @@ export class QueryStore<
       commitQuery(service, {
         ...query,
         state:
-          query.state.status === 'success'
+          query.state.status === 'success' &&
+          !(
+            query.desc.method === 'get' &&
+            this.#adapter.revisions?.enabled(query.desc.serviceName) &&
+            'code' in error &&
+            (error.code === 404 || error.code === 403)
+          )
             ? { ...query.state, isFetching: false, error }
             : {
                 status: 'error',
@@ -1177,8 +1187,18 @@ export class QueryStore<
     if (this.#disposed || this.#realtime.has(serviceName)) return
     if (!this.#adapter.subscribe) return // Real-time not supported by this adapter
 
-    const on = (type: Event['type']) => (item: unknown) =>
-      this.#ingest(serviceName, { type, item }, 'realtime')
+    const on = (type: Event['type']) => (item: unknown, revision?: string) =>
+      this.#ingest(
+        serviceName,
+        {
+          type,
+          item,
+          ...(revision !== undefined && this.#adapter.revisions?.enabled(serviceName)
+            ? { revision }
+            : {}),
+        },
+        'realtime',
+      )
     const unsubscribe = this.#adapter.subscribe(serviceName, {
       created: on('created'),
       updated: on('updated'),
@@ -1223,15 +1243,21 @@ export class QueryStore<
       const cause =
         source === 'realtime' ? this.#emitRealtime(serviceName, type, item) : mutationCause
       const trace = cause ? { cause } : {}
-      if (source === 'realtime' && type !== 'removed') {
+      const verify =
+        source === 'realtime'
+          ? this.#adapter.revisions?.enabled(serviceName)
+          : this.#adapter.revisions?.needsRead(serviceName, item)
+      if (verify || (source === 'realtime' && type !== 'removed')) {
         const id = this.#getIdWarn(serviceName, item)
         if (
           id !== undefined &&
-          (isIdOnlyPayload(item) ||
+          (verify ||
+            isIdOnlyPayload(item) ||
             this.#adapter.isInvalidationEvent?.({ serviceName, type, item }) === true)
         ) {
           this.#eventsFor(serviceName).invalidations.push({
             mode: 'invalidation',
+            ...(event.revision !== undefined ? { revision: event.revision } : {}),
             serviceName,
             itemId: entityKey(id),
             ...trace,
@@ -1469,6 +1495,13 @@ export class QueryStore<
     for (const query of service.queries.values()) {
       if (query.config.skip || queryPolicy(query.maintenance).responseMode === 'snapshot') continue
       for (const event of invalidations) {
+        const covered = this.#executions.get(query.queryId)?.coveredThrough
+        if (
+          covered !== undefined &&
+          event.revision !== undefined &&
+          covered >= BigInt(event.revision)
+        )
+          continue
         if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== event.itemId)
           continue
         this.#planRefresh(requests, query.queryId, event.cause)
@@ -1515,6 +1548,7 @@ export class QueryStore<
     const query = this.#getQuery(queryId)
     if (!query || query.desc.method !== 'get') return undefined
     const serviceName = query.desc.serviceName
+    if (this.#adapter.revisions?.enabled(serviceName)) return undefined
     const plan = planGetRefresh(
       query,
       this.#localReadContext,

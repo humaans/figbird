@@ -30,7 +30,10 @@ import {
   type ProcessedServerEvent,
 } from './queryTypes.js'
 
-type MutationAdapter = Pick<Adapter, 'mutate' | 'transaction' | 'getId' | 'isItemStale'>
+type MutationAdapter = Pick<
+  Adapter,
+  'mutate' | 'transaction' | 'getId' | 'isItemStale' | 'revisions'
+>
 
 /** Cache effects are applied by the store at its atomic event boundary. */
 export interface MutationCache {
@@ -140,6 +143,7 @@ export class MutationExecutor {
       cache.replica,
       item => this.#peekId(item),
       (current, next) => this.#adapter.isItemStale(current, next),
+      (name, item) => this.#adapter.revisions?.needsRead(name, item) ?? false,
     )
   }
 
@@ -852,6 +856,12 @@ export class MutationExecutor {
     lanes.add(lane)
 
     this.#cache.settle(settlement, cause)
+    if (outcome.ok && this.#adapter.revisions?.needsRead(lane.serviceName, outcome.item))
+      this.#cache.ingest(
+        lane.serviceName,
+        { type: MUTATION_EVENT_TYPE[entry.desc.method], item: outcome.item },
+        cause,
+      )
 
     this.#cancelSettledDependants(lane, entry, outcome, settlement.cancelled, lanes)
     if (!outcome.ok) this.#abortReferencingWrites(lane, entry, lanes)

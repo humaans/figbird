@@ -12,16 +12,47 @@ import {
 } from './replicationModel.js'
 
 const schema = createSchema({ services: { items: service<{ item: RecordValue }>() } })
-function setup() {
+type Protocol = 'ordinary' | 'legacy' | 'stamped'
+function setup(protocol: Protocol) {
   const model = new ReferenceScreen()
   const data = Object.fromEntries(model.server.map(r => [r.id, { ...r }]))
   const io = new EventEmitter()
   const f = Object.assign(mockFeathers({ items: { data } }, { queryAwareFind: true }), { io })
   const items = f.service('items')
   const clock = new TestClock()
-  const client = new Figbird({ schema, adapter: new FeathersAdapter(f), clock, reconnectJitter: 0 })
+  let revision = 0
+  const events = new EventEmitter()
+  const commit = (edit: Parameters<typeof model.commit>[0]) => {
+    revision++
+    model.commit(edit)
+  }
+  function emit(event: string, item: unknown, at = revision) {
+    if (protocol === 'ordinary') items.emit(event, item)
+    else events.emit(event, item, 100, protocol === 'stamped' ? String(at) : undefined)
+  }
+  // Capture the cut at dispatch. Responses can be released in either order.
+  async function answer(result: Promise<unknown>, at = revision) {
+    return protocol === 'stamped'
+      ? { __figbird: { revision: String(at) }, result: await result }
+      : result
+  }
+  const transport = Object.assign(events, {
+    find: (params: { query?: Record<string, unknown> }) => {
+      const query = { ...params.query }
+      delete query.__meta
+      return answer(items.find({ query }))
+    },
+    get: (id: number) => answer(items.get(id)),
+    remove: (id: number) => answer(items.remove(id), 1),
+    patch: (id: number, patch: Partial<RecordValue>) => answer(items.patch(id, patch)),
+  })
+  const adapter =
+    protocol === 'ordinary'
+      ? new FeathersAdapter(f)
+      : new FeathersAdapter({ io, service: () => transport }, { revisions: true })
+  const client = new Figbird({ schema, adapter, clock, reconnectJitter: 0, retryDelay: 0 })
   const q = client.q.items.where({ active: true })
-  return { model, client, clock, items, q, io }
+  return { model, client, clock, items, q, io, commit, emit }
 }
 function snap(ref: {
   getSnapshot(): { data?: readonly RecordValue[] | null; isFetching: boolean; error: Error | null }
@@ -34,7 +65,7 @@ function snap(ref: {
 
 /** Each case runs a fresh public client. Collect failures by family so that a single
  * counterexample doesn't prevent the remaining schedules from being explored. */
-export async function compareScreens() {
+export async function compareScreens(protocol: Protocol = 'ordinary') {
   const failures: Record<string, { count: number; first: unknown }> = {}
   let cases = 0
   function compare(name: string, history: unknown, actual: unknown, expected: unknown) {
@@ -50,7 +81,7 @@ export async function compareScreens() {
     for (const change of ['none', 'add', 'remove', 'promote'])
       for (const notify of [true, false])
         for (const order of interleave<Step>(['left'], ['right'], notify ? ['event'] : [])) {
-          const { client, clock, q, items, model } = setup()
+          const { client, clock, q, items, model, commit, emit } = setup(protocol)
           const gates = [deferred<void>(), deferred<void>()]
           const find = items.find.bind(items)
           let calls = 0
@@ -65,24 +96,24 @@ export async function compareScreens() {
           await clock.advance(300)
           if (change === 'add') {
             items.data[5] = { ...row(5) }
-            model.commit({ id: 5, patch: {} })
+            commit({ id: 5, patch: {} })
           }
           if (change === 'remove') {
             delete items.data[2]
-            model.commit({ id: 2, patch: null })
+            commit({ id: 2, patch: null })
           }
           if (change === 'promote') {
             const patch = { rank: -1, updatedAt: 2 }
             items.data[4] = { ...row(4, patch) }
-            model.commit({ id: 4, patch })
+            commit({ id: 4, patch })
           }
           refs[1]!.subscribe(() => {})
           await clock.advance(300)
           for (const step of order) {
             if (step === 'event') {
-              if (change === 'add') items.emit('created', items.data[5])
-              if (change === 'remove') items.emit('removed', row(2))
-              if (change === 'promote') items.emit('patched', items.data[4])
+              if (change === 'add') emit('created', items.data[5])
+              if (change === 'remove') emit('removed', row(2))
+              if (change === 'promote') emit('patched', items.data[4])
             } else gates[step === 'left' ? 0 : 1]!.resolve()
             await clock.advance(300)
           }
@@ -98,21 +129,21 @@ export async function compareScreens() {
   for (const limit of [Infinity, 10, 4, 2, 0])
     for (const refresh of ['refetch', 'service', 'reconnect'])
       for (const late of [false, true]) {
-        const { client, clock, q, items, io, model } = setup()
+        const { client, clock, q, items, io, model, commit, emit } = setup(protocol)
         const sorted = q.orderBy('rank')
         const list = client.query(limit === Infinity ? sorted.all() : sorted.limit(limit))
         list.subscribe(() => {})
         await clock.advance(300)
         const delayed = row(1, { updatedAt: 2 })
-        if (!late) items.emit('patched', delayed)
+        if (!late) emit('patched', delayed, 0)
         const patch = { active: false, updatedAt: 3 }
         items.data[1] = { ...row(1, patch) }
-        model.commit({ id: 1, patch })
+        commit({ id: 1, patch })
         if (refresh === 'refetch') list.refetch()
         else if (refresh === 'service') client.refetch('items')
         else io.emit('reconnect')
         await clock.advance(300)
-        if (late) items.emit('patched', delayed)
+        if (late) emit('patched', delayed, 0)
         await clock.advance(10000)
         compare('delayed patch', { limit, refresh, late }, snap(list), model.page(0, limit))
         client.dispose()
@@ -123,7 +154,7 @@ export async function compareScreens() {
         for (const order of interleave<Step>(echo ? ['removed', 'created'] : ['created'], [
           'reply',
         ])) {
-          const { client, clock, q, items, model } = setup()
+          const { client, clock, q, items, model, commit, emit } = setup(protocol)
           const list = client.query(q.all())
           list.subscribe(() => {})
           await clock.advance(300)
@@ -136,11 +167,11 @@ export async function compareScreens() {
           await clock.advance(300)
           const replacement = { ...row(1, { rank: 8, updatedAt: 2 }) }
           items.data[1] = replacement
-          model.commit({ id: 1, patch: null })
-          model.commit({ id: 1, patch: replacement })
+          commit({ id: 1, patch: null })
+          commit({ id: 1, patch: replacement })
           for (const step of order) {
-            if (step === 'removed') items.emit('removed', row(1))
-            else if (step === 'created') items.emit('created', replacement)
+            if (step === 'removed') emit('removed', row(1), 1)
+            else if (step === 'created') emit('created', replacement)
             else {
               gate.resolve({ ...row(1) })
               await write
@@ -164,7 +195,7 @@ export async function compareScreens() {
   for (const shape of ['default', 'all', 'short', 'full', 'sorted'])
     for (const ids of [[1], [1, 2], [2, 1], [2, 4], [4, 2]])
       for (const order of interleave(...ids.map(id => [id]))) {
-        const { client, clock, q, items, model } = setup()
+        const { client, clock, q, items, model } = setup(protocol)
         const list = client.query(
           shape === 'sorted'
             ? q.orderBy('rank').all()

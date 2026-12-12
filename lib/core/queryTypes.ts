@@ -30,6 +30,7 @@ export type EventType = 'created' | 'updated' | 'patched' | 'removed'
  * Internal event representation
  */
 export interface Event {
+  revision?: string
   type: EventType
   item: unknown
 }
@@ -146,6 +147,7 @@ export function isFetchedValue(event: ProcessedCacheEvent): boolean {
 /** A realtime notification that carries identity but no cacheable entity value. */
 export interface RealtimeInvalidation {
   mode: 'invalidation'
+  revision?: string
   serviceName: string
   itemId: EntityKey
   cause?: TraceCause

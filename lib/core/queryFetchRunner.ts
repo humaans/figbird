@@ -1,4 +1,5 @@
 import { replicaOf } from './entityReplica.js'
+import { ChangedDuringRead } from '../adapters/revisions.js'
 import type { Adapter, QueryResponse } from '../adapters/adapter.js'
 import type { Clock } from './clock.js'
 import { normalizeError } from './errors.js'
@@ -270,6 +271,11 @@ export class QueryFetchRunner<
       const syncedAt = local ? undefined : this.#host.syncSeq(trace.serviceName)
       const sentAt = local ? undefined : this.#host.stampRequest(trace.serviceName)
       const answered = await (local?.response ?? this.#fetch(queryId))
+      if (
+        answered.revision !== undefined &&
+        this.#host.adapter.revisions?.behind(trace.serviceName, answered.revision)
+      )
+        throw new ChangedDuringRead(trace.serviceName)
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt
       const current = this.#host.getQuery(queryId)

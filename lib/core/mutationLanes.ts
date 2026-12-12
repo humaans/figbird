@@ -54,13 +54,16 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   readonly #getId: (item: unknown) => ItemId | undefined
   readonly #isItemStale: (current: unknown, next: unknown) => boolean
   readonly #replica: (serviceName: string) => EntityReplica
+  readonly #needsRead: (service: string, item: unknown) => boolean
   readonly #projectedEntries = new WeakSet<TEntry>()
 
   constructor(
     replica: (serviceName: string) => EntityReplica,
     getId: (item: unknown) => ItemId | undefined,
     isItemStale: (current: unknown, next: unknown) => boolean,
+    needsRead: (service: string, item: unknown) => boolean = () => false,
   ) {
+    this.#needsRead = needsRead
     this.#replica = replica
     this.#getId = getId
     this.#isItemStale = isItemStale
@@ -225,7 +228,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // row is already the base, and the older acknowledgement must not replace it.
     const superseded =
       outcome.ok &&
-      ((removedDuring && (entry.desc.method !== 'remove' || previousItem !== null)) ||
+      (this.#needsRead(state.serviceName, outcome.item) ||
+        (removedDuring && (entry.desc.method !== 'remove' || previousItem !== null)) ||
         (previousItem !== null &&
           outcome.item != null &&
           this.#isItemStale(previousItem, outcome.item)))

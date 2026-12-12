@@ -43,3 +43,10 @@ test('live queries converge to the reference screen across every schedule', asyn
   t.is(cases, 204)
   t.deepEqual(failures, {})
 })
+
+for (const protocol of ['stamped', 'legacy'] as const)
+  test(`the same histories converge with ${protocol} answers in revision mode`, async t => {
+    const { cases, failures } = await compareScreens(protocol)
+    t.is(cases, 204)
+    t.deepEqual(failures, {})
+  })
