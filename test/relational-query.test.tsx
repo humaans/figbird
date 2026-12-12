@@ -2799,19 +2799,26 @@ it('realtime: author changes reconcile only the refined comments, even from an e
   const leafFinds = comments.counts.find
   t.deepEqual(ids(), [])
 
-  await users.patch(2, { name: 'Alice' })
+  await users.patch(2, { name: 'Alice', updatedAt: 1 })
   await flushTasks()
   t.deepEqual(ids(), [10])
   t.is(comments.counts.find, leafFinds + 1)
 
-  await users.patch(2, { status: 'inactive' })
+  await users.patch(2, { status: 'inactive', updatedAt: 2 })
   await flushTasks()
   t.is(comments.counts.find, leafFinds + 1)
 
-  await users.patch(2, { name: 'Bob' })
+  await users.patch(2, { name: 'Bob', updatedAt: 3 })
   await flushTasks()
   t.deepEqual(ids(), [])
   t.is(comments.counts.find, leafFinds + 2)
+  // Only comments are loaded. No user query can refresh the author after a tie.
+  await users.patch(2, { name: 'Alice', updatedAt: 3 })
+  await flushTasks()
+  t.deepEqual(ids(), [10])
+  await users.patch(2, { name: 'Bob', updatedAt: 4 })
+  await flushTasks()
+  t.deepEqual(ids(), [])
   t.is(feathers.service('issues').counts.find, rootFinds)
 })
 
