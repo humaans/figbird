@@ -231,6 +231,33 @@ test('a fetched row is confirmed when it lands, and is not current if sent befor
   // An older response landing late with the same value does not take that back.
   fetched({ id: 1, title: 'fresh', count: 1 }, beforeGap)
   t.true(replica.isCurrent('1'))
+
+  // A notification can invalidate just one row during another read.
+  const inFlight = replica.stamp()
+  fetched({ id: 2, title: 'other', count: 1 }, inFlight)
+  replica.applyEvents({
+    serviceName: 'notes',
+    events: [
+      {
+        mode: 'server',
+        source: 'realtime',
+        serviceName: 'notes',
+        type: 'patched',
+        item: { id: 1 },
+      },
+    ],
+    getId,
+    isItemStale,
+    isInvalidation: () => true,
+    processedEvents: [],
+  })
+  t.false(replica.isCurrent('1'))
+  t.true(replica.isCurrent('2'))
+  t.false(replica.confirmedSince('1', inFlight))
+  fetched({ id: 1, title: 'fresh', count: 1 }, inFlight)
+  t.false(replica.isCurrent('1'))
+  fetched({ id: 1, title: 'current', count: 1 }, replica.stamp())
+  t.true(replica.isCurrent('1'))
 })
 
 test('a stale create proves membership without confirming the cached row after a gap', t => {

@@ -2247,7 +2247,7 @@ it('realtime: relation-path filters match root events through cached relations',
 
   const findCountAfterRootEvents = feathers.service('documents').counts.find
 
-  await feathers.service('people').patch(1, { name: 'Ari Renamed' })
+  await feathers.service('people').patch(1, { name: 'Ari Renamed', updatedAt: 1 })
   await flush()
 
   t.is(
@@ -2256,7 +2256,7 @@ it('realtime: relation-path filters match root events through cached relations',
     'unrelated middle-row field changes should not refetch relation-filtered roots',
   )
 
-  await feathers.service('people').patch(1, { orgUnitId: 2 })
+  await feathers.service('people').patch(1, { orgUnitId: 2, updatedAt: 2 })
   await flush()
 
   t.is(
@@ -2834,6 +2834,42 @@ it('realtime: author changes reconcile only the refined comments, even from an e
   users.data[2] = { ...users.data[2], name: 'Alice' }
   figbird.refetch()
   await verifyReturnToBob(6)
+
+  // A previously opened user list holds the author, but no longer refreshes.
+  const list = figbird.query(figbird.q.users.all())
+  const closeList = list.subscribe(() => {})
+  await flushTasks()
+  closeList()
+  t.true(figbird.getState().get('users')!.itemQueryIndex.has('2'))
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  users.emit('patched', { id: 2 })
+  await verifyReturnToBob(7)
+
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  figbird.refetch()
+  await verifyReturnToBob(8)
+})
+
+it('realtime: a new issue cannot be filtered by an invalidated cached assignee', async t => {
+  const { figbird, feathers } = createNestedFilterApp({ issues: {} })
+  const users = feathers.service('users')
+  const issues = feathers.service('issues')
+  const list = figbird.query(figbird.q.users.all())
+  const close = list.subscribe(() => {})
+  await flushTasks()
+  close()
+  const ref = figbird.query(figbird.q.issues.where({ 'assignee.name': 'Alice' }))
+  t.teardown(ref.subscribe(() => {}))
+  await flushTasks()
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  users.emit('patched', { id: 2 })
+  await flushTasks()
+  await issues.create({ id: 10, assigneeId: 2 })
+  await flushTasks()
+  t.deepEqual(
+    ref.getSnapshot().data?.map(row => row.id),
+    [10],
+  )
 })
 
 it('realtime: a self-referential relation filter reconciles when the related row changes', async t => {
