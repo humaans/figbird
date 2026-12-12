@@ -2812,14 +2812,28 @@ it('realtime: author changes reconcile only the refined comments, even from an e
   await flushTasks()
   t.deepEqual(ids(), [])
   t.is(comments.counts.find, leafFinds + 2)
-  // Only comments are loaded. No user query can refresh the author after a tie.
+
+  // Only comments are loaded. When a refresh learns the author is Alice,
+  // the old author value cannot prove that a later patch to Bob changed nothing.
+  const verifyReturnToBob = async (updatedAt: number) => {
+    await flushTasks()
+    t.deepEqual(ids(), [10])
+    await users.patch(2, { name: 'Bob', updatedAt })
+    await flushTasks()
+    t.deepEqual(ids(), [])
+  }
+
   await users.patch(2, { name: 'Alice', updatedAt: 3 })
-  await flushTasks()
-  t.deepEqual(ids(), [10])
-  await users.patch(2, { name: 'Bob', updatedAt: 4 })
-  await flushTasks()
-  t.deepEqual(ids(), [])
+  await verifyReturnToBob(4)
+
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  users.emit('patched', { id: 2 })
+  await verifyReturnToBob(5)
   t.is(feathers.service('issues').counts.find, rootFinds)
+
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  figbird.refetch()
+  await verifyReturnToBob(6)
 })
 
 it('realtime: a self-referential relation filter reconciles when the related row changes', async t => {
