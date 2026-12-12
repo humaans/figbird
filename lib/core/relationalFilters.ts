@@ -181,7 +181,7 @@ export function createRelationalFilterMatcher<TMeta extends Record<string, unkno
   serviceName: string,
   query: unknown,
   compile: (query: unknown) => (item: unknown) => boolean,
-): (item: unknown) => MatchResult {
+): (item: unknown, before?: ProcessedCacheEvent) => MatchResult {
   const match = compile(query)
   const paths = collectRelationalFilterPaths(schema, serviceName, query)
   if (paths.length === 0) return match
@@ -196,9 +196,9 @@ export function createRelationalFilterMatcher<TMeta extends Record<string, unkno
   // Few distinct undecided sets occur, so their bound matchers are compiled once.
   const bounds = new Map<string, { upper: (item: unknown) => boolean; lower: typeof match }>()
 
-  return item => {
+  return (item, before) => {
     const materialized = materializeRelationalFilterItem(
-      { schema, state: getState(), isIdField },
+      { schema, state: getState(), isIdField, before },
       serviceName,
       item,
       paths,
@@ -381,6 +381,8 @@ export function shouldRefetchRelationalFilterQuery(
 
 /** What relation hops are followed through: the schema, the entity cache, and its keys. */
 interface CacheContext<TMeta extends Record<string, unknown>> {
+  /** Read a projected dependency as it was just before this event. */
+  before: ProcessedCacheEvent | undefined
   schema: Schema
   state: Map<string, ServiceState<TMeta>>
   isIdField: (serviceName: string, field: string) => boolean
@@ -460,7 +462,7 @@ function attachRelations<TMeta extends Record<string, unknown>>(
  * follow, an FK missing from the item, or a related row that isn't cached.
  */
 function resolveRelatedItem<TMeta extends Record<string, unknown>>(
-  { schema, state, isIdField }: CacheContext<TMeta>,
+  { schema, state, isIdField, before }: CacheContext<TMeta>,
   relDef: RelationshipDef,
   item: Record<string, unknown>,
 ): unknown {
@@ -477,7 +479,10 @@ function resolveRelatedItem<TMeta extends Record<string, unknown>>(
   // that id field — a direct map hit avoids scanning the whole service. This runs
   // inside the matcher (per item, per relation path), so on a busy service the scan
   // below would make merge decisions O(items × entities).
-  const direct = destState.entities.get(entityKey(sourceValue))
+  const change = before?.serviceName === destService ? before : undefined
+  const key = entityKey(sourceValue)
+  const direct =
+    key === change?.itemId ? (change.previousItem ?? undefined) : destState.entities.get(key)
   // When destField is the id field, the map key is the only place the row can be,
   // and entity keys match a string FK '10' to id 10 the way the server's join does.
   if (isIdField(destService, relDef.destField)) return direct
@@ -486,7 +491,10 @@ function resolveRelatedItem<TMeta extends Record<string, unknown>>(
     return direct
   }
 
-  for (const candidate of destState.entities.values()) {
+  if (change && getFieldValue(change.previousItem, relDef.destField) === sourceValue)
+    return change.previousItem
+  for (const [id, candidate] of destState.entities) {
+    if (id === change?.itemId) continue
     if (getFieldValue(candidate, relDef.destField) === sourceValue) {
       return candidate
     }

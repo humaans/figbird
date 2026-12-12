@@ -9,6 +9,7 @@ import { buildComparator, type ValueComparator } from './sort.js'
 import {
   queryOfParams,
   type MatchResult,
+  type ProcessedCacheEvent,
   type QueryDescriptor,
   type QueryConfig,
 } from './queryTypes.js'
@@ -17,7 +18,7 @@ export type FetchResponseMode = 'entity' | 'projection' | 'snapshot' | 'fetch-ow
 
 export interface QueryMaintenance {
   classification: StoredQueryClass
-  matches: (item: unknown) => MatchResult
+  matches: (item: unknown, before?: ProcessedCacheEvent) => MatchResult
   matchesLocal: (item: unknown) => MatchResult
   compare: ((a: unknown, b: unknown) => number) | undefined
   limit: number | undefined
@@ -87,7 +88,7 @@ export function compileQueryMaintenance({
   defaultSort: Record<string, number> | undefined
   compare: ValueComparator
   localOperators: ReadonlySet<string>
-  matcher: (query: Record<string, unknown> | undefined) => (item: unknown) => MatchResult
+  matcher: (query: Record<string, unknown> | undefined) => QueryMaintenance['matches']
 }): QueryMaintenance {
   const query = queryOfParams(desc.params)
   const explanation = explainQueryNode(query, {

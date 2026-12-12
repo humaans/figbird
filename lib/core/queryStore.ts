@@ -40,10 +40,10 @@ import {
 } from './queryFetchRunner.js'
 import type { ForeignKey } from './schema.js'
 import {
+  applyRelatedChange,
   applyVisibleEventToQuery,
   createServiceState,
   replayFetchedQueryFromEvents,
-  reapplyQueryFromEntities,
   updateQueriesFromEvent,
 } from './windowMaintenance.js'
 import {
@@ -459,9 +459,6 @@ export class QueryStore<
 
     const cause = this.#telemetry.cause('manual')
     const traceId = cause?.traceId
-    const queryEffects = this.#telemetry.active
-      ? new Map<string, 'merged' | 'reconcile'>()
-      : undefined
     const event: ProcessedCacheEvent = {
       mode: 'local',
       ...(cause === undefined ? {} : { cause }),
@@ -471,36 +468,12 @@ export class QueryStore<
       previousItem,
       itemId: key,
     }
-    const touched = this.#transactOverServiceByName(serviceName, (current, touch) => {
-      replicaOf(current).editLocal(key, item)
-      const getId = this.#getIdReader(serviceName)
-      for (const queryId of current.queries.keys()) {
-        const result = reapplyQueryFromEntities({
-          service: current,
-          queryId,
-          touch,
-          getId,
-          itemAdded: meta => this.#adapter.itemAdded(meta),
-          itemRemoved: meta => this.#adapter.itemRemoved(meta),
-        })
-        if (result === 'applied') {
-          queryEffects?.set(queryId, 'merged')
-          continue
-        }
-        if (
-          applyVisibleEventToQuery({
-            service: current,
-            queryId,
-            event,
-            touch,
-            getId,
-            itemRemoved: meta => this.#adapter.itemRemoved(meta),
-          })
-        ) {
-          queryEffects?.set(queryId, 'merged')
-        }
-      }
-    })
+    replicaOf(service).editLocal(key, item)
+    const touched = new Set<string>()
+    updateQueriesFromEvent(
+      this.#eventContext(service, id => touched.add(id)),
+      event,
+    )
     if (touched.size > 0) this.#notify(touched)
     else deliver('global', this.#globalListeners, this.getState())
     // Let relational queries recompute filters and assembled values from the edit.
@@ -516,7 +489,7 @@ export class QueryStore<
       itemId,
       item,
       previousItem,
-      queryEffects: [...(queryEffects ?? [])].map(([queryId, outcome]) => ({ queryId, outcome })),
+      queryEffects: [...touched].map(queryId => ({ queryId, outcome: 'merged' })),
     })
     return { ok: true, ...(traceId === undefined ? {} : { traceId }) }
   }
@@ -694,29 +667,26 @@ export class QueryStore<
     return subscribe(this.#projectionSettlementListeners, fn)
   }
 
-  /** Re-evaluate one cached query after projected relational dependencies changed. */
-  reapplyQuery(queryId: string, mutationLaneKeys: ReadonlySet<string>): void {
-    const serviceName = this.#executions.get(queryId)?.serviceName
-    if (!serviceName) return
-    const service = this.#state.get(serviceName)
+  /** @internal Recheck a root filter against a change to one of its dependencies. */
+  reapplyQuery(queryId: string, event: ProcessedCacheEvent): void {
+    const service = this.#serviceFor(queryId)
     if (!service) return
     const modified = new Set<string>()
-    const result = reapplyQueryFromEntities({
-      service,
+    const result = applyRelatedChange(
+      this.#eventContext(service, id => modified.add(id)),
       queryId,
-      touch: id => modified.add(id),
-      getId: this.#getIdReader(serviceName),
-      itemAdded: meta => this.#adapter.itemAdded(meta),
-      itemRemoved: meta => this.#adapter.itemRemoved(meta),
-    })
+      event,
+    )
     this.#notify(modified)
-    if (result !== 'reconcile') return
-
-    let deferred = false
-    for (const laneKey of mutationLaneKeys) {
-      deferred = this.#mutationExecutor.deferQueryIds(laneKey, [queryId]) || deferred
-    }
-    if (!deferred) this.reconcile(queryId)
+    // DevTools edits stay in memory. An optimistic change waits for its own
+    // write to settle before asking the server about an uncertain result.
+    if (result !== 'reconcile' || event.mode === 'local') return
+    if (
+      event.mode === 'optimistic' &&
+      this.#mutationExecutor.deferQueryIds(event.mutationLaneKey, [queryId])
+    )
+      return
+    this.reconcile(queryId)
   }
 
   /**
@@ -805,19 +775,14 @@ export class QueryStore<
 
   /** Replace/remove a row already visible in one query without changing membership. @internal */
   applyVisibleEvent(queryId: string, event: ProcessedCacheEvent): void {
-    const serviceName = this.#executions.get(queryId)?.serviceName
-    if (!serviceName) return
-    const getId = this.#getIdReader(serviceName)
-    const touched = this.#transactOverServiceByName(serviceName, (service, touch) => {
-      applyVisibleEventToQuery({
-        service,
-        queryId,
-        event,
-        touch,
-        getId,
-        itemRemoved: meta => this.#adapter.itemRemoved(meta),
-      })
-    })
+    const service = this.#serviceFor(queryId)
+    if (!service) return
+    const touched = new Set<string>()
+    applyVisibleEventToQuery(
+      this.#eventContext(service, id => touched.add(id)),
+      queryId,
+      event,
+    )
     this.#notify(touched)
   }
 
@@ -1050,28 +1015,23 @@ export class QueryStore<
     execution.fetchedRevision = ++this.#fetchRevision
     // Replay changes that arrived while the request was in flight.
     if (plan.replayEvents.length > 0) {
-      replayFetchedQueryFromEvents({
-        service,
+      replayFetchedQueryFromEvents(
+        this.#eventContext(service, touch),
         queryId,
         // A pending write was projected before this response rebased it: place its
         // row by the value it has now, on top of what the server just said.
-        events: plan.replayEvents.map(event => {
+        plan.replayEvents.map(event => {
           if (event.mode !== 'optimistic' || event.type === 'removed') return event
           const item = service.entities.get(event.itemId)
           return item === undefined ? event : { ...event, item }
         }),
-        touch,
-        getId,
-        itemAdded: meta => this.#adapter.itemAdded(meta),
-        itemRemoved: meta => this.#adapter.itemRemoved(meta),
-      })
+      )
     }
     if (source === 'server' && syncedAt !== undefined) {
       this.#sync.recordAnswer(serviceName, queryId, syncedAt)
     }
     const eventEffects = this.#updateQueriesForEvents({
       service,
-      serviceName,
       processedEvents: visibleChanges,
       touch,
       excludeQueryId: queryId,
@@ -1285,41 +1245,37 @@ export class QueryStore<
     return processedEvents
   }
 
+  #eventContext(service: ServiceState<TMeta>, touch: (id: string) => void) {
+    return {
+      service,
+      touch,
+      itemAdded: (meta: TMeta) => this.#adapter.itemAdded(meta),
+      itemRemoved: (meta: TMeta) => this.#adapter.itemRemoved(meta),
+    }
+  }
+
   #updateQueriesForEvents({
     service,
-    serviceName,
     processedEvents,
     touch,
     excludeQueryId,
   }: {
     service: ServiceState<TMeta>
-    serviceName: string
     processedEvents: readonly ProcessedCacheEvent[]
     touch: (queryId: string) => void
     excludeQueryId?: string
   }): AppliedEventEffect[] {
     if (processedEvents.length === 0) return []
-    const getId = this.#getIdReader(serviceName)
+    const context = this.#eventContext(service, touch)
     return processedEvents.map(event => {
       const reconcileQueryIds = new Set<string>()
       const queryEffects = this.#telemetry.active
         ? new Map<string, 'merged' | 'reconcile'>()
         : undefined
-      updateQueriesFromEvent(
-        {
-          service,
-          touch,
-          getId,
-          itemAdded: meta => this.#adapter.itemAdded(meta),
-          itemRemoved: meta => this.#adapter.itemRemoved(meta),
-        },
-        event,
-        excludeQueryId,
-        (id, effect) => {
-          if (effect === 'reconcile') reconcileQueryIds.add(id)
-          queryEffects?.set(id, effect)
-        },
-      )
+      updateQueriesFromEvent(context, event, excludeQueryId, (id, effect) => {
+        if (effect === 'reconcile') reconcileQueryIds.add(id)
+        queryEffects?.set(id, effect)
+      })
       return { event, reconcileQueryIds, ...(queryEffects ? { queryEffects } : {}) }
     })
   }
@@ -1427,7 +1383,6 @@ export class QueryStore<
       const events = this.#applyEntityEvents(service, serviceName, incoming)
       const effects = this.#updateQueriesForEvents({
         service,
-        serviceName,
         touch: id => touched.add(id),
         processedEvents: applied.length ? events.concat(applied) : events,
       })
@@ -1669,15 +1624,13 @@ export class QueryStore<
   }
 
   // State management
-  #getQuery(queryId: string): Query<unknown, TMeta, unknown> | undefined {
-    const serviceName = this.#executions.get(queryId)?.serviceName
-    if (serviceName) {
-      const service = this.getState().get(serviceName)
-      if (service) {
-        return service.queries.get(queryId)
-      }
-    }
-    return undefined
+  #serviceFor(queryId: string): ServiceState<TMeta> | undefined {
+    const name = this.#executions.get(queryId)?.serviceName
+    return name ? this.#state.get(name) : undefined
+  }
+
+  #getQuery(queryId: string): Query<unknown, TMeta> | undefined {
+    return this.#serviceFor(queryId)?.queries.get(queryId)
   }
 
   /** Notify listeners of the touched queries synchronously, then global listeners. */
@@ -1728,24 +1681,10 @@ export class QueryStore<
     fn: (service: ServiceState<TMeta>, query?: Query<unknown, TMeta, unknown>) => void,
   ): Set<string> {
     const serviceName = this.#executions.get(queryId)?.serviceName
-    if (!serviceName) return new Set()
-
-    return this.#transactOverServiceByName(serviceName, (service, touch) => {
-      fn(service, service.queries.get(queryId))
-      touch(queryId)
-    })
-  }
-
-  /** See #transactOverService — same contract, keyed by service name. */
-  #transactOverServiceByName(
-    serviceName: string,
-    fn: (service: ServiceState<TMeta>, touch: (queryId: string) => void) => void,
-  ): Set<string> {
-    if (this.#disposed || !serviceName) return new Set()
-
-    const modifiedQueries = new Set<string>()
-    fn(this.#ensureService(serviceName), id => modifiedQueries.add(id))
-    return modifiedQueries
+    if (!serviceName || this.#disposed) return new Set()
+    const service = this.#ensureService(serviceName)
+    fn(service, service.queries.get(queryId))
+    return new Set([queryId])
   }
 
   #vacuum({ queryId }: { queryId: string }): void {
