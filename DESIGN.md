@@ -284,10 +284,13 @@ If a detail read discovers a newer version of a row while a list is loading, the
 list can use the newer value when it still matches and sorts in place. A complete
 list can also sort its rows again. An older event cannot undo a later confirmation.
 
-If a newly discovered row appears to belong inside the returned window, Figbird
-asks the list once to confirm its omission. The server may have applied a hidden
-filter. Only the list can add the row. A detail read by itself cannot prove a
-change outside the window or replace missed realtime notifications.
+A detail or related lookup can reveal a row a pending list omitted. Even a row
+outside the window can shift later pages or affect the total. The list rechecks
+an ambiguous omission. A hidden server filter can keep the row out, so the same
+evidence cannot trigger another request. A new change during the check can.
+Neighboring pages normally discover disjoint rows. They check the sort bounds
+before requesting a refill. This only covers overlapping reads. A silent change
+after the list settles still needs a notification or a refresh.
 
 A list endpoint can lag behind a record the client already held when it sent the
 request. If the older version would contradict the filter or order, Figbird asks
