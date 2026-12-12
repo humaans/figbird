@@ -343,7 +343,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       events.push({
         mode: 'optimistic',
         serviceName,
-        type: visible === undefined ? 'removed' : previousItem === null ? 'created' : 'patched',
+        type: this.#projectionType(lane, previousItem, visible),
         item,
         previousItem,
         previousSource: replica.sourceOf(itemId),
@@ -353,6 +353,18 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       })
     }
     return events
+  }
+
+  /** An update carrying an ID can project an uncached row. Reserve "created"
+   * for an actual create or the return of a previously hidden confirmed row. */
+  #projectionType(lane: MutationLane, previous: unknown, next: unknown): EventType {
+    if (next === undefined) return 'removed'
+    if (previous != null) return 'patched'
+    const { serviceName, id } = lane
+    return this.#replica(serviceName).hasSynced(entityKey(id)) ||
+      this.hasOptimisticCreate(serviceName, id)
+      ? 'created'
+      : 'patched'
   }
 
   #reproject(
@@ -366,7 +378,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const next = replica.project(itemId, state.entries, this.#getId)
     if (next !== undefined) state.lastPresent = next
     if (previous === next) return null
-    const type = next === undefined ? 'removed' : previous === undefined ? 'created' : 'patched'
+    const type = this.#projectionType(state, previous, next)
     const confirmedItem = confirmed ? undefined : replica.getSynced(itemId)
     return {
       mode: 'optimistic',

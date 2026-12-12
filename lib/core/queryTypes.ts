@@ -11,6 +11,16 @@ export function entityKey(id: ItemId): EntityKey {
   return String(id)
 }
 
+/** The adapter already found the ID. A one-field payload has no other evidence. */
+export function isIdOnlyPayload(item: unknown): boolean {
+  return (
+    typeof item === 'object' &&
+    item !== null &&
+    !Array.isArray(item) &&
+    Object.keys(item).length === 1
+  )
+}
+
 /**
  * Event types supported by Figbird
  */
@@ -83,6 +93,9 @@ export type QueuedEvent = CacheEventBase & {
 // the query that made the request. Its tick orders it against other requests.
 export type RowSource = 'stale' | 'live' | { fetchTick: number }
 
+/** Only the rows changed by a transaction, indexed by service and ID. */
+export type PreviousRows = ReadonlyMap<string, ReadonlyMap<EntityKey, unknown>>
+
 /**
  * A realtime event after it has been applied to the entity cache. Carries the
  * previous entity so downstream invalidation logic (e.g. relational filters) can
@@ -100,6 +113,8 @@ interface ProcessedEventBase extends CacheEventBase {
 export type ProcessedProjectionEvent = ProcessedEventBase & {
   mode: 'optimistic'
   mutationLaneKey: string
+  /** Available to relationship filters while the batch is being delivered. */
+  beforeBatch?: PreviousRows
   /** The confirmed copy under this pending change, when the event brought no new one. */
   confirmedItem?: unknown
 }

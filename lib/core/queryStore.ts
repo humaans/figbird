@@ -48,12 +48,14 @@ import {
 } from './windowMaintenance.js'
 import {
   entityKey,
+  isIdOnlyPayload,
   queryOfParams,
   type EntityKey,
   type Event,
   type ItemId,
   type MatchResult,
   type MutationDescriptor,
+  type PreviousRows,
   type ProcessedProjectionEvent,
   type ProcessedCacheEvent,
   type Query,
@@ -82,20 +84,26 @@ export type {
   VisibilitySource,
 }
 
-function isIdOnlyRealtimePayload(item: unknown): boolean {
-  return (
-    typeof item === 'object' &&
-    item !== null &&
-    !Array.isArray(item) &&
-    Object.keys(item).length === 1
-  )
-}
-
 interface ServiceBatch {
   incoming: QueuedEvent[]
   // Lane changes already advanced the replica. Only their query effects remain.
   applied: ProcessedCacheEvent[]
   invalidations: RealtimeInvalidation[]
+}
+
+/** A transaction projects all its writes before any filter runs. Save the
+ * first value of each changed row, even across services and repeated writes. */
+function rowsBeforeBatch(batch: ReadonlyMap<string, ServiceBatch>): PreviousRows | undefined {
+  const before = new Map<string, Map<EntityKey, unknown>>()
+  for (const [serviceName, { applied }] of batch) {
+    for (const event of applied) {
+      if (event.mode !== 'optimistic') continue
+      let rows = before.get(serviceName)
+      if (!rows) before.set(serviceName, (rows = new Map()))
+      if (!rows.has(event.itemId)) rows.set(event.itemId, event.previousItem)
+    }
+  }
+  return before.size ? before : undefined
 }
 
 interface AppliedEventEffect {
@@ -1007,11 +1015,12 @@ export class QueryStore<
       sentAt,
       ...(cause === undefined ? {} : { cause }),
     })
+    if (!plan) return this.#discardFetchedResponse(queryId)
     for (const laneKey of plan.deferredMutationLaneKeys) {
       this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
     }
     const visibleChanges = this.#applyEntityEvents(service, serviceName, plan.entityEvents)
-    commitQuery(service, plan.query)
+    commitQuery(service, plan.query, 'fetch')
     execution.fetchedRevision = ++this.#fetchRevision
     // Replay changes that arrived while the request was in flight.
     if (plan.replayEvents.length > 0) {
@@ -1188,7 +1197,7 @@ export class QueryStore<
         const id = this.#getIdWarn(serviceName, item)
         if (
           id !== undefined &&
-          (isIdOnlyRealtimePayload(item) ||
+          (isIdOnlyPayload(item) ||
             this.#adapter.isInvalidationEvent?.({ serviceName, type, item }) === true)
         ) {
           this.#eventsFor(serviceName).invalidations.push({
@@ -1289,6 +1298,7 @@ export class QueryStore<
     serviceName: string,
     effects: readonly AppliedEventEffect[],
     requests: RefreshPlan,
+    beforeBatch?: PreviousRows,
   ): void {
     const hasServerChange = effects.some(
       ({ event }) => event.mode === 'server' && event.source !== 'fetch',
@@ -1310,7 +1320,11 @@ export class QueryStore<
       const projectionSettled =
         event.mode === 'optimistic' &&
         !this.#mutationExecutor.deferProjection(event.mutationLaneKey, event)
-      deliver('processed-event', this.#processedEventListeners, event)
+      deliver(
+        'processed-event',
+        this.#processedEventListeners,
+        event.mode === 'optimistic' && beforeBatch ? { ...event, beforeBatch } : event,
+      )
       if (projectionSettled)
         deliver('projection-settlement', this.#projectionSettlementListeners, event)
 
@@ -1392,8 +1406,9 @@ export class QueryStore<
 
     // An invalidation and a changed row can both require the same page.
     const requests: RefreshPlan = new Map()
+    const beforeBatch = this.#processedEventListeners.size ? rowsBeforeBatch(batch) : undefined
     for (const { serviceName, effects, invalidations } of changes) {
-      this.#publishEffects(serviceName, effects, requests)
+      this.#publishEffects(serviceName, effects, requests, beforeBatch)
       this.#planInvalidations(serviceName, invalidations, requests)
     }
     this.#requestAll(requests)
