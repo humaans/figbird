@@ -127,19 +127,6 @@ export function inspectQueryMaintenance<TMeta>(query: Query<unknown, TMeta, unkn
   return { classification, classificationReasons, realtimeStrategy }
 }
 
-export function groupEventsByService<TEvent extends { serviceName: string }>(
-  events: readonly TEvent[],
-): Record<string, TEvent[]> {
-  const eventsByService: Record<string, TEvent[]> = {}
-  for (const event of events) {
-    if (!eventsByService[event.serviceName]) {
-      eventsByService[event.serviceName] = []
-    }
-    eventsByService[event.serviceName]!.push(event)
-  }
-  return eventsByService
-}
-
 /**
  * Whether a pending write is adding a row to a list on no new evidence: the confirmed
  * copy under the write already matches, and the list did not hold the row. Either the

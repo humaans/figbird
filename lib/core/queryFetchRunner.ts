@@ -100,7 +100,6 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   getService(serviceName: string): ServiceState<TMeta> | undefined
   /** Someone still uses the query; an `unbounded` (`retry: Infinity`) chain asks for one still in use. */
   hasRetryOwner(queryId: string, unbounded: boolean): boolean
-  causeContext(kind: TraceCause['kind']): { causes?: TraceCause[] }
   readLocal(query: Query<unknown, TMeta, unknown>): LocalAnswer<TMeta> | null
   /** The service's sync count now: a server answer requested now is current as of it. */
   syncSeq(serviceName: string): number
@@ -160,16 +159,6 @@ export class QueryFetchRunner<
     } else {
       void this.#queue(queryId, context)
     }
-  }
-
-  takeFollowupContext(queryId: string): FetchContext {
-    const execution = this.#host.getExecution(queryId)
-    const context = execution?.followup ?? {
-      reason: 'follow-up' as const,
-      ...this.#host.causeContext('fetch-rebase'),
-    }
-    if (execution) delete execution.followup
-    return context
   }
 
   async #queue(queryId: string, context: FetchContext): Promise<void> {

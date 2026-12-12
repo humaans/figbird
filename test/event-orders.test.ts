@@ -5,6 +5,7 @@ import { createSchema, FeathersAdapter, Figbird, service } from '../lib'
 import { TestClock } from './clock'
 import { mockFeathers } from './helpers'
 import { deferred } from './mutation-test-helpers'
+import { orders } from './orders'
 
 type Row = { id: number; active: boolean; rank: number; title: string; updatedAt: number }
 const schema = createSchema({ services: { items: service<{ item: Row }>() } })
@@ -20,17 +21,6 @@ type Step =
   | 'ack'
   | 'reject'
   | 'echo'
-
-// Pick any chain's head. Each legal schedule has exactly one such first step.
-function* orders(...chains: Step[][]): Generator<Step[]> {
-  if (chains.every(chain => !chain.length)) yield []
-  for (const [i, [head, ...tail]] of chains.entries()) {
-    if (!head) continue
-    for (const rest of orders(...chains.map((chain, j) => (i === j ? tail : chain)))) {
-      yield [head, ...rest]
-    }
-  }
-}
 
 // One row can cross both the filter and the page boundary. Immutable replacements
 // let a server read, the socket and a write acknowledgement carry different versions.
