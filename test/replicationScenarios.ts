@@ -12,8 +12,9 @@ import {
 } from './replicationModel.js'
 
 const schema = createSchema({ services: { items: service<{ item: RecordValue }>() } })
-type Protocol = 'ordinary' | 'legacy' | 'stamped'
+type Protocol = 'ordinary' | 'legacy' | 'stamped' | 'successor'
 function setup(protocol: Protocol) {
+  const stamped = protocol === 'stamped' || protocol === 'successor'
   const model = new ReferenceScreen()
   const data = Object.fromEntries(model.server.map(r => [r.id, { ...r }]))
   const io = new EventEmitter()
@@ -26,13 +27,18 @@ function setup(protocol: Protocol) {
   }
   function emit(event: string, item: unknown, at = model.revision) {
     if (protocol === 'ordinary') items.emit(event, item)
-    else events.emit(event, item, 100, protocol === 'stamped' ? String(at) : undefined)
+    else
+      events.emit(
+        event,
+        item,
+        100,
+        stamped ? String(at) : undefined,
+        protocol === 'successor' && event === 'patched' ? 'row' : undefined,
+      )
   }
   // Capture the cut at dispatch. Responses can be released in either order.
   async function answer(result: Promise<unknown>, at = model.revision) {
-    return protocol === 'stamped'
-      ? { __figbird: { revision: String(at) }, result: await result }
-      : result
+    return stamped ? { __figbird: { revision: String(at) }, result: await result } : result
   }
   const transport = Object.assign(events, {
     find: (params: { query?: Record<string, unknown> }) => {

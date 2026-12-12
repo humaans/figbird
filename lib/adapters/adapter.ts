@@ -114,6 +114,7 @@ export interface Adapter<
     | {
         enabled(serviceName: string): boolean
         behind(serviceName: string, revision: string): boolean
+        canMerge?(serviceName: string, item: unknown, revision: string): boolean
         needsRead(serviceName: string, item: unknown): boolean
       }
     | undefined
@@ -177,7 +178,7 @@ export interface Adapter<
    * entity without containing its complete value. ID-only create/update/patch
    * payloads are invalidations automatically and do not need to be classified here.
    */
-  isInvalidationEvent?(event: RealtimeEventContext): boolean
+  isInvalidationEvent?(event: RealtimeEventContext, current?: unknown): boolean
 
   // Optional reconnect support. Adapters should call the handler when the transport
   // reconnects after a period where realtime events may have been missed.

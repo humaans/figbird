@@ -213,3 +213,78 @@ test('an unstamped delete reply without a body still rechecks the affected list'
   t.deepEqual(list.getSnapshot().data, [])
   client.dispose()
 })
+
+test('only certified consecutive full patches reuse ordinary window maintenance', async t => {
+  const { items, settle, client, list, db, calls } = setup()
+  await settle()
+  db.value = row('third')
+  db.revision = '3'
+  items.emit('patched', row('second'), 4, '2', 'row')
+  items.emit('patched', row('third'), 5, '3', 'row')
+  await settle()
+  t.is(list.getSnapshot().data?.[0]?.title, 'third')
+  t.is(calls.length, 1)
+  db.revision = '5'
+  db.value = row('fifth')
+  items.emit('patched', row('gap'), 6, '5', 'row')
+  await settle()
+  t.is(calls.length, 2)
+  t.is(list.getSnapshot().data?.[0]?.title, 'fifth')
+  items.emit('patched', row('late'), 7, '4', 'row')
+  await settle()
+  t.is(calls.length, 2)
+  t.is(list.getSnapshot().data?.[0]?.title, 'fifth')
+  db.revision = '6'
+  db.value = row('sixth')
+  items.emit('patched', { id: 1 }, 8, '6', 'row')
+  await settle()
+  t.is(calls.length, 3)
+  t.is(list.getSnapshot().data?.[0]?.title, 'sixth')
+  client.dispose()
+})
+
+test('a later answer fences off patches waiting in the event batch', async t => {
+  const { items, settle, client, list, db } = setup()
+  await settle()
+  const seen: string[] = []
+  list.subscribe(() => seen.push(list.getSnapshot().data?.[0]?.title ?? ''))
+  db.value = row('current')
+  db.revision = '3'
+  const reply = deferred<unknown>()
+  const find = items.find
+  items.find = () => reply.promise
+  list.refetch()
+  await settle()
+  items.emit('patched', row('behind'), 2, '2', 'row')
+  items.find = find
+  reply.resolve(stamp('3', [row('current')]))
+  await settle()
+  t.false(seen.includes('behind'))
+  t.is(list.getSnapshot().data?.[0]?.title, 'current')
+  client.dispose()
+})
+
+test('batched gets carry the supplying read revision, with a real stamped get for a missing id', async t => {
+  const calls: string[] = []
+  const service = Object.assign(new EventEmitter(), {
+    async find() {
+      calls.push('find')
+      return stamp('7', { data: [row('batched')], limit: 2, skip: 0, total: 1 })
+    },
+    async get(id: number, params: unknown) {
+      calls.push('get')
+      t.like(params, { query: { __meta: { figbirdRevisions: 1 } } })
+      return stamp('8', { id, title: 'single' })
+    },
+  })
+  const adapter = new FeathersAdapter(
+    { service: () => service },
+    { revisions: true, batchGets: true },
+  )
+  const result = await Promise.all([adapter.get('items', 1), adapter.get('items', 2)])
+  t.deepEqual(result, [
+    { data: row('batched'), revision: '7' },
+    { data: { id: 2, title: 'single' }, revision: '8' },
+  ])
+  t.deepEqual(calls, ['find', 'get'])
+})

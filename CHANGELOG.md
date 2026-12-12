@@ -2,6 +2,7 @@
 
 ## 0.26.0
 
+- Conflicting realtime updates with the same timestamp now trigger a refresh.
 - Opt into experimental commit revisions on compatible Feathers services to skip notifications a read already covers.
 
 - Parallel pages and delayed changes no longer leave lists with stale rows or totals.

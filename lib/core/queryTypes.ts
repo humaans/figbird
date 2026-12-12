@@ -84,6 +84,7 @@ export type OptimisticOverlayEntry = { kind: 'upsert'; item: unknown } | { kind:
 
 /** Internal entity changes waiting at the store's atomic event boundary. */
 export type QueuedEvent = CacheEventBase & {
+  revision?: string
   mode: 'server'
   source: 'realtime' | 'mutation' | 'fetch'
   /** For a fetched row, the replica's stamp of the request that returned it. */

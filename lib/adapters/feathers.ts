@@ -15,6 +15,7 @@ import type {
 import { matcher, type PrepareQueryOptions, type Query } from './matcher.js'
 import type { Schema, ServiceDefinitionByPath, ServicePaths } from '../core/schema.js'
 
+import { sameValue } from '../core/valueEquality.js'
 import { FeathersRevisions, includePage, withRevision } from './revisions.js'
 
 // Helper types for field extraction
@@ -189,10 +190,10 @@ export function cursorPagination({
 
 const OFFSET_PAGINATION: FeathersOffsetPagination = { kind: 'offset' }
 
+type GetAnswer = QueryResponse<unknown, undefined>
 interface PendingGet {
-  promise: Promise<unknown>
-  resolve(row: unknown): void
-  reject(error: unknown): void
+  promise: Promise<GetAnswer>
+  resolve(row: GetAnswer | Promise<GetAnswer>): void
 }
 
 /** A get with no query and no other params: the only kind a find by ids can stand in for. */
@@ -468,7 +469,7 @@ export type ConnectionEventsSubscriber = (
 ) => () => void
 
 export interface FeathersAdapterOptions {
-  /** Experimental. Request commit revisions and reconcile uncovered events on these services. */
+  /** Experimental. Request commit revisions on compatible services. */
   revisions?: boolean | ((serviceName: string) => boolean)
   idField?: IdFieldType
   /**
@@ -635,8 +636,23 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     }
   }
 
-  isInvalidationEvent(event: RealtimeEventContext): boolean {
-    return this.#isInvalidationEvent?.(event) ?? false
+  isInvalidationEvent(event: RealtimeEventContext, current?: unknown): boolean {
+    if (this.#isInvalidationEvent?.(event)) return true
+    // Identical echoes can be merged. A timestamp tie between different values
+    // gives no ordering, even for two patches delivered in the same batch.
+    if (
+      !current ||
+      !event.item ||
+      (event.type !== 'patched' && event.type !== 'updated') ||
+      this.revisions?.enabled(event.serviceName)
+    )
+      return false
+    const before = toEpochMs(this.#getUpdatedAt(current))
+    return (
+      before !== null &&
+      before === toEpochMs(this.#getUpdatedAt(event.item)) &&
+      !sameValue(current, event.item)
+    )
   }
 
   #paginationFor(serviceName: string): FeathersPagination | undefined {
@@ -661,14 +677,20 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (typeof service.get !== 'function') {
       throw new Error(`Method get not found on service ${serviceName}`)
     }
-    // A get needs its own evidence. Batched ids do not carry page coverage.
+    if (this.findByIds && isPlainGet(params) && this.#batchGets(serviceName))
+      return this.#batchedGet(serviceName, service, resourceId)
+    return this.#readGet(serviceName, service, resourceId, params)
+  }
+
+  async #readGet(
+    serviceName: string,
+    service: FeathersService,
+    resourceId: string | number,
+    params?: FeathersParams<TQuery>,
+  ): Promise<GetAnswer> {
     if (this.revisions?.enabled(serviceName))
       return this.revisions.read(serviceName, await service.get(resourceId, withRevision(params)))
-    const res = await (this.findByIds && isPlainGet(params) && this.#batchGets(serviceName)
-      ? this.#batchedGet(serviceName, service, resourceId)
-      : service.get(resourceId, params as FeathersParams))
-    // Feathers does not provide useful meta for get; return only the item
-    return { data: res }
+    return { data: await service.get(resourceId, params as FeathersParams) }
   }
 
   /**
@@ -680,7 +702,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     serviceName: string,
     service: FeathersService,
     resourceId: string | number,
-  ): Promise<unknown> {
+  ): Promise<GetAnswer> {
     let batch = this.#getBatches.get(serviceName)
     if (!batch) {
       const opened = new Map<string | number, PendingGet>()
@@ -692,13 +714,11 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     }
     let waiting = batch.get(resourceId)
     if (!waiting) {
-      let resolve!: (row: unknown) => void
-      let reject!: (error: unknown) => void
-      const promise = new Promise<unknown>((res, rej) => {
+      let resolve!: PendingGet['resolve']
+      const promise = new Promise<GetAnswer>(res => {
         resolve = res
-        reject = rej
       })
-      batch.set(resourceId, (waiting = { promise, resolve, reject }))
+      batch.set(resourceId, (waiting = { promise, resolve }))
     }
     return waiting.promise
   }
@@ -720,13 +740,12 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       }
     }
     for (const [id, waiting] of batch) {
-      if (found.has(String(id))) waiting.resolve(found.get(String(id)))
+      const data = found.get(String(id))
+      if (data === undefined) waiting.resolve(this.#readGet(serviceName, service, id))
       else {
-        try {
-          waiting.resolve(service.get(id))
-        } catch (error) {
-          waiting.reject(error)
-        }
+        // The supplying find proved this row, including when ids span several chunks.
+        const revision = this.revisions?.rowRevision(data)
+        waiting.resolve(revision === undefined ? { data } : { data, revision })
       }
     }
   }
@@ -1003,11 +1022,12 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     const revisions = this.revisions
     if (revisions?.enabled(serviceName)) {
       const wrap =
-        (fn: EventHandlers['created']) => (item: unknown, _seq?: unknown, stamp?: unknown) =>
-          fn(item, revisions.observe(serviceName, stamp))
+        (fn: EventHandlers['created'], patch = false) =>
+        (item: unknown, _seq?: unknown, stamp?: unknown, kind?: unknown) =>
+          fn(item, revisions.notification(serviceName, item, stamp, patch && kind === 'row'))
       handlers = {
         created: wrap(handlers.created),
-        patched: wrap(handlers.patched),
+        patched: wrap(handlers.patched, true),
         updated: wrap(handlers.updated),
         removed: wrap(handlers.removed),
       }

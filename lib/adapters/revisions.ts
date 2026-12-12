@@ -26,6 +26,9 @@ export function withRevision(params: unknown): FeathersParams {
 export class FeathersRevisions {
   readonly enabled: (name: string) => boolean
   readonly #floor = new Map<string, bigint>()
+  // Only patches following a stamped read can be applied as ordinary rows.
+  // A newer answer replaces this set before any buffered event is committed.
+  readonly #patches = new Map<string, WeakSet<object>>()
   readonly #rows = new WeakMap<object, string>()
   constructor(enabled: boolean | ((name: string) => boolean)) {
     this.enabled = typeof enabled === 'function' ? enabled : () => enabled
@@ -38,13 +41,46 @@ export class FeathersRevisions {
     return revision
   }
 
+  notification(service: string, item: unknown, stamp: unknown, complete: boolean) {
+    const previous = this.#floor.get(service)
+    const revision = this.observe(service, stamp)
+    if (revision === undefined) {
+      this.#patches.delete(service)
+    } else if (previous !== undefined && BigInt(revision) > previous) {
+      const patches = this.#patches.get(service)
+      if (
+        complete &&
+        patches &&
+        BigInt(revision) === previous + 1n &&
+        record(item) &&
+        !Array.isArray(item)
+      ) {
+        this.#remember(item, revision)
+        patches.add(item)
+      } else this.#patches.delete(service)
+    }
+    return revision
+  }
+
+  canMerge(service: string, item: unknown, revision: string): boolean {
+    return (
+      record(item) &&
+      this.#rows.get(item) === revision &&
+      this.#patches.get(service)?.has(item) === true
+    )
+  }
+
   behind(service: string, revision: string): boolean {
     return BigInt(revision) < (this.#floor.get(service) ?? 0n)
   }
 
+  rowRevision(item: unknown): string | undefined {
+    return record(item) ? this.#rows.get(item) : undefined
+  }
+
   needsRead(service: string, item: unknown): boolean {
     if (!this.enabled(service)) return false
-    const revision = record(item) ? this.#rows.get(item) : undefined
+    const revision = this.rowRevision(item)
     return revision === undefined || this.behind(service, revision)
   }
 
@@ -61,10 +97,12 @@ export class FeathersRevisions {
   }
 
   read(service: string, raw: unknown, find = false): { data: unknown; revision?: string } {
+    this.#patches.delete(service)
     if (!record(raw) || !record(raw.__figbird) || !('result' in raw)) return { data: raw }
     const revision = this.observe(service, raw.__figbird.revision)
     if (raw.__figbird.unstable || revision === undefined || this.behind(service, revision))
       throw new ChangedDuringRead(service)
+    this.#patches.set(service, new WeakSet())
     const result = raw.result
     this.#remember(
       find && record(result) && Array.isArray(result.data) ? result.data : result,
@@ -74,6 +112,7 @@ export class FeathersRevisions {
   }
 
   write(service: string, raw: unknown): unknown {
+    this.#patches.delete(service)
     if (!record(raw) || !record(raw.__figbird) || !('result' in raw)) return raw
     const revision = this.observe(service, raw.__figbird.revision)
     if (revision !== undefined) this.#remember(raw.result, revision)

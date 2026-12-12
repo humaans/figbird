@@ -115,11 +115,14 @@ is a separate request that can stop at the server's page limit.
 
 ## Experimental commit revisions
 
-A server that orders writes at commit time can tell Figbird which changes a
-read already includes. Enable this per service with
-`new FeathersAdapter(app, { revisions: name => name === 'issues' })`.
-Each query skips notifications covered by its own answer. Otherwise Figbird
-checks with the server, including when the notification has no revision.
+Ordinary Feathers works with `new FeathersAdapter(app)`. You can use the same queries,
+relationships, realtime updates and optimistic writes without server changes.
+
+On a compatible service, `new FeathersAdapter(app, { revisions: name => name === 'issues' })`
+also lets Figbird reject older replies, detect changes between pages of an `.all()`
+read and skip notifications that a query already covers. A complete patch from
+the next commit can update the screen locally. Other uncovered changes trigger
+a refresh. Enabling this on a service that rejects the metadata can break requests.
 The [wire protocol and limitations](REVISIONS.md) describe what the server must guarantee.
 
 ## Documentation

@@ -1250,36 +1250,14 @@ export class QueryStore<
     for (const item of Array.isArray(event.item) ? event.item : [event.item]) {
       const cause =
         source === 'realtime' ? this.#emitRealtime(serviceName, type, item) : mutationCause
-      const trace = cause ? { cause } : {}
-      const verify =
-        source === 'realtime'
-          ? this.#adapter.revisions?.enabled(serviceName)
-          : this.#adapter.revisions?.needsRead(serviceName, item)
-      if (verify || (source === 'realtime' && type !== 'removed')) {
-        const id = this.#getIdWarn(serviceName, item)
-        if (
-          id !== undefined &&
-          (verify ||
-            isIdOnlyPayload(item) ||
-            this.#adapter.isInvalidationEvent?.({ serviceName, type, item }) === true)
-        ) {
-          this.#eventsFor(serviceName).invalidations.push({
-            mode: 'invalidation',
-            ...(event.revision !== undefined ? { revision: event.revision } : {}),
-            serviceName,
-            itemId: entityKey(id),
-            ...trace,
-          })
-          continue
-        }
-      }
       this.#eventsFor(serviceName).incoming.push({
         mode: 'server',
         source,
         serviceName,
         type,
         item,
-        ...trace,
+        ...(event.revision !== undefined ? { revision: event.revision } : {}),
+        ...(cause ? { cause } : {}),
       })
     }
 
@@ -1292,17 +1270,54 @@ export class QueryStore<
       }, this.#eventBatchInterval)
   }
 
+  // Decide against the last confirmed row, including earlier changes in this batch.
+  #needsRead(event: QueuedEvent, current: unknown): boolean {
+    const { serviceName, type, item, source, revision } = event
+    const proof = this.#adapter.revisions
+    if (source === 'mutation') return proof?.needsRead(serviceName, item) ?? false
+    if (
+      proof?.enabled(serviceName) &&
+      (type !== 'patched' || !revision || !proof.canMerge?.(serviceName, item, revision))
+    )
+      return true
+    if (type === 'removed') return false
+    return (
+      isIdOnlyPayload(item) ||
+      this.#adapter.isInvalidationEvent?.({ serviceName, type, item }, current) === true
+    )
+  }
+
   /** Both fetches and live events advance the same confirmed rows. A pending
    * write can mask the published change, but never the journal's server fact. */
   #applyEntityEvents(
     service: ServiceState<TMeta>,
     serviceName: string,
     events: QueuedEvent[],
+    invalidations?: RealtimeInvalidation[],
   ): ProcessedCacheEvent[] {
     const processedEvents: ProcessedCacheEvent[] = []
     replicaOf(service).applyEvents({
       serviceName,
       events,
+      accept: (event, itemId, current) => {
+        if (!invalidations || !this.#needsRead(event, current)) return true
+        const { revision, cause } = event
+        // A relation can be watching this row without a query to reload it.
+        // Its old value can no longer prove that a subsequent edit changed nothing.
+        if (
+          this.#dependencyOwners.has(serviceName) &&
+          this.#isUnreferenced(service, serviceName, itemId)
+        )
+          replicaOf(service).deleteSynced(itemId)
+        invalidations.push({
+          mode: 'invalidation',
+          serviceName,
+          itemId,
+          ...(revision !== undefined ? { revision } : {}),
+          ...(cause ? { cause } : {}),
+        })
+        return false
+      },
       getId: this.#getIdReader(serviceName),
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       rebase: (confirmed, previous) => {
@@ -1443,7 +1458,7 @@ export class QueryStore<
     const touched = new Set<string>()
     const changes = Array.from(batch, ([serviceName, { incoming, applied, invalidations }]) => {
       const service = this.#ensureService(serviceName)
-      const events = this.#applyEntityEvents(service, serviceName, incoming)
+      const events = this.#applyEntityEvents(service, serviceName, incoming, invalidations)
       // A removal carries the old row's timestamp. Apply it, but verify
       // whether a newer copy belongs to a subsequent lifetime of that ID.
       for (const event of events) {
@@ -1556,7 +1571,6 @@ export class QueryStore<
     const query = this.#getQuery(queryId)
     if (!query || query.desc.method !== 'get') return undefined
     const serviceName = query.desc.serviceName
-    if (this.#adapter.revisions?.enabled(serviceName)) return undefined
     const plan = planGetRefresh(
       query,
       this.#localReadContext,

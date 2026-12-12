@@ -15,7 +15,11 @@ const adapter = new FeathersAdapter(app, {
 Use a fresh adapter and client for each authenticated data scope. Keep this off
 for services whose server cannot provide the guarantees below. Enabling it
 trades more reads on recent changes for protection against late payloads.
-Opted-in gets bypass batching so they can retain their own evidence.
+With `batchGets`, each returned row carries the revision of the find that
+supplied it. A missing row still gets an individual request. An ordinary
+Feathers client keeps all the same query and mutation features without
+negotiating stamps. When different updates share a timestamp, it rechecks
+the row instead of guessing which one won.
 
 ## Wire format
 
@@ -28,6 +32,10 @@ Opted-in gets bypass batching so they can retain their own evidence.
 3. Publish `(item, deliverySequence, "42")` for a change committed at 42.
    Include the entity id. The second argument can be omitted by passing
    `undefined`. Only the third argument is a commit revision.
+   For a single-row `patched` event, an optional fourth argument `'row'`
+   promises that this is the complete, authorized row as of that commit.
+   Send the marker only if it is safe to use the payload as a normal
+   Feathers replacement. Omit it on thin, partial or multi-write events.
 4. A read that crossed a write and has no coherent snapshot can return
    `{"__figbird":{"unstable":true},"result":null}`. Figbird rejects it and
    uses the query's existing retry policy. Every page of one `.all()` walk
@@ -59,7 +67,7 @@ enabling this on a busy service.
 Use stable, non-recycled entity IDs. A service counter orders commits but
 cannot identify the incarnation of a row that a user meant to edit. If a
 backend can recycle IDs, enforce a generation or version precondition on
-writes there. In this mode a notification is only an invalidation. A create
+writes there. Delete and create notifications are invalidations. A create
 notification alone cannot authorize an edit queued behind a successful
 delete. The caller can issue a new edit after the delete settles and the
 replacement is loaded.
@@ -68,12 +76,15 @@ replacement is loaded.
 
 The largest observed revision of a service is a lower bound for subsequent
 reads. It can reject a stale answer or acknowledgement. Only a query's own
-committed answer covers its notifications. Uncovered events use Figbird's
-normal invalidation and reconciliation path, including removals. A 403 or
+committed answer covers its notifications. After a stamped read, consecutive
+complete patches may use the existing window rules. Those rules can still
+require a refill for membership, totals, sorting or projections. A gap or
+an intervening answer prevents buffered patches from overwriting the newer
+state. Other uncovered notifications request reconciliation. A 403 or
 404 on an opted-in detail clears its previous result. Related dependencies
 and cursor chain rebuilds may conservatively ask again.
 
 Run `npm run ava -- test/replication-model.test.ts test/revisions.test.ts`
-to exercise ordinary, stamped and unstamped transports. The model checks
+to exercise ordinary answers, stamped invalidations, complete patches and unstamped fallback. The model checks
 bounded histories. It cannot prove end-to-end delivery or production
 performance.
