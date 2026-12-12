@@ -102,7 +102,7 @@ const BASE = Number(process.env.FUZZ_BASE ?? 1)
 const NO_UNFILTERED = process.env.FUZZ_NO_ROOT === '1'
 
 for (let seed = BASE; seed < BASE + SEEDS; seed++) {
-  test(`reads answered from filtered .all() lists match the server (seed ${seed})`, async t => {
+  test(`overlapping lists, pages and detail reads match the server (seed ${seed})`, async t => {
     const rng = createRng(seed)
     const data: Record<number, Person> = {}
     let nextId = 1

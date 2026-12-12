@@ -185,25 +185,6 @@ interface KeyedMutationQueueEntry<S extends Schema> {
 }
 
 /**
-    Usage:
-
-    const adapter = new FeathersAdapter({ feathers })
-    const figbird = new Figbird({ adapter })
-
-    const q = figbird.queryDesc({ serviceName: 'notes', method: 'find' })
-
-    // Execute query and begin listening for realtime updates
-    const unsub = q.subscribe(state => console.log(state.status, state.data))
-
-    // Get current query state synchronously
-    q.getSnapshot()
-
-    // Stop listening to updates while preserving the query state and data in cache.
-    // The query state can be recovered by creating a new query with the same parameters.
-    // Multiple queries can safely reference the same cached state.
-    unsub()
-*/
-/**
  * Figbird core instance holding the adapter and shared query state.
  * Prefer `createHooks(schema)` in React apps to get strongly-typed hooks.
  */

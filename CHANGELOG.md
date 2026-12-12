@@ -7,6 +7,8 @@
 
 ## 0.25.5
 
+- Resetting an error boundary retries failed parallel reads even when a sibling is still loading.
+- Optimistic changes and DevTools edits no longer add unrelated records to filtered lists.
 - Realtime batches and subscriber-triggered refreshes avoid duplicate page requests.
 - Filtered pages keep accurate totals when a detail refresh and a write beat a realtime update.
 - Unrelated lists no longer delay a `.get(id)` refresh.

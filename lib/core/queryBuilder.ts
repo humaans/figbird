@@ -86,7 +86,7 @@ export type QueryAST = QueryOperation & {
   query: FeathersQuery
   related: Record<string, QueryAST>
   server?: boolean
-  /** Point-in-time result: fetched once, untouched by realtime; refetch() only. */
+  /** Ignore live events for this tree. Reader freshness rules still apply. */
   snapshot?: boolean
 }
 
@@ -305,13 +305,12 @@ export class QueryBuilder<
   }
 
   /**
-   * Freeze this query as a point-in-time result: it fetches once and then ignores
-   * realtime entirely — no merges, no event-triggered refetches — for the root and
-   * every relation under it. `refetch()` is the only way it moves. Snapshot-ness is
-   * part of the query's identity: a frozen and a live read of the same filters do
-   * not share a cache entry.
+   * Ignore live events for this query and its relations. A live read of the
+   * same filters has a separate cache entry. A new reader can revalidate a
+   * stale snapshot, and `refetch()` refreshes it for every reader.
    *
-   * Use for audit/export views, diff screens, or "results as of when you searched".
+   * Use `staleTime: Infinity` to skip age-based refreshes. Historical reads
+   * require a backend that can return a specific version.
    */
   snapshot(
     this: QueryBuilder<S, TService, TItem, TRelated, TCardinality, 'find'>,
@@ -323,16 +322,14 @@ export class QueryBuilder<
   }
 
   /**
-   * Fetch a single entity by primary key — `GET /:service/:id`. The result is the
-   * item with any declared relations attached (typed `T | null`: a cold fetch of a
-   * missing row enters the error state, mirroring `service.get(id)` semantics, while
-   * realtime removal of the row nulls the data). For "the first match of a filter,
-   * if any", use `.where(...).limit(1)` — the find-semantics spelling.
+   * Read one entity by primary key. A plain get can start from a cached
+   * full row and revalidate according to `staleTime`. A cold read calls
+   * `GET /:service/:id`. A missing item there is an error, and a realtime
+   * removal reports `ItemRemovedError`. Narrow the nullable result before use.
+   * For an optional match use `.where(...).limit(1)`.
    *
-   * Only callable on a fresh service builder. `.where()` may be chained after it —
-   * the conditions ride along as `params.query` to the get endpoint — as may
-   * `.related()` and `.server()`. Windowing/ordering (`.orderBy`/`.limit`/`.skip`) and
-   * `.snapshot` are find-only.
+   * Start from the service builder, then add `.where()`, `.related()` or
+   * `.server()` as needed. Filters travel as `params.query` to the get endpoint.
    */
   get(
     this: QueryBuilder<S, TService, TItem, TRelated, TCardinality, 'find'>,
@@ -359,10 +356,8 @@ export class QueryBuilder<
    * `includeTotal: true`) a `total` field. Each call to `loadMore()` appends the
    * next `pageSize` rows to `data`.
    *
-   * Realtime events on the underlying service refetch the loaded pages — local merge
-   * on a paginated/sorted window is unsafe (an inserted row might displace the page
-   * boundary), so the source of truth stays the server. The store's batching window
-   * coalesces bursts of events into a single refetch.
+   * Each page owns its membership. A change that leaves a shown row in place
+   * can merge locally. Figbird asks the server to refill uncertain boundaries.
    *
    * Composable with `.where`, `.orderBy`, and `.related` (chain those *before* calling
    * `.paginate`). Once `.paginate` is applied, additional filtering/ordering builders
@@ -386,14 +381,12 @@ export class QueryBuilder<
   }
 
   /**
-   * Fetch every row matching this query — the exhaustive verb. All pages are
-   * drained, so the server's default page cap never silently truncates the result,
-   * and the query classifies local-exact (realtime events merge into the complete
-   * set instead of triggering refetches).
+   * Drain every page for this filter. When the client can evaluate the filter
+   * and order, it can maintain the complete list locally. Server-only predicates
+   * still require a refetch.
    *
-   * The list is complete for *this exact query* only. A read of some of the same
-   * rows (a narrower filter, a page) is a separate query that fetches on its own;
-   * a `get` of a row the list holds starts from the cached row.
+   * A narrower filter, a page, and a plain find each have their own membership.
+   * A plain `get(id)` can reuse a full row this list loaded.
    *
    * Windowing contradicts "all": `.limit()`/`.skip()` cannot be combined with it
    * (use `.paginate()` for incremental loading). `.orderBy()` is fine — order

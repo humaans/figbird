@@ -1,49 +1,15 @@
 # Figbird Design
 
-Figbird is a client-side projection engine for server-authoritative Feathers queries, with
-relational assembly and realtime-assisted reconciliation.
+Figbird caches server answers for React and Feathers. Each list owns its membership,
+order and metadata. Live queries share full rows by service and id. A write changes
+the visible row by applying pending edits over the latest confirmed value.
 
-It is not intended to be a full local database, a general-purpose query engine, or a full sync
-system like Zero. The goal is narrower: if an application can express a common relational query
-shape in Figbird, Figbird should maintain that projection correctly, use cache where it is safe,
-and ask the server to reconcile when correctness cannot be proven locally.
+**Opening a detail can update a title in a list. It cannot add the issue to that list.**
+To change membership, Figbird needs evidence from the list's own response or a change
+it can evaluate. When that evidence is missing, it asks the server again.
 
-This document is the high-level reference for how the library is designed and why. It also
-describes the integration story with `react-space-router` — the two libraries stay independently
-useful, but they share one story for modern React SPAs:
-
-- `react-space-router` owns navigation intent, route matching, lazy route modules, and route commit
-  policy.
-- Figbird owns query identity, data preparation, relational reads, cache projection, realtime
-  reconciliation, and Suspense-compatible reads.
-- React owns the final reveal via Suspense boundaries and transitions.
-
-The product-level goal is not to expose every loading trade-off. It is to provide one good default:
-acknowledge navigation immediately, keep stable context on screen, and reveal destination content
-from the Figbird cache as soon as the destination's declared data is ready.
-
-## Positioning
-
-Figbird sits between two well-known shapes of client data layer.
-
-- **Sync engines** (Zero, Replicache, Linear's loom) own a local replica. The client decides
-  membership and ordering from the replica; the network is a synchronization protocol, not the
-  source of truth at read time. Reads are synchronous and offline-first.
-- **Request orchestrators** (TanStack Query, React Router 6.4+ loaders, Apollo Client) own a
-  request graph keyed by query inputs. The server is authoritative; the client caches responses
-  and decides when to refetch. Realtime, when present, is a side channel that invalidates entries.
-
-Figbird is a request orchestrator with a sync-engine-style read model overlaid on top. The server
-remains authoritative for any query whose membership, ordering, or values cannot be proven from
-local state. But for the queries the client _can_ prove (local-exact filters, complete relations,
-fixed-key lookups) Figbird treats realtime events as enough to maintain the projection without a
-roundtrip — and it does the relational assembly itself, so screens read one denormalized tree
-rather than five `useFind` calls and a `useMemo` join.
-
-This is the asset Figbird brings that neither a pure sync engine nor a pure request orchestrator
-brings cheaply for our stack: relational reads against a Feathers + Socket.IO backend, with the
-client doing as much projection maintenance as it can prove correct and falling back to the
-server otherwise.
+See [the design principles](PHILOSOPHY.md) for the reasoning and [the issue tracker](demo/README.md)
+for a working example.
 
 ## Architecture Layers
 
@@ -85,20 +51,15 @@ These are explicitly out of scope. They are not bad ideas — they are different
   as explicit services.
 - **A second first-class rendering story.** See "Suspense-Native Reads" — the strategic read
   contract suspends for cold exact keys. The tagged-union mode exists as `{ suspense: false }` on
-  the same hook, but new product-facing APIs should not make `isLoading` branches the normal path.
+  `useQueryResult` for screens that want explicit loading and error states.
 
 ## API Design Principles
 
 Rules that repeatedly decided API questions; new surface should be tested against them.
 
-- **Defaults fail toward the cheap mistake.** A non-optimistic task-add merely feels slow; an
-  optimistic policy-save that fails after the user walked away is silent data loss. Mutations
-  default non-optimistic. The same logic keeps validation optional: forced ceremony teaches
-  passthrough stubs, which look like safety and are not.
-- **Declare intent at the altitude where it is constant.** Optimism is a property of a surface (a
-  task list is always optimistic, a settings modal never is), so it is declared once per
-  `useMutation` hook, overridable per call — not restated on every call and not frozen into the
-  schema.
+- **Write policy belongs to the caller.** `m.issues.patch(...)` projects a change immediately.
+  Use `m.issues.confirmed.patch(...)` when the UI must wait for the server. Both promises
+  settle on the server response.
 - **Two contracts, two names.** `prepare()` (awaitable lease) and `prefetch()` (idempotent
   fire-and-forget) could have been one function with a flag; then one name would mean two
   behaviors. When callers genuinely never want each other's contract, split the verb.
@@ -108,31 +69,28 @@ Rules that repeatedly decided API questions; new surface should be tested agains
 - **Absorb traps, don't export them.** If every consumer must learn the same workaround — deferring
   event delivery off the render path, deduping hover prefetches, delaying Suspense fallbacks — the
   library grows the mechanism and the workaround disappears.
-- **One mental model per concern.** The non-Suspense read is an option on `useQuery`, not a second
-  hook; preparation is an earlier read, not a different kind of read.
+- **Preparation is an earlier read.** The same request works with `figbird.prepare`,
+  `figbird.prefetch`, `useQuery` and `useQueryResult`.
 - **The first consumer is the proof.** The demo app is maintained as evidence: anywhere it needs
   machinery, a cast, or an apologetic comment to use the library, that is an API bug to fix here,
   not a recipe to document.
 
 ## Core Model
 
-Figbird keeps two distinct kinds of cache:
-
-- Entity cache: the latest known object by service and id.
-- Query result cache: the ids and metadata that belong to a specific query result.
-
-Query result membership must be first-class. Relation assembly must use the relevant relation
-query result, not the whole entity cache, otherwise broader cached data can leak into refined
-relations.
+- **Rows.** The entity replica keeps the latest confirmed object and its visible value
+  with pending edits applied. A failed write drops out of that calculation.
+- **Queries.** Each result keeps its own ordered ids and metadata. Snapshots, projections
+  and server-computed results keep their own values. Relations assemble their rows from
+  the corresponding query results.
 
 Every query owns its own server answer. A response updates the values of rows other queries
 already show, but it never adds a row to another query's list, and no list answers another
 query: a find that narrows a loaded list, or asks for a page of it, is its own query and fetches
 from the server.
 
-A query result may still start from the entity cache when it names its rows by id: a get whose
-row some query already loaded, an `.all()` find pinned to ids that are all cached (the shape of
-a `one` relation's leaf), and a get of a row the client has just created optimistically. The
+A query result may still start from the entity cache when it names its rows by id. A plain get whose
+row some query already loaded can do this, including a row the client just created
+optimistically. An `.all()` find pinned to cached ids can too, as in a `one` relation. The
 seed is that query's own result, as fresh as the queries that loaded its rows, and `staleTime`
 decides whether it is revalidated. A find that asks which rows match, such as a `many`
 relation's leaf, is never answered from the cache.
@@ -247,21 +205,8 @@ that the client cannot evaluate, they should be server-authoritative.
 
 ## Filtering By Related Fields
 
-A common screen need is "parents matching a predicate over a related entity." A concrete shape
-from production: open critical issues whose assignee is active and on my team.
-
-Without first-class support, this is three `useQuery`s and a client-side combine:
-
-```ts
-const me = useCurrentUser()
-const teammates = useQuery(q.people.where({ teamId: me.teamId, status: 'active' }))
-const issues = useQuery(q.issues.where({ severity: 'critical', state: 'open' }))
-const teammateIds = new Set(teammates.map(t => t.id))
-const filtered = issues.filter(i => teammateIds.has(i.assigneeId))
-```
-
-Three subscriptions, three `useMemo`s, a client-side filter. Repeated per consumer. Figbird
-should accept relation filters directly in `where`:
+A dotted filter decides which parents match. `.related()` chooses what data to attach.
+For example, the server can return critical issues assigned to active teammates.
 
 ```ts
 useQuery(
@@ -276,75 +221,22 @@ useQuery(
 )
 ```
 
-Equivalent verb form for clarity at deeper nesting:
+The backend must implement the dotted filter. Without the filter, `.related('assignee')`
+alone leaves issues with no assignee in the list.
 
-```ts
-q.issues
-  .where({ severity: 'critical', state: 'open' })
-  .havingRelated('assignee', a => a.where({ teamId: me.teamId, status: 'active' }))
-  .related('assignee')
-```
+For local updates Figbird can follow `one` relations in the entity cache. When a related
+row is missing, the matcher can return `unknown`. Paths through `many`, junctions or
+`embed` need the server to determine membership.
 
-The dotted-path form and the `havingRelated` form are aliases for the same AST. Pick one as the
-canonical runtime representation; expose both as authoring affordances.
+When an optimistic edit changes a related person, the root filter compares its answer
+before and after that change. A cached issue can enter only if the answer changed from
+false to true. A member leaves only on the reverse transition. An unrelated issue loaded
+by a detail view stays out, even if its fields satisfy the local filter. A rollback uses
+the same rule in reverse. Unknowns keep their membership until reconciliation. A DevTools
+edit performs the local step only, without scheduling network work.
 
-Server contract:
-
-The Feathers-side service must be able to resolve relation filters — either by accepting
-dotted-path keys or by an internal `$eager`-style operator that translates to a SQL join with
-predicates. Without server support this query class is unrunnable; Figbird does not synthesize
-it client-side from a separate `.related()` fetch plus a parent filter, because that approach
-only works for already-cached parents and is wrong for any new arrival the client hasn't seen.
-
-Relations used in filters must be expressible as joins on the server. For Humaans this is the
-realistic case for first-class relations — they are FK-backed in Postgres. Many-to-many
-relation filters require the junction table to be expressible as an inner-join predicate
-(sequelize include or `$exists`-style operator).
-
-Inner-join semantics:
-
-`havingRelated` (and the dotted-path form) implies an inner join: parents whose related
-subquery returns no match are excluded from the result. Today's plain `.related('assignee')`
-is left-join (parents without an assignee still appear with `assignee: null`). That distinction
-must be preserved — the filter form is what changes the semantics, not the relation declaration.
-
-Realtime semantics:
-
-Membership of a relation-filtered parent query depends on data from two services. Three
-classes of event affect the result:
-
-1. **Parent service event.** A new issue arrives, or an existing issue is patched. Membership
-   re-evaluates the usual way, with the constraint that the assignee data must be available
-   to evaluate the predicate. Figbird already fetches `.related('assignee')` as part of the
-   query, so the data is on hand. The matcher must implement dotted-path predicates against
-   the assembled object.
-2. **Related service event on a referenced entity.** A person whose id appears in the current
-   result set has `teamId` changed from `X` to `Y`. Issues currently assigned to that person
-   may need to leave the result. Figbird can re-evaluate locally because the assignee is in
-   cache and the matcher can re-run against the updated entity.
-3. **Related service event on a non-referenced entity.** A person with `teamId === X` and
-   `status === 'active'` is created. No issues currently assigned to that person exist, so
-   this event has no effect on _current_ membership. A _future_ issue create/patch that
-   sets `assigneeId` to this new person is handled by case 1 when it arrives — at which
-   point the assignee is fetched and the predicate is evaluated.
-
-Local maintenance is feasible when the relation is fully fetched as part of the query. If
-the relation is server-windowed (`.related('assignee', a => a.limit(N))`), the parent query
-must be treated as server-window for the same reason any windowed dependency forces the
-parent server-window: the visible related set isn't the complete set, so a missing match
-might exist outside the window.
-
-Local decisions are three-valued: match, no match, or unknown. Only paths through single-hop
-`one` relations are evaluated locally. A null FK means there is no related row; a related row
-that isn't cached is unknown, and the store keeps the current result and reconciles instead of
-guessing. Paths through `many`, junction, `embed`, or two-hop relations need the complete related
-set, so they make the root server-authoritative (`relational-filter` in `explain()`).
-
-Open questions:
-
-- Cross-relation filters that span sibling relations (`'assignee.teamId': X AND
-  'reviewer.role': 'admin'`). Should work by extension of the same matcher rules; document
-  explicitly when implemented.
+See [the membership regressions](test/related-membership.test.ts) for the list, the detail
+and the write together.
 
 ## Ordering And Completeness
 
@@ -515,60 +407,23 @@ and first-read errors because that is where they compose properly with the rest 
 `useQueryResult(query)` keeps Suspense but exposes metadata and controls. Both hooks call the same
 subscription implementation; their names make the return contract visible at the call site.
 
-### Cache Entries As Tagged Unions
-
-Internally each query's state in `QueryStore` is a tagged union:
-
-```ts
-type Entry<T> =
-  | { status: 'pending'; promise: Promise<T> }
-  | { status: 'success'; data: T; isFetching: boolean }
-  | { status: 'error'; error: Error; data?: T }
-```
-
-`useQuery` reads the current entry via `useSyncExternalStore` (which gives us tearing-free reads
-and direct access to the realtime-driven cache updates). It then translates entry status into
-React semantics:
-
-- `pending` → throw `entry.promise`. React unwinds to the nearest `<Suspense>`.
-- `success` → return `{ data, isFetching, refetch, error: null }`.
-- `error` on first read → throw `entry.error` to the nearest `<ErrorBoundary>`.
-- `error` after a prior success → return `{ data: lastSuccess, error, isFetching, ... }`. Don't
-  unmount the screen because a refetch failed; the UI shows a toast or inline banner.
-
-This composition (`useSyncExternalStore` + `throw promise`) does work — `useSyncExternalStore`
-opts the _subscription_ out of concurrent rendering, but the _render_ still throws when the
-selector returns a pending entry. The throw goes through React's normal Suspense plumbing
-unchanged. The constraint we accept is that Figbird-driven cache updates are committed
-synchronously rather than via transitions. Transitions matter when the router or product code
-wraps the state change that causes a different exact query to render.
-
 ### Exact Query Reads
 
-A query key is the stable identity derived from the query definition, validated args, and builder
-AST. Two reads with the same key share cache state. Two reads with different keys must not share
-returned `data`.
+Two readers of the same built query share a result. Different queries can share rows
+while keeping their own membership, order and metadata. A component rendering
+`useQuery(issueDetail({ id: 2 }))` must never receive issue 1 from its previous render.
 
-`useQuery` should not lie about identity. The `data` it returns must belong to the exact query key
-it was called with in the current render. Returning issue `1` from `useQuery(issueDetail, { id: 2 })`
-is not acceptable; product code will naturally assume the returned entity matches the inputs it just
-passed.
+The hooks read [query state](lib/core/queryTypes.ts) through `useSyncExternalStore`.
 
-The base contract:
+| State | `useQuery` | `useQueryResult` with Suspense |
+| --- | --- | --- |
+| `loading` | Suspend on the pending read | Suspend on the pending read |
+| `success` | Return the data | Return data, background error, fetch status and controls |
+| `error` | Throw to the error boundary | Throw to the error boundary |
 
-1. **First mount, cold cache.** Throw the pending promise. Suspense fallback shows. This is the
-   normal time the user sees a fallback for a `useQuery` call.
-2. **First mount, warm cache.** Return cached data synchronously, refetch in the background,
-   surface `isFetching: true`. No fallback.
-3. **Refetch of the same query key with data present** (focus, realtime, manual `refetch()`).
-   Never suspend. Return current data for that same key with `isFetching: true`.
-4. **Query key changes and the new key is cold.** Suspend. If product code wants old content to
-   remain visible, the old render must remain committed while the new render prepares. It should
-   not receive old data as if it were the new query's `data`.
-
-This is not React tearing in the technical sense, but it is semantic tearing: route params,
-component props, and returned data no longer describe the same thing. Figbird should avoid that
-as a core invariant.
+A warm read returns immediately. A new reader revalidates in the background if its
+freshness policy calls for it. A failed background fetch keeps the last successful data
+and exposes the error on the result. A cold read for a different key can suspend again.
 
 This distinction matters for route params. Moving from `/issues/1` to `/issues/2` is usually a new
 detail identity, not "the same query with changed args". Key the detail boundary by `issueId` so
@@ -586,7 +441,7 @@ boundary decides that by choosing boundary identity.
 
 ### Local Input Transitions
 
-`useQuery(query, args)` reads exactly `args`. When a screen wants old results to remain visible
+`useQuery(query(args))` reads exactly `args`. When a screen wants old results to remain visible
 while new local inputs load, the safe mechanism is React's normal concurrency model: keep the old
 render committed while a new exact render attempts the new args.
 
@@ -600,7 +455,7 @@ function changeFilter(next: string) {
   startTransition(() => setFilter(next))
 }
 
-const data = useQuery(peopleList, { filter })
+const data = useQuery(peopleList({ filter }))
 ```
 
 If `{ filter: next }` is cold and suspends, React can keep the previous committed render on screen:
@@ -612,7 +467,7 @@ For text input, split urgent input state from deferred query state:
 ```ts
 const [draftSearch, setDraftSearch] = useState('')
 const search = useDeferredValue(draftSearch)
-const data = useQuery(peopleSearch, { search })
+const data = useQuery(peopleSearch({ search }))
 ```
 
 The input can show `draftSearch` immediately. The results are explicitly for `search`. If the UI
@@ -648,6 +503,11 @@ Nothing tears a query down while it is owned or awaited. The lease additionally 
 from cache-pressure eviction, but an explicit release (a failed parallel read letting go of
 its siblings) still drops a query that is only leased.
 
+A parallel read throws its first failure to the boundary. Once a reader has observed
+that failure, a sibling that fails later must be ready for the next boundary reset,
+even if another request is still pending. Each sibling releases independently. A newer
+read can take ownership before cleanup runs.
+
 When the first owner arrives it takes over the read the render started. Within 30 seconds
 of that read settling it is treated as the owner's own and is not fetched again; a reader
 stricter than the one whose render started it still revalidates whatever came from cache.
@@ -661,73 +521,28 @@ does the bounding for window queries, which have no lease.
 
 ## Mutations And Optimism
 
-Mutations are remote-first: every `create`/`update`/`patch`/`remove` returns a promise that settles
-on the server response, and the resulting entity flows through the same event pipeline as realtime
-events — a mutation from one component updates every query referencing the data, exactly as a
-socket event from another client would.
+`useMutations()` in React and `figbird.m` elsewhere expose the same typed write proxy.
+The app chooses when to show a change.
 
-The `optimistic` flag decides _when the UI may show the change_, and the two modes deserve their
-plain names:
+```ts
+await m.issues.patch(id, { status: 'closed' })           // show immediately
+await m.issues.confirmed.patch(id, { status: 'closed' }) // wait for the server
+```
 
-- **"Show it only once it's real"** (default) — the cache updates after the server acks. For
-  critical surfaces: settings, policies, anything where the user must know it saved before walking
-  away.
-- **"Show it now, roll back on failure"** (`optimistic: true`) — the cache applies a synthetic
-  event immediately; a server failure applies the inverse event, rolling the change back everywhere
-  at once (and emitting `mutate:rollback` on the observability channel).
+Both calls return the server result or reject. The deprecated `useMutation` and the
+low-level `mutateDesc` keep their non-optimistic default. Optimistic creates need a
+client-generated id the server accepts. That id ties together navigation, React keys,
+dependent writes and realtime echoes. Use `.confirmed.create()` for server-assigned ids.
 
-Optimistic and awaitable are not opposites — the promise settles on the ack in both modes.
+**Action state.** `useAction(name?, fn)` tracks pending runs, the latest error and the
+latest result for one action. Its `run()` catches failures. Put success-only work such
+as navigation inside the action. `useMutating({ service, id })` reads the synchronous
+mutation tracker across components, including writes already in flight when a component
+mounts. `figbird.events` delivers lifecycle notifications asynchronously.
 
-Optimistic creates must carry a client-generated id the server will accept (the id contract —
-see "The m Proxy, Default Optimism, And The Id Contract" below); an id-less optimistic create
-throws. `update`/`patch` synthesize their optimistic item from the cache (`patch` merges onto the
-cached entity; an explicit item can be passed via `optimisticItem` for computed fields); a
-patch/update on an entity that is not cached applies nothing optimistically — there is nothing
-displaying it — and the server response updates the cache as usual. `remove` deletes the cached
-row immediately (restored on rollback); an uncached row isn't displayed anywhere, so there is
-nothing to apply.
-
-### The Write-Side Split (July 2026)
-
-`useMutation` conflated two roles: a **service client** (a bag of CRUD methods, inviting
-one-hook-per-service usage) and a **status tracker** (a single status slot, requiring
-one-hook-per-action). The shape suggested the first; the state only worked under the second — so
-every multi-action screen hand-rolled a pending-state machine next to it. The root fact: the
-library cannot know what an "action" is (reassign and close are both `patch` on `issues`); action
-identity exists only in the app's vocabulary, and React's mechanism for app-defined identity is the
-hook call site. Meanwhile "is anything mutating this record" IS knowable by the library (service,
-method, id).
-
-The replacement factors each granularity to the layer that owns it:
-
-- **`mutations(service, defaults?)`** — the stateless service client. Not a hook (it subscribes to
-  nothing); callable at module scope, in event handlers, in non-React code — the same coherence
-  move as `prepare`/`prefetch`/`defineQuery` being plain bound functions. Handle-level `optimistic`
-  replaces hook-level; custom schema `methods` appear on the handle typed (subsuming `useMethod`,
-  which was removed — its calls previously bypassed the core entirely and were invisible to
-  observability; they now flow through `figbird.call`, emitting `mutate:*` events and registering
-  with the tracker).
-- **`useAction(fn)`** — per-action `pending`/`error`/`data` around any async function; one hook
-  call site per action. `pending` is a counter (overlapping runs), `error`/`data` are last-settled
-  slots cleared on run start, and `run()` never rejects (failures land in `error`; sequencing and
-  per-invocation recovery live inside the action body — which is plain async JS where `try`/`catch`
-  works natively). The body executes as a React Action (async transition), so suspense-triggering
-  consequences — navigate-after-delete, query changes — keep the previous UI committed instead of
-  flashing fallbacks; the `pending` flip stays urgent so labels swap immediately. The reads-side
-  rule "params changes are transitions" gets its write-side mirror made literal: reads suspend,
-  writes are transitions.
-- **`useMutating(filter?)`** — entity/service/instance-level active mutation state. Deliberately NOT
-  built on the events channel: event delivery is deferred to a microtask and events never replay,
-  so a subscriber mounting mid-mutation would report a false negative. A synchronous
-  `MutationTracker` in the core (updated at the mutate call sites, exposed as `figbird.mutating`)
-  gives `useSyncExternalStore` a correct snapshot at any moment. Keyed CRUD writes serialize in a
-  store-level per-record lane; the canonical UI use is preventing duplicate or stale user intent by
-  disabling the surface while `useMutating({ service, id })` is true.
-
-Non-goals, decided: no keyed status on `useMutation` (stringly identity split across two call
-sites); no drop/serial/once modes on `useAction` (record ordering belongs to the store and duplicate
-intent belongs to the UI); no event-stream-based `useMutating` (see above).
-`useMutation` remains as a deprecated, fully-functional legacy hook.
+**Atomic writes.** `figbird.transaction(tx => { ... })` stages CRUD calls through `tx.m`
+in a synchronous callback. The adapter must commit the operations together on the server.
+They project and roll back together. Use an explicit mutation queue for ordered autosave.
 
 **Per-record mutation lanes.** Keyed CRUD calls for one `(service, id)` apply their optimistic
 intents immediately but reach the adapter one at a time. A lane owns the ordered intents and their
@@ -782,57 +597,6 @@ keystroke.
 This covers domain translations such as projecting `{ status: 'completed' }` while sending
 `{ isCompleted: true }`, without forcing callers to synthesize a complete `optimisticItem`.
 
-`mutate:*` events gained a `mutationId` correlating one mutation's lifecycle, and their `method`
-widened to admit custom method names.
-
-### The m Proxy, Default Optimism, And The Id Contract (July 2026, second pass)
-
-Three refinements landed together, replacing the first pass's `mutations(service, defaults)`
-factory:
-
-**`m` — the write proxy.** Services are properties (`m.issues.patch(...)`), mirroring `q`; one
-DSL convention for the whole library: _selections are properties, operations are methods_. The
-factory's `defaults` argument is gone, and with it the handle-naming problem (`issues` the handle
-vs `issues` the query data). Policy is a fluent variant, not an options bag — matching how the
-read side spells policy (`.server()`, `.snapshot()`). `confirmed` is a property, not a method,
-because it _selects_ a namespace of verbs rather than operating on a pipeline value. Handle
-proxies deny exactly two protocol props: `then` (a callable one makes handles thenable, so an
-`await` on a handle returned from an async function hangs forever, unsettled) and `toJSON` (a
-callable one turns JSON.stringify — logging, error reporting — into a phantom network write).
-Broader duck-typing probes (jest's `asymmetricMatch`, React's `$$typeof`, ...) are deliberately
-unguarded: handles are module-scope verbs, not data, and guarding against usage the API doesn't
-invite is ceremony. For dynamic service names the proxy is callable — `m(name)`, mirroring
-`q(name)` — rather than a separate `figbird.mutations(name)` method.
-
-**Optimistic by default; `confirmed` opts out.** The first pass made optimism a handle-level flag;
-the demo then passed `{ optimistic: true }` on every surface — when 100% of call sites set the
-same flag, the default is wrong. The inversion is safe _now_ because the write-side split built
-its preconditions: failures land in `useAction.error`, rollback is global and observable, and
-`useMutating` powers the per-record serialization policy. Awaiting call sites are unaffected in
-both modes (the promise settles on the ack; optimism only controls when the cache shows the
-change). `confirmed` is deliberately greppable — it names the critical surfaces. The low-level
-descriptor (`figbird.mutateDesc`) and the deprecated `useMutation` keep the old non-optimistic
-default: the inversion is a property of the `m` DSL, so legacy code changes behavior only when it
-migrates. Per-call options carry data only (`params`, `optimisticItem`, or `optimisticPatch`, as
-allowed by the verb and policy variant) — the
-`optimistic: boolean | item` flag/payload union is gone from the new DSL.
-
-**The id contract.** Optimistic creates must carry a client-generated id the server will accept
-(`crypto.randomUUID()`); an id-less optimistic create throws synchronously, naming both escapes.
-Confirmed creates are the mode for server-assigned ids — await the create, the server's item
-carries its identity. The principle (Zero/Replicache/Linear-aligned): an optimistic item without
-a server-valid id is an item without identity, and everything downstream is built on identity —
-React keys, realtime echo dedup (the echo merges idempotently because it shares the client id),
-navigation, child-row foreign keys. Servers with auto-assigned ids can't do optimistic creates,
-and that is the honest shape of the constraint rather than a limitation to engineer around.
-Optimistic creates register their id with the mutation tracker, so `useMutating({ id })` covers
-the create→navigate→act-before-ack window.
-
-`useAction` gained an optional name (`useAction('reassign', fn)`) emitting
-`action:start/end/error` observability events — devtools speak the app's vocabulary with the
-`mutate:*` rows alongside — and its `run` doubles as a React 19 `<form action>` (verified;
-`useFormStatus` works in the form's children).
-
 ## Prepared Queries
 
 `useQuery` covers the in-component exact-read case. It does not let the _router_ start loading data
@@ -847,10 +611,10 @@ const issueDetail = defineQuery(({ id }: { id: number }) =>
 )
 
 // Anywhere — typically a router loader or a parent component:
-const prepared = prepare(issueDetail, { id: 42 })
+const prepared = figbird.prepare(issueDetail({ id: 42 }))
 
 // Inside the component:
-const data = useQuery(issueDetail, { id: 42 })
+const data = useQuery(issueDetail({ id: 42 }))
 ```
 
 Properties:
@@ -862,7 +626,7 @@ Properties:
   identity is the built AST's hash, so a required name would be pure ceremony duplicating the
   variable name.
 - **Stable identity.** Calling
-  `prepare(query, args)` and later `useQuery(query, args)` with the same args hits the same cache
+  `figbird.prepare(query(args))` and later `useQuery(query(args))` with the same args hits the same cache
   entry — no need to thread the builder instance through.
 - **Args validation, when args are untrusted.** Args are typed from the build function; when they
   arrive from URLs or storage, an optional Standard Schema validator
@@ -897,17 +661,15 @@ type PreparedQuery = {
 same error that `useQuery` would throw for that key. `release()` drops the temporary preparation pin;
 it must not evict data that mounted components are actively reading. Router metadata — such as a
 blocking/deferred priority — is deliberately not part of the handle: figbird never reads it, so the
-route-prepare function attaches it (`{ ...figbird.prepare(def, args), priority: 'defer' }`).
+route-prepare function attaches it (`{ ...figbird.prepare(def(args)), priority: 'defer' }`).
 
 ### Speculative Prefetch
 
-`prepare()` is an explicit lease: a promise to await, a pin to release. That contract is right for
-routers and wrong for speculation — a hover handler has no natural moment to release a pin, and
-calling `prepare()` repeatedly re-triggers revalidation. So speculation gets its own verb with its
-own contract:
+`prepare()` gives the router a promise to await and a pin to release. A hover handler
+has no natural moment to release a pin, so `prefetch()` manages its own lifetime.
 
 ```ts
-figbird.prefetch(issueDetail, { id }, { staleTime: 30_000 })
+figbird.prefetch(issueDetail({ id }), { staleTime: 30_000 })
 ```
 
 `prefetch()` is idempotent and fire-and-forget: a no-op when the query was fetched within
@@ -921,14 +683,12 @@ Three read policies complete the maintenance picture, each placed by one rule: *
 builder** (it changes what the data means), **tolerance at the read site** (it changes only when
 we double-check).
 
-- **`staleTime`** (read-site option on `useQuery`/`prepare`/`prefetch`) — the reader's freshness
-  tolerance: data younger than it skips the SWR revalidation on mount. `0` (default) revalidates
-  always; `Infinity` is cache-first; the useful middle is now expressible. Not part of query
-  identity: readers with different tolerances share one entry and the most demanding keeps it
-  fresh.
-- **`.snapshot()`** (builder verb) — a point-in-time result: fetched once, frozen against
-  realtime for the whole tree, moved only by `refetch()`. Part of identity — frozen and live
-  reads of the same filters must not share an entry. `explain()` reports `realtime: 'manual'`.
+- **`staleTime`** controls when a new reader revalidates a cached result. Reads and
+  `prepare` default to five minutes, `prefetch` to 30 seconds. `0` requests revalidation
+  on mount and `Infinity` skips age-based checks. Readers share a result across tolerances.
+- **`.snapshot()`** gives the tree a separate cache entry that ignores realtime events.
+  A new reader can revalidate stale data. An explicit refresh updates every reader of
+  that snapshot. Historical data requires a versioned server answer.
 - **`.all()`** (builder verb) — exhaustive fetch: drain every page of every matching row, so
   the server's default page cap never truncates the result. The list is complete for its own
   filter, so realtime events maintain it locally (joins, removals, re-sorts, filter-outs)
@@ -952,7 +712,7 @@ The recipe table:
 | Complete filtered sets ("no page cap" reads)  | `.where(...).all()` — exhaustive, merge-kept   |
 | Ordinary live data                            | default: swr + classification                  |
 | Expensive-but-tolerant data                   | `staleTime` — bounded revalidation, still live |
-| Point-in-time data                            | `.snapshot()` — frozen until `refetch()`       |
+| Results insulated from realtime events       | `.snapshot()` with the desired `staleTime`      |
 
 ## Router Integration
 
@@ -974,8 +734,8 @@ import { issueDetail, issueActivity } from './queries'
 
 export const prepareIssueDetail = ({ figbird, params }: RoutePrepareContext) => [
   // priority is router vocabulary — the app attaches it, figbird never reads it
-  { ...figbird.prepare(issueDetail, { id: Number(params.id) }), priority: 'route' },
-  { ...figbird.prepare(issueActivity, { id: Number(params.id) }), priority: 'defer' },
+  { ...figbird.prepare(issueDetail({ id: Number(params.id) })), priority: 'route' },
+  { ...figbird.prepare(issueActivity({ id: Number(params.id) })), priority: 'defer' },
 ]
 ```
 
@@ -1164,9 +924,9 @@ React already has an explicit runtime boundary and uses `figbird.m`, `figbird.pr
 instance methods directly. There is no hidden default-instance getter and no second initialization
 path to keep consistent.
 
-**Classification must be visible.** Whether a query node is local-exact, server-window, or
-server-authoritative decides its entire realtime behavior, and it flips implicitly — adding
-`.limit(30)` turns merge into refetch. Two read-only surfaces keep that legible:
+**Classification must be visible.** Adding `.limit(30)` creates a window. Some changes
+still merge locally, while others require the server. A page cap can also emerge from
+the response. Use both views to understand the actual behavior.
 
 - `figbird.explain(builderOrDefinition)` — a static per-node report: classification, the structured
   reasons that produced it (`{ code: 'server-only-operator', detail: '$regex' }`), and the
@@ -1176,10 +936,9 @@ server-authoritative decides its entire realtime behavior, and it flips implicit
   status, item count, fetch time, subscriber count). Devtools build on this projection so the
   internal store shapes stay free to change.
 
-**Observability is deferred.** `figbird.events` (fetch/realtime/mutation lifecycle facts) delivers
-on a microtask, batched and ordered, with timestamps captured at emit time — some emits happen
-synchronously inside a React render, and delivering there would force every React-bound subscriber
-to defer manually or hit "setState during render".
+**Observability is deferred.** `figbird.events` delivers ordered lifecycle events in
+a microtask, with timestamps captured when the event occurred. This keeps observers
+from triggering UI updates during a React render.
 
 ## Query Shape Catalogue
 
@@ -1537,14 +1296,9 @@ the server _eventually_ after the last relevant event — nothing requires it to
 milliseconds of each one. This reframing is what makes the refetch model safe to run on a busy
 screen without turning into a refetch storm.
 
-Two structural facts keep the steady state quiet:
-
-- Reconciliation is event-driven, never polled. When nothing changes on the backend, there is
-  zero background traffic.
-- The refetch multiplier is the number of _subscribed server-window queries_, not the number of
-  queries. Most of a typical screen — reference data, small local-exact sets, `.all()` lists,
-  embed-backed relations — merges realtime events locally and never refetches. Features
-  that convert queries into the local-exact class (`.all()`, embed) attack the multiplier directly.
+Figbird batches events. The cost depends on how many active queries need to check
+membership, ordering or server-computed values. A complete list often handles an event
+locally. A window can do so when the current page proves the change is safe.
 
 The remaining risk is **burst amplification**: a bulk import or workflow fan-out emits hundreds of
 events, and every affected server-window query on every connected client refetches — producing
@@ -1578,8 +1332,8 @@ scheduler inside Figbird:
 - **Deduped, concurrency-capped queue** _(deferred until telemetry demands it)_. Reconciliations
   drain through one global queue, deduped by query id, with a small parallelism cap — clients
   pull at a controlled, leisurely pace rather than all at once.
-- **Jitter** _(deferred until telemetry demands it)_. The same burst hits every connected client.
-  Randomizing refetch timing client-side breaks the thundering herd against the backend.
+- **Reconnect jitter.** `reconnectJitter` spreads checks after a gap over a random
+  delay (zero to three seconds by default).
 - **Priority** _(deferred until telemetry demands it)_. Visible, actively-subscribed queries
   reconcile first.
 
@@ -1598,15 +1352,6 @@ The observability emitter (`fetch:start` / `fetch:end`) is the input for choosin
 refetches per query per minute, surfaced in devtools, from a production-shaped session. The
 expected finding is that steady state is near-zero and only imports and workflow fan-outs spike —
 i.e. tune for burst absorption, not sustained rate.
-
-### Deferred: window-boundary pruning
-
-A tempting optimization is proving locally that an event cannot affect a window (e.g. a created
-row whose sort key falls outside a desc-sorted window's visible range) and skipping the refetch.
-This is real leverage for feed-shaped queries — and exactly the category of cleverness where a
-subtle boundary bug produces silently-wrong membership, the failure mode this architecture is
-built to avoid. Throttled-but-dumb reconciliation ships first; pruning is added only if measured
-numbers show a specific query shape needs it.
 
 ## Considered And Rejected
 
@@ -1656,62 +1401,6 @@ Dotted relational filters (`'creator.teamId'`) are admitted but stringly-typed. 
 types over the relation graph could autocomplete and check them to a bounded depth. Real
 type-level cost for real delight; parked until the surface below it stops moving.
 
-### Multi-Mutation Transactions
-
-Real workflows often involve coordinated writes across services that should commit atomically:
-
-- "Delete role + remove all roleMembers + revoke API tokens."
-- "Approve time-away + create the corresponding `timeAwayPeriods` rows + bump balance."
-- "Patch issue + add a comment + mark assignee as notified."
-
-Today these are individual `useMutation` calls that the caller orchestrates serially. The
-optimistic state of each step is independent; there is no "all of these succeed or none of them
-apply" client contract, and rollback on partial failure is the caller's job.
-
-A transaction primitive bundles multiple mutations into one logical commit:
-
-```ts
-await figbird.transaction(async tx => {
-  tx.mutate({ serviceName: 'roles', method: 'remove', id: roleId })
-  for (const m of members) {
-    tx.mutate({ serviceName: 'roleMembers', method: 'remove', id: m.id })
-  }
-  tx.mutate({ serviceName: 'apiTokens', method: 'remove', id: tokenId })
-})
-```
-
-Server contract:
-
-The Humaans backend already exposes `api/batch` for atomic multi-service writes — the request
-body is a list of operations and the server commits or rolls back the whole batch. The Figbird
-adapter for Humaans should map `figbird.transaction()` to a single `api/batch` call. Other
-adapters with similar primitives (a GraphQL mutation list against a transactional resolver, a
-Postgres transaction endpoint, a custom `$tx` operator) can implement the same shape. Adapters
-without a batch primitive can still expose `transaction()` as a sequential best-effort with
-client-side rollback, but the all-or-nothing guarantee is weaker; document the difference.
-
-Client semantics:
-
-- **Optimistic together, rollback together.** All staged mutations apply optimistically at the
-  same time. If the batch fails, all optimistic states roll back as one. Subscribers see the
-  all-or-nothing transition rather than a partial intermediate state.
-- **Per-mutation overrides preserved.** Individual mutations can still override `optimistic`
-  behavior — a transaction containing one non-optimistic mutation just delays its optimistic
-  siblings until the server confirms.
-- **Read-your-write within a transaction.** Inside the `async tx => { ... }` callback,
-  mutations apply to the local cache as they're staged so a follow-up read sees them. This is
-  useful for transactions whose later steps depend on results of earlier ones.
-
-Open questions:
-
-- Does `tx.mutate` return a promise resolved when the batch commits, immediately with the
-  optimistic placeholder, or both (a `.optimistic` and a `.committed` accessor)?
-- Abort semantics if a step throws inside the callback before the batch fires. Easiest answer:
-  any thrown error before commit drops the staged mutations and rolls back optimistic state.
-- Concurrent transactions on overlapping services — serialize, allow, or fail loudly? Probably
-  allow with last-write-wins on optimistic state, since the server will resolve the actual
-  conflict.
-
 ### Derived Queries
 
 Some screen-level queries are genuinely compositions of multiple server queries that the
@@ -1749,7 +1438,7 @@ const myTeamCriticalIssues = figbird.deriveQuery(
 )
 
 // Component:
-const data = useQuery(myTeamCriticalIssues, { currentUserId })
+const data = useQuery(myTeamCriticalIssues({ currentUserId }))
 ```
 
 Properties:
@@ -1893,68 +1582,16 @@ whether the total already counted the row.
 
 Status: **planned** — concrete, additive, no open questions beyond result-shape naming.
 
-### Testing Utilities (`figbird/testing`)
+## Testing and inspection
 
-The repository's own test harness contains exactly what every consuming app needs to test
-components against figbird: an in-memory Feathers-compatible client with seeded per-service
-data, a query-aware `find` (equality, `$in`, `$sort`, `$limit`/`$skip`), CRUD that emits
-realtime events, `service.emit()` for simulating server-side changes, and per-method call
-counters for asserting fetch behavior. Today it is private to `test/helpers.ts`, so every
-consumer either mocks around figbird (testing their mocks) or rebuilds this.
+`figbird/testing` exports `mockFeathers`, the same in-memory client used in Figbird's
+tests. `tasks/check-package.js` compiles the README and guide examples against the
+packed package and renders each with that client.
 
-Ship it as a subpath export:
-
-```ts
-import { mockFeathers } from 'figbird/testing'
-
-const feathers = mockFeathers({ issues: { data: { 1: { id: 1, title: 'Ship it' } } } })
-const figbird = new Figbird({ adapter: new FeathersAdapter(feathers), schema })
-// render, then: feathers.service('issues').emit('patched', {...}) and assert
-```
-
-Constraints: no Node builtins in the published module (the internal mock leans on Node's
-`EventEmitter`; the extracted version carries a ~10-line emitter) so it runs under any
-bundler/test runner. The React-specific scaffolding (`createTestApp`, jsdom mounting)
-stays in the repo — apps have their own rendering setup; the valuable part is the client.
-
-Status: **planned** — extraction plus a docs recipe; the repo's own suite becomes the
-first consumer.
-
-### Devtools
-
-The observability layer was built as three stable projections — `figbird.events` (batched
-lifecycle facts with correlation ids), `figbird.inspect()` (live query table), and
-`figbird.explain()` (static per-node classification with reasons) — precisely so a
-devtools surface could be built without touching internals. The surface itself doesn't
-exist yet.
-
-The target experience is screen-centric: _I'm looking at a screen; show me everything it
-queries._ One live table, one row per active query on the page:
-
-- **Identity** — service, filters, relation tree (definition name when there is one).
-- **Liveness** — classification per node (local-exact / server-window /
-  server-authoritative) and what realtime does to it (merge / refetch / manual), i.e.
-  "is this row self-maintaining or does it cost a roundtrip per event".
-- **Traffic counters** — fetch count and total/last duration, realtime events received,
-  events merged vs. refetches triggered, last reconcile time. A query refetching once per
-  event when its siblings merge is the "why is this one expensive" answer at a glance.
-- **Waterfall view** — fetch spans on a timeline. Relational queries make N+1 and
-  chained-dependency shapes visible instantly: parents → fan-in IN(...) at depth 1 →
-  nested fan-ins, versus the pathological per-parent windowed staircase the fan-out
-  warning exists for. `prepare`/`prefetch` spans render on the same timeline, so "did the
-  router actually warm this before the screen read it" is visible rather than inferred.
-- **Write lane** — `mutate:*` rows correlated by `mutationId` with rollbacks highlighted,
-  `action:*` rows in the app's own vocabulary above them.
-
-Everything above is derivable from the three projections plus timestamps; the events
-channel already carries durations, item counts, and correlation ids. The UI ships as
-Chrome and Firefox DevTools extensions. A weak page bridge registers each Figbird
-instance, then the extension connects from the inspected-page context. Collection and
-event subscriptions begin only for that session and expire when the panel stops polling.
-Apps do not mount a component or expose an enable/disable preference API.
-
-Status: **implemented** — shared panel, Chrome Manifest V3 package, and Firefox Manifest
-V2 package, with repository builds for unpacked QA and store-ready zip archives.
+`figbird.explain()` describes a query before it runs. `figbird.inspect()` shows the
+running queries, including page caps learned from responses. `figbird.events` carries
+fetch, mutation and realtime activity. The [browser extensions](DEVTOOLS_SPEC.md)
+connect to an instance through the DevTools bridge while the panel is open.
 
 ## When a query is current
 
@@ -1972,7 +1609,7 @@ replays events that arrive meanwhile). A query is synced when its last answer is
 its service's `trustedFrom` or its own `requiredAt`. A response older than the answer a query
 already holds is discarded.
 
-On a reconnect or `figbird.refetch(service)` each active find refetches itself, and a query
+After a connection gap each active live find checks its own answer, and a query
 nobody holds is not refetched in the background. A get shows one row, so it is treated by row:
 once another query's answer, requested after the get was asked to check, has brought its row
 back, the get is current with no request of its own. Finds are sent first. A get waits only

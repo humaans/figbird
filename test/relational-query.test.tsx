@@ -4253,7 +4253,7 @@ it('snapshot: frozen queries ignore realtime; refetch still works; explain says 
   await flush()
   t.is($('.frozen')!.getAttribute('data-count'), '3', 'snapshot must ignore realtime creates')
 
-  // refetch() is the only way it moves.
+  // An explicit refetch updates the whole snapshot.
   await flush(() => refetchFn!())
   t.is($('.frozen')!.getAttribute('data-count'), '4')
   t.is($('.frozen')!.getAttribute('data-comments'), '4')
@@ -5630,7 +5630,7 @@ it('useQuery: a null argumentless request skips the query', async t => {
   unmount()
 })
 
-test('.all(): get(id) answers locally from the materialized service', async t => {
+test('.all(): a get can start from a cached row and fetches on a miss', async t => {
   const { figbird, feathers } = createApp()
 
   const unsubAll = figbird.query(figbird.q.issues.all()).subscribe(() => {})
