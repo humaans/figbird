@@ -42,7 +42,6 @@ import type { ForeignKey } from './schema.js'
 import {
   applyVisibleEventToQuery,
   createServiceState,
-  groupEventsByService,
   replayFetchedQueryFromEvents,
   reapplyQueryFromEntities,
   updateQueriesFromEvent,
@@ -83,9 +82,8 @@ export type {
   VisibilitySource,
 }
 
-function isIdOnlyRealtimePayload(item: unknown, itemId: ItemId | undefined): boolean {
+function isIdOnlyRealtimePayload(item: unknown): boolean {
   return (
-    itemId !== undefined &&
     typeof item === 'object' &&
     item !== null &&
     !Array.isArray(item) &&
@@ -93,18 +91,22 @@ function isIdOnlyRealtimePayload(item: unknown, itemId: ItemId | undefined): boo
   )
 }
 
-type QueuedStoreEvent = QueuedEvent | RealtimeInvalidation
+interface ServiceBatch {
+  incoming: QueuedEvent[]
+  // Lane changes already advanced the replica. Only their query effects remain.
+  applied: ProcessedCacheEvent[]
+  invalidations: RealtimeInvalidation[]
+}
 
 interface AppliedEventEffect {
   event: ProcessedCacheEvent
+  cause?: TraceCause
   reconcileQueryIds: Set<string>
   queryEffects?: Map<string, 'merged' | 'reconcile'>
 }
 
-interface PublishedEventEffects {
-  reconcileQueryIds: Set<string>
-  reconcileCauses: Map<string, TraceCause[]>
-}
+/** One request per query, with all causes when tracing is active. */
+type RefreshPlan = Map<string, readonly TraceCause[] | undefined>
 
 interface QueryExecution<TMeta> extends FetchExecution {
   readonly serviceName: string
@@ -178,12 +180,10 @@ export class QueryStore<
   #compare: ValueComparator
   #warnedMissingIdServices: Set<string> = new Set()
 
-  #eventQueue: QueuedStoreEvent[] = []
-  // Mutations have already updated the replica. Publish them together at the batch boundary.
-  #appliedEventQueue: ProcessedCacheEvent[] = []
-  #eventBatchProcessingTimer: ClockTimer | null = null
-  #eventBatchInterval: number | undefined = 100
-  #processingEventQueue = false
+  #batch = new Map<string, ServiceBatch>()
+  #batchTimer: ClockTimer | null = null
+  readonly #eventBatchInterval: number
+  #flushingEvents = false
   // Query ids whose listener notification has been deferred to the next microtask
   // (see #scheduleDeferredNotify). Null when nothing is scheduled.
   #deferredNotifyQueryIds: Set<string> | null = null
@@ -264,18 +264,24 @@ export class QueryStore<
       ...(foreignKeys !== undefined ? { foreignKeys } : {}),
       cache: {
         replica: serviceName => replicaOf(this.#ensureService(serviceName)),
-        ingest: (serviceName, event, cause) => this.#processEvent(serviceName, event, cause),
+        ingest: (serviceName, event, cause) => this.#ingest(serviceName, event, 'mutation', cause),
         project: (change, immediate, cause) => this.#applyProjection(change, immediate, cause),
         settle: ({ authoritativeEvent, visibleEvent }, cause) => {
           // Acknowledgements protect in-flight fetches even when an overlay hides them.
           if (authoritativeEvent) this.#fetchEventJournal.record([authoritativeEvent])
-          if (visibleEvent?.mode === 'server') this.#appliedEventQueue.push(visibleEvent)
+          if (visibleEvent?.mode === 'server')
+            this.#eventsFor(visibleEvent.serviceName).applied.push(visibleEvent)
           else this.#applyProjection(visibleEvent, false, cause)
         },
-        flush: () => this.#processQueuedEvents(),
+        flush: () => this.#flushEvents(),
         release: effects => {
-          if (effects.projection) this.#emitProjectionSettlement(effects.projection)
-          this.#requestAll(new Map([...effects.queryIds].map(queryId => [queryId, {}])))
+          if (effects.projection)
+            deliver(
+              'projection-settlement',
+              this.#projectionSettlementListeners,
+              effects.projection,
+            )
+          this.#requestAll(new Map([...effects.queryIds].map(queryId => [queryId, undefined])))
         },
         prune: serviceName => this.#pruneService(serviceName),
       },
@@ -312,7 +318,6 @@ export class QueryStore<
         getQuery: queryId => this.#getQuery(queryId),
         getService: serviceName => this.#state.get(serviceName),
         hasRetryOwner: (queryId, unbounded) => this.#hasRetryOwner(queryId, unbounded),
-        causeContext: kind => this.#causeContext(kind),
         readLocal: query => readLocal(query, this.#localReadContext),
         syncSeq: serviceName => this.#sync.seq(serviceName),
         stampRequest: serviceName => {
@@ -389,7 +394,7 @@ export class QueryStore<
     for (const unsubscribe of this.#realtime.values()) run(unsubscribe)
     this.#realtime.clear()
     this.#reconciliation.dispose()
-    if (this.#eventBatchProcessingTimer) this.#eventBatchProcessingTimer.cancel()
+    if (this.#batchTimer) this.#batchTimer.cancel()
     for (const execution of this.#executions.values()) execution.cancelRetry?.()
     this.#state.clear()
     this.#executions.clear()
@@ -397,8 +402,7 @@ export class QueryStore<
     this.#waitingGets.clear()
     this.#dependencyOwners.clear()
     this.#unreferencedEntities.clear()
-    this.#eventQueue = []
-    this.#appliedEventQueue = []
+    this.#batch.clear()
     this.#globalListeners.clear()
     this.#processedEventListeners.clear()
     this.#invalidationListeners.clear()
@@ -498,11 +502,11 @@ export class QueryStore<
       }
     })
     if (touched.size > 0) this.#notify(touched)
-    else this.#invokeGlobalListeners()
+    else deliver('global', this.#globalListeners, this.getState())
     // Let relational queries recompute filters and assembled values from the edit.
     // Consumers distinguish this source from authoritative server events, so this
     // remains a purely local operation and never schedules a reconciliation fetch.
-    this.#emitProcessedEvent(event)
+    deliver('processed-event', this.#processedEventListeners, event)
     this.#telemetry.emit({
       kind: 'cache:updated',
       ...(traceId === undefined ? {} : { traceId }),
@@ -668,7 +672,7 @@ export class QueryStore<
 
   /** Subscribe to any store state changes across all services. */
   subscribeToStateChanges(fn: (state: Map<string, ServiceState<TMeta>>) => void): () => void {
-    return this.#addGlobalListener(fn)
+    return subscribe(this.#globalListeners, fn)
   }
 
   /**
@@ -677,46 +681,36 @@ export class QueryStore<
    * previous entity so listeners can detect which fields changed.
    */
   subscribeToProcessedEvents(fn: (event: ProcessedCacheEvent) => void): () => void {
-    this.#processedEventListeners.add(fn)
-    return () => {
-      this.#processedEventListeners.delete(fn)
-    }
+    return subscribe(this.#processedEventListeners, fn)
   }
 
   /** Subscribe to realtime notifications that deliberately bypassed the entity cache. */
   subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void {
-    this.#invalidationListeners.add(fn)
-    return () => {
-      this.#invalidationListeners.delete(fn)
-    }
+    return subscribe(this.#invalidationListeners, fn)
   }
 
   /** Subscribe to cumulative optimistic transitions after their record lane drains. */
   subscribeToProjectionSettlements(fn: (event: ProcessedProjectionEvent) => void): () => void {
-    this.#projectionSettlementListeners.add(fn)
-    return () => {
-      this.#projectionSettlementListeners.delete(fn)
-    }
+    return subscribe(this.#projectionSettlementListeners, fn)
   }
 
   /** Re-evaluate one cached query after projected relational dependencies changed. */
   reapplyQuery(queryId: string, mutationLaneKeys: ReadonlySet<string>): void {
     const serviceName = this.#executions.get(queryId)?.serviceName
     if (!serviceName) return
-    const reapply = { result: 'ignored' as 'applied' | 'reconcile' | 'ignored' }
-    const modified = this.#transactOverServiceByName(serviceName, (service, touch) => {
-      reapply.result = reapplyQueryFromEntities({
-        service,
-        queryId,
-        touch,
-        getId: this.#getIdReader(serviceName),
-        itemAdded: meta => this.#adapter.itemAdded(meta),
-        itemRemoved: meta => this.#adapter.itemRemoved(meta),
-      })
+    const service = this.#state.get(serviceName)
+    if (!service) return
+    const modified = new Set<string>()
+    const result = reapplyQueryFromEntities({
+      service,
+      queryId,
+      touch: id => modified.add(id),
+      getId: this.#getIdReader(serviceName),
+      itemAdded: meta => this.#adapter.itemAdded(meta),
+      itemRemoved: meta => this.#adapter.itemRemoved(meta),
     })
-    for (const modifiedQueryId of modified) this.#invokeListeners(modifiedQueryId)
-    if (modified.size > 0) this.#invokeGlobalListeners()
-    if (reapply.result !== 'reconcile') return
+    this.#notify(modified)
+    if (result !== 'reconcile') return
 
     let deferred = false
     for (const laneKey of mutationLaneKeys) {
@@ -781,9 +775,8 @@ export class QueryStore<
         ...this.#causeContext('subscription'),
         ...(options.graph ? { graph: [options.graph] } : {}),
       }
-      // A pending reconcile can coincide with an in-flight fetch (reconnect jitter,
-      // hidden tab); #dispatch makes it that fetch's follow-up.
-      this.#dispatch(queryId, context)
+      // The runner queues a follow-up if a fetch is already in flight.
+      this.#fetchRunner.dispatch(queryId, context)
     }
   }
 
@@ -801,11 +794,7 @@ export class QueryStore<
       ...(options.graph ? { graph: [options.graph] } : {}),
     }
 
-    this.#dispatch(queryId, fetchContext)
-  }
-
-  #dispatch(queryId: string, context: FetchContext): void {
-    this.#fetchRunner.dispatch(queryId, context)
+    this.#fetchRunner.dispatch(queryId, fetchContext)
   }
 
   /** Route an event-driven refetch through cooldown and visibility handling. @internal */
@@ -929,8 +918,8 @@ export class QueryStore<
     if (this.#disposed || !event) return
     const change = cause ? { ...event, cause } : event
     this.#fetchEventJournal.record([change])
-    this.#appliedEventQueue.push(change)
-    if (immediate) this.#processQueuedEvents()
+    this.#eventsFor(change.serviceName).applied.push(change)
+    if (immediate) this.#flushEvents()
   }
 
   // Query lifecycle
@@ -941,10 +930,6 @@ export class QueryStore<
       if (!unbounded || (execution.retryHolds.get(listener)?.() ?? true)) return true
     }
     return false
-  }
-
-  #takeFollowupFetchContext(queryId: string): FetchContext {
-    return this.#fetchRunner.takeFollowupContext(queryId)
   }
 
   readonly #localReadContext: LocalReadContext<TMeta> = {
@@ -1019,150 +1004,126 @@ export class QueryStore<
     journalEvents: readonly ProcessedCacheEvent[]
     cause?: TraceCause
   }): void {
-    let shouldRefetch = false
-    let hadEffectiveJournalEvents = false
-    let recheck: Iterable<string> = []
-    const eventEffects: AppliedEventEffect[] = []
-
     const execution = this.#executions.get(queryId)
     if (!execution) return
-    const serviceName = execution.serviceName
+    const { serviceName, inFlight } = execution
+    const service = this.#state.get(serviceName)
+    const query = service?.queries.get(queryId)
+    if (!service || !query) return
+    const touched = new Set([queryId])
+    const touch = (id: string) => touched.add(id)
     const fetchedAt = this.#clock.now()
-    const touched = this.#transactOverServiceByName(serviceName, (service, touch) => {
-      const query = service.queries.get(queryId)
-      if (!query) return
-      touch(queryId)
+    const getId = this.#getIdReader(query.desc.serviceName)
+    const data = result.data
+    const responseItems = Array.isArray(data) ? data : data == null ? [] : [data]
+    // A get shows one row: changes to other rows while it was out don't touch it.
+    const ownKey = query.desc.method === 'get' ? entityKey(query.desc.resourceId) : undefined
+    const rebasePlan = planFetchRebase({
+      responseItems,
+      journalEvents:
+        ownKey === undefined
+          ? journalEvents
+          : journalEvents.filter(event => event.itemId === ownKey),
+      getId,
+      isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
+    })
 
-      const getId = this.#getIdReader(query.desc.serviceName)
-      const data = result.data
-      const responseItems = Array.isArray(data) ? data : data == null ? [] : [data]
-      // A get shows one row: changes to other rows while it was out don't touch it.
-      const ownKey = query.desc.method === 'get' ? entityKey(query.desc.resourceId) : undefined
-      const rebasePlan = planFetchRebase({
-        responseItems,
-        journalEvents:
-          ownKey === undefined
-            ? journalEvents
-            : journalEvents.filter(event => event.itemId === ownKey),
-        getId,
-        isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
-      })
-
-      const plan = buildFetchCommit({
+    const plan = buildFetchCommit({
+      service,
+      query,
+      result,
+      source,
+      rebasePlan,
+      pendingMutationEvents: this.#mutationExecutor.overlayEvents(query.desc.serviceName),
+      getId,
+      isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
+      meta: ('meta' in result ? result.meta : undefined) || this.#adapter.emptyMeta(),
+      fetchedAt,
+      sentAt,
+      ...(cause === undefined ? {} : { cause }),
+    })
+    for (const laneKey of plan.deferredMutationLaneKeys) {
+      this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
+    }
+    const visibleChanges = this.#applyEntityEvents(service, serviceName, plan.entityEvents)
+    commitQuery(service, plan.query)
+    execution.fetchedRevision = ++this.#fetchRevision
+    // Replay changes that arrived while the request was in flight.
+    if (plan.replayEvents.length > 0) {
+      replayFetchedQueryFromEvents({
         service,
-        query,
-        result,
-        source,
-        rebasePlan,
-        pendingMutationEvents: this.#mutationExecutor.overlayEvents(query.desc.serviceName),
-        getId,
-        isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
-        meta: ('meta' in result ? result.meta : undefined) || this.#adapter.emptyMeta(),
-        fetchedAt,
-        sentAt,
-        ...(cause === undefined ? {} : { cause }),
-      })
-      recheck = plan.recheck
-      for (const laneKey of plan.deferredMutationLaneKeys) {
-        this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
-      }
-      hadEffectiveJournalEvents = rebasePlan.events.length > 0 || plan.overlapped
-      shouldRefetch = this.#executions.get(queryId)?.followup !== undefined
-      const visibleChanges = this.#applyEntityEvents(service, serviceName, plan.entityEvents)
-      commitQuery(service, plan.query)
-      execution.fetchedRevision = ++this.#fetchRevision
-      // Replay changes that arrived while the request was in flight.
-      if (plan.replayEvents.length > 0) {
-        replayFetchedQueryFromEvents({
-          service,
-          queryId,
-          // A pending write was projected before this response rebased it: place its
-          // row by the value it has now, on top of what the server just said.
-          events: plan.replayEvents.map(event => {
-            if (event.mode !== 'optimistic' || event.type === 'removed') return event
-            const item = service.entities.get(event.itemId)
-            return item === undefined ? event : { ...event, item }
-          }),
-          touch,
-          getId,
-          itemAdded: meta => this.#adapter.itemAdded(meta),
-          itemRemoved: meta => this.#adapter.itemRemoved(meta),
-        })
-      }
-      if (source === 'server' && syncedAt !== undefined) {
-        this.#sync.recordAnswer(serviceName, queryId, syncedAt)
-      }
-      eventEffects.push(
-        ...this.#updateQueriesForEvents({
-          service,
-          serviceName: query.desc.serviceName,
-          processedEvents: visibleChanges,
-          // Another query's answer updates the rows a query shows, and never adds to them.
-          touch,
-          excludeQueryId: queryId,
+        queryId,
+        // A pending write was projected before this response rebased it: place its
+        // row by the value it has now, on top of what the server just said.
+        events: plan.replayEvents.map(event => {
+          if (event.mode !== 'optimistic' || event.type === 'removed') return event
+          const item = service.entities.get(event.itemId)
+          return item === undefined ? event : { ...event, item }
         }),
-      )
+        touch,
+        getId,
+        itemAdded: meta => this.#adapter.itemAdded(meta),
+        itemRemoved: meta => this.#adapter.itemRemoved(meta),
+      })
+    }
+    if (source === 'server' && syncedAt !== undefined) {
+      this.#sync.recordAnswer(serviceName, queryId, syncedAt)
+    }
+    const eventEffects = this.#updateQueriesForEvents({
+      service,
+      serviceName,
+      processedEvents: visibleChanges,
+      touch,
+      excludeQueryId: queryId,
     })
     this.#notify(touched)
 
-    // Fetch diffs share event publication with realtime, except they cannot
-    // trigger refetch-mode queries: a refetch-on-diff would cycle.
-    const publishedEffects = this.#publishServiceEventEffects(serviceName, eventEffects, 'none')
-    const serverMaintainedQueriesToRefetch = publishedEffects.reconcileQueryIds
-    for (const id of recheck) serverMaintainedQueriesToRefetch.add(id)
+    const requests: RefreshPlan = new Map()
+    this.#publishEffects(serviceName, eventEffects, requests)
+    for (const id of plan.recheck) this.#planRefresh(requests, id)
+    if (
+      (rebasePlan.events.length > 0 || plan.overlapped) &&
+      queryPolicy(query.maintenance).responseMode !== 'snapshot'
+    ) {
+      // Replay protects the visible answer, but cannot prove every page boundary.
+      this.#planRefresh(requests, queryId)
+    }
+    this.#finishFetch(queryId, inFlight, requests)
+    this.#requestAll(requests)
+  }
 
-    const query = this.#getQuery(queryId)
-    const shouldRunFollowup = this.#listenerCount(queryId) > 0
-    // Re-read followup after #notify / #publishServiceEventEffects so a re-entrant
-    // refetch started by a listener is not duplicated with a second concurrent fetch.
-    const liveHasFollowup = this.#executions.get(queryId)?.followup !== undefined
+  /** A listener may already have started the next read. Only the dispatch
+   * that still owns the token may consume its queued follow-up. */
+  #finishFetch(queryId: string, dispatch: symbol | undefined, requests?: RefreshPlan): void {
+    const execution = this.#executions.get(queryId)
+    if (!execution || execution.inFlight !== dispatch) {
+      requests?.delete(queryId)
+      return
+    }
+    const followup = execution.followup
+    if (!followup) return
 
-    if (liveHasFollowup && shouldRunFollowup) {
-      serverMaintainedQueriesToRefetch.delete(queryId)
-      this.#dispatch(queryId, this.#takeFollowupFetchContext(queryId))
-    } else if (shouldRefetch && !shouldRunFollowup) {
-      if (liveHasFollowup) this.#takeFollowupFetchContext(queryId)
-      if (
-        !this.#disposed &&
-        query &&
-        !query.state.isFetching &&
-        queryPolicy(query.maintenance).responseMode !== 'snapshot'
-      ) {
+    // The explicit follow-up also satisfies any automatic recheck for this read.
+    requests?.delete(queryId)
+    delete execution.followup
+    if (execution.listeners.size) {
+      this.#fetchRunner.dispatch(queryId, followup)
+    } else {
+      const query = this.#getQuery(queryId)
+      if (!query) return
+      if (query.state.error || queryPolicy(query.maintenance).responseMode !== 'snapshot') {
         this.#owe(queryId)
       }
-    } else if (
-      hadEffectiveJournalEvents &&
-      (!query || queryPolicy(query.maintenance).responseMode !== 'snapshot')
-    ) {
-      // Even exact replay cannot prove every server-maintained membership/order
-      // edge. One gated trailing reconciliation guarantees convergence.
-      serverMaintainedQueriesToRefetch.add(queryId)
     }
-
-    this.#requestAll(
-      new Map(
-        [...serverMaintainedQueriesToRefetch].map(id => [
-          id,
-          {
-            force: false,
-            ...(publishedEffects.reconcileCauses.has(id)
-              ? { causes: publishedEffects.reconcileCauses.get(id)! }
-              : {}),
-          },
-        ]),
-      ),
-    )
   }
 
   #fetchFailed({ queryId, error }: { queryId: string; error: Error }): void {
-    let shouldRefetch = false
-
+    const inFlight = this.#executions.get(queryId)?.inFlight
     const touched = this.#transactOverService(queryId, (service, query) => {
       if (!query) return
 
-      shouldRefetch = this.#executions.get(queryId)?.followup !== undefined
       commitQuery(service, {
-        ...query!,
+        ...query,
         state:
           query.state.status === 'success'
             ? { ...query.state, isFetching: false, error }
@@ -1181,18 +1142,7 @@ export class QueryStore<
       this.#owe(queryId)
     }
     this.#notify(touched)
-    if (this.#disposed) return
-
-    const liveHasFollowup = this.#executions.get(queryId)?.followup !== undefined
-    if (liveHasFollowup && this.#listenerCount(queryId) > 0) {
-      this.#dispatch(queryId, this.#takeFollowupFetchContext(queryId))
-    } else if (shouldRefetch && this.#listenerCount(queryId) === 0) {
-      if (liveHasFollowup) this.#takeFollowupFetchContext(queryId)
-      const current = this.#getQuery(queryId)
-      if (current && !current.state.isFetching) {
-        this.#owe(queryId)
-      }
-    }
+    this.#finishFetch(queryId, inFlight)
   }
 
   /** Discard an unsafe response and reconcile from a fresh journal cursor. */
@@ -1228,16 +1178,13 @@ export class QueryStore<
     if (this.#disposed || this.#realtime.has(serviceName)) return
     if (!this.#adapter.subscribe) return // Real-time not supported by this adapter
 
-    const created = (item: unknown) => this.#queueEvent(serviceName, { type: 'created', item })
-    const updated = (item: unknown) => this.#queueEvent(serviceName, { type: 'updated', item })
-    const patched = (item: unknown) => this.#queueEvent(serviceName, { type: 'patched', item })
-    const removed = (item: unknown) => this.#queueEvent(serviceName, { type: 'removed', item })
-
+    const on = (type: Event['type']) => (item: unknown) =>
+      this.#ingest(serviceName, { type, item }, 'realtime')
     const unsubscribe = this.#adapter.subscribe(serviceName, {
-      created,
-      updated,
-      patched,
-      removed,
+      created: on('created'),
+      updated: on('updated'),
+      patched: on('patched'),
+      removed: on('removed'),
     })
     this.#realtime.set(serviceName, unsubscribe)
   }
@@ -1256,99 +1203,60 @@ export class QueryStore<
     return cause
   }
 
-  /** Push an authoritative event onto the atomic queue. */
-  #enqueueAuthoritativeEvent(
+  #eventsFor(serviceName: string): ServiceBatch {
+    let events = this.#batch.get(serviceName)
+    if (!events) {
+      events = { incoming: [], applied: [], invalidations: [] }
+      this.#batch.set(serviceName, events)
+    }
+    return events
+  }
+
+  #ingest(
     serviceName: string,
     event: Event,
-    source: 'realtime' | 'mutation',
-    cause?: TraceCause,
-  ): void {
-    this.#eventQueue.push({
-      mode: 'server',
-      source,
-      serviceName,
-      type: event.type,
-      item: event.item,
-      ...(cause ? { cause } : {}),
-    })
-  }
-
-  /** Apply an event immediately — used for mutation results and optimistic writes. */
-  #processEvent(serviceName: string, event: Event, cause?: TraceCause): void {
-    this.#ingestAuthoritativeEvent(serviceName, event, {
-      immediate: true,
-      source: 'mutation',
-      ...(cause ? { cause } : {}),
-    })
-  }
-
-  /** Queue a realtime event for batched processing. */
-  #queueEvent(serviceName: string, event: Event): void {
-    this.#ingestAuthoritativeEvent(serviceName, event, {
-      immediate: false,
-      source: 'realtime',
-    })
-  }
-
-  #ingestAuthoritativeEvent(
-    serviceName: string,
-    event: Event,
-    context:
-      | { immediate: false; source: 'realtime' }
-      | { immediate: true; source: 'mutation'; cause?: TraceCause },
+    source: 'mutation' | 'realtime',
+    mutationCause?: TraceCause,
   ): void {
     if (this.#disposed) return
-    const items = Array.isArray(event.item) ? event.item : [event.item]
-    for (const item of items) {
+    const { type } = event
+    for (const item of Array.isArray(event.item) ? event.item : [event.item]) {
       const cause =
-        context.source === 'realtime'
-          ? this.#emitRealtime(serviceName, event.type, item)
-          : context.cause
-      if (context.source === 'realtime') {
-        const itemId = this.#getIdWarn(serviceName, item)
-        const realtimeEvent = { serviceName, type: event.type, item }
+        source === 'realtime' ? this.#emitRealtime(serviceName, type, item) : mutationCause
+      const trace = cause ? { cause } : {}
+      if (source === 'realtime' && type !== 'removed') {
+        const id = this.#getIdWarn(serviceName, item)
         if (
-          event.type !== 'removed' &&
-          itemId !== undefined &&
-          (isIdOnlyRealtimePayload(item, itemId) ||
-            this.#adapter.isInvalidationEvent?.(realtimeEvent) === true)
+          id !== undefined &&
+          (isIdOnlyRealtimePayload(item) ||
+            this.#adapter.isInvalidationEvent?.({ serviceName, type, item }) === true)
         ) {
-          this.#eventQueue.push({
+          this.#eventsFor(serviceName).invalidations.push({
             mode: 'invalidation',
             serviceName,
-            itemId: entityKey(itemId),
-            ...(cause === undefined ? {} : { cause }),
+            itemId: entityKey(id),
+            ...trace,
           })
           continue
         }
       }
-      this.#enqueueAuthoritativeEvent(
+      this.#eventsFor(serviceName).incoming.push({
+        mode: 'server',
+        source,
         serviceName,
-        { type: event.type, item },
-        context.source,
-        cause,
-      )
+        type,
+        item,
+        ...trace,
+      })
     }
 
-    if (this.#eventQueue.length === 0) return
-
-    if (context.immediate) {
-      this.#processQueuedEvents()
-      return
-    }
-
-    if (!this.#eventBatchProcessingTimer && !this.#processingEventQueue) {
-      // process all events in a short interval as a batch later
-      if (this.#eventBatchInterval) {
-        this.#eventBatchProcessingTimer = this.#clock.setTimeout(() => {
-          this.#eventBatchProcessingTimer = null
-          this.#processQueuedEvents()
-        }, this.#eventBatchInterval)
-      } else {
-        // batching is disabled, process each event immediately
-        this.#processQueuedEvents()
-      }
-    }
+    if (this.#flushingEvents || !this.#batch.size) return
+    if (source === 'mutation' || !this.#eventBatchInterval) this.#flushEvents()
+    else
+      this.#batchTimer ??= this.#clock.setTimeout(() => {
+        this.#batchTimer = null
+        this.#flushEvents()
+      }, this.#eventBatchInterval)
   }
 
   /** Both fetches and live events advance the same confirmed rows. A pending
@@ -1416,40 +1324,28 @@ export class QueryStore<
     })
   }
 
-  #publishServiceEventEffects(
+  #planRefresh(requests: RefreshPlan, queryId: string, cause?: TraceCause): void {
+    if (cause) requests.set(queryId, this.#telemetry.merge(requests.get(queryId), [cause]))
+    else if (!requests.has(queryId)) requests.set(queryId, undefined)
+  }
+
+  #publishEffects(
     serviceName: string,
     effects: readonly AppliedEventEffect[],
-    refetchPolicy: 'realtime' | 'none',
-  ): PublishedEventEffects {
-    const immediateReconciles = new Set<string>()
-    const reconcileCauses = new Map<string, TraceCause[]>()
-    const fallbackCauses = this.#telemetry.active
-      ? new Map<ProcessedCacheEvent, TraceCause | undefined>()
-      : undefined
-    const causeFor = (event: ProcessedCacheEvent): TraceCause | undefined => {
-      if (event.cause) return event.cause
-      if (!fallbackCauses) return undefined
-      if (!fallbackCauses.has(event)) {
-        fallbackCauses.set(event, this.#telemetry.fallbackCause(event))
-      }
-      return fallbackCauses.get(event)
-    }
-    const hasAuthoritative =
-      refetchPolicy === 'realtime' && effects.some(effect => effect.event.mode === 'server')
-    const addReconcile = (queryId: string, cause?: TraceCause) => {
-      immediateReconciles.add(queryId)
-      if (!cause) return
-      const merged = this.#telemetry.merge(reconcileCauses.get(queryId), [cause])
-      if (merged) reconcileCauses.set(queryId, merged)
-    }
-
-    for (const { event, reconcileQueryIds, queryEffects } of effects) {
-      const cause = causeFor(event)
+    requests: RefreshPlan,
+  ): void {
+    const hasServerChange = effects.some(
+      ({ event }) => event.mode === 'server' && event.source !== 'fetch',
+    )
+    for (const effect of effects) {
+      const { event, reconcileQueryIds, queryEffects } = effect
+      const cause = event.cause ?? this.#telemetry.fallbackCause(event)
+      if (cause) effect.cause = cause
       const deferred =
         event.mode === 'optimistic' &&
         this.#mutationExecutor.deferQueryIds(event.mutationLaneKey, reconcileQueryIds)
       if (!deferred) {
-        for (const queryId of reconcileQueryIds) addReconcile(queryId, cause)
+        for (const queryId of reconcileQueryIds) this.#planRefresh(requests, queryId, cause)
       }
 
       // Relational filters need projected dependency changes immediately so
@@ -1458,34 +1354,29 @@ export class QueryStore<
       const projectionSettled =
         event.mode === 'optimistic' &&
         !this.#mutationExecutor.deferProjection(event.mutationLaneKey, event)
-      this.#emitProcessedEvent(event)
-      if (projectionSettled) this.#emitProjectionSettlement(event)
+      deliver('processed-event', this.#processedEventListeners, event)
+      if (projectionSettled)
+        deliver('projection-settlement', this.#projectionSettlementListeners, event)
 
-      if (refetchPolicy === 'realtime') {
-        const refetchableQueryIds = this.#refetchableQueryIds(serviceName)
-        if (event.mode === 'server') {
-          for (const queryId of refetchableQueryIds) {
-            queryEffects?.set(queryId, 'reconcile')
-            addReconcile(queryId, cause)
-          }
-        } else if (event.mode === 'optimistic' && !hasAuthoritative) {
-          const deferred = this.#mutationExecutor.deferQueryIds(
-            event.mutationLaneKey,
-            refetchableQueryIds,
-          )
-          if (!deferred) {
-            for (const queryId of refetchableQueryIds) {
-              queryEffects?.set(queryId, 'reconcile')
-              addReconcile(queryId, cause)
-            }
-          }
-        }
+      // A fetch can repair a sibling's window, but must never trigger
+      // refetch-on-event queries recursively.
+      if (event.mode === 'local') continue
+      if (event.mode === 'server' && event.source === 'fetch') continue
+      if (event.mode === 'optimistic' && hasServerChange) continue
+      const ids = this.#refetchableQueryIds(serviceName)
+      if (
+        event.mode === 'optimistic' &&
+        this.#mutationExecutor.deferQueryIds(event.mutationLaneKey, ids)
+      )
+        continue
+      for (const id of ids) {
+        queryEffects?.set(id, 'reconcile')
+        this.#planRefresh(requests, id, cause)
       }
     }
 
-    for (const { event, queryEffects } of effects) {
+    for (const { event, cause, queryEffects } of effects) {
       if (!this.#telemetry.active) break
-      const cause = causeFor(event)
       this.#telemetry.emit({
         kind: 'cache:updated',
         ...(cause ? { traceId: cause.traceId } : {}),
@@ -1498,8 +1389,6 @@ export class QueryStore<
         queryEffects: [...(queryEffects ?? [])].map(([queryId, outcome]) => ({ queryId, outcome })),
       })
     }
-
-    return { reconcileQueryIds: immediateReconciles, reconcileCauses }
   }
 
   #cacheEventSource(
@@ -1515,178 +1404,71 @@ export class QueryStore<
     return cause ? { causes: [cause] } : {}
   }
 
-  #processQueuedEvents(): void {
-    if (
-      this.#processingEventQueue ||
-      (this.#eventQueue.length === 0 && this.#appliedEventQueue.length === 0)
-    ) {
-      return
-    }
-
-    this.#processingEventQueue = true
+  #flushEvents(): void {
+    if (this.#flushingEvents || !this.#batch.size) return
+    this.#flushingEvents = true
     try {
-      while (this.#eventQueue.length > 0 || this.#appliedEventQueue.length > 0) {
-        const eventsByService = groupEventsByService(this.#eventQueue)
-        const appliedEventsByService = groupEventsByService(this.#appliedEventQueue)
-        this.#eventQueue = []
-        this.#appliedEventQueue = []
-
-        const touchedQueryIds = new Set<string>()
-        const followups: Array<{
-          serviceName: string
-          effects: AppliedEventEffect[]
-          invalidations: RealtimeInvalidation[]
-        }> = []
-
-        // Apply every service's events before notifying anyone — the batch is the
-        // atomicity unit for observers. Notifying per service would let a relational
-        // query spanning services A and B compute a wasted intermediate snapshot
-        // after A's events but before B's, and non-React subscribers would observe
-        // the intermediate state.
-        const serviceNames = new Set([
-          ...Object.keys(eventsByService),
-          ...Object.keys(appliedEventsByService),
-        ])
-        for (const serviceName of serviceNames) {
-          const events: QueuedEvent[] = []
-          const invalidations: RealtimeInvalidation[] = []
-          for (const event of eventsByService[serviceName] ?? []) {
-            if (event.mode === 'invalidation') invalidations.push(event)
-            else events.push(event)
-          }
-          const appliedEvents = appliedEventsByService[serviceName] ?? []
-          let effects: AppliedEventEffect[] = []
-          const modifiedQueries = this.#transactOverServiceByName(serviceName, (service, touch) => {
-            const changes = this.#applyEntityEvents(service, serviceName, events)
-            effects = this.#updateQueriesForEvents({
-              service,
-              serviceName,
-              touch,
-              processedEvents: [...changes, ...appliedEvents],
-            })
-          })
-
-          for (const queryId of modifiedQueries) {
-            touchedQueryIds.add(queryId)
-          }
-          followups.push({
-            serviceName,
-            effects,
-            invalidations,
-          })
-        }
-
-        // Notify once per batch, after all services have applied.
-        for (const queryId of touchedQueryIds) {
-          this.#invokeListeners(queryId)
-        }
-        if (touchedQueryIds.size > 0) {
-          this.#invokeGlobalListeners()
-        }
-
-        for (const { serviceName, effects, invalidations } of followups) {
-          const publishedEffects = this.#publishServiceEventEffects(
-            serviceName,
-            effects,
-            'realtime',
-          )
-          // Server-maintained queries can't merge events locally: reconcile active
-          // ones through the gate (cooldown + hidden-tab deferral); the gate marks
-          // inactive cached ones pending so their next subscription reconciles.
-          this.#requestAll(
-            new Map(
-              [...publishedEffects.reconcileQueryIds].map(queryId => [
-                queryId,
-                publishedEffects.reconcileCauses.has(queryId)
-                  ? { causes: publishedEffects.reconcileCauses.get(queryId)! }
-                  : {},
-              ]),
-            ),
-          )
-          this.#publishRealtimeInvalidations(serviceName, invalidations)
-        }
-
-        // Trim only after every listener has seen the batch: relational filters
-        // resolve rows of other services from the cache while reacting.
-        for (const { serviceName, effects } of followups) {
-          this.#trimUnreferencedEntities(
-            serviceName,
-            effects.map(({ event }) => event.itemId),
-          )
-        }
+      while (this.#batch.size) {
+        // Events emitted by listeners belong to the next atomic batch.
+        const batch = this.#batch
+        this.#batch = new Map()
+        this.#commitBatch(batch)
       }
     } finally {
-      this.#processingEventQueue = false
+      this.#flushingEvents = false
     }
   }
 
-  #emitProcessedEvent(event: ProcessedCacheEvent): void {
-    for (const listener of this.#processedEventListeners) {
-      try {
-        listener(event)
-      } catch (error) {
-        this.#reportListenerError('processed-event', error)
-      }
+  #commitBatch(batch: ReadonlyMap<string, ServiceBatch>): void {
+    // Commit all services before a subscriber can read across a relationship.
+    const touched = new Set<string>()
+    const changes = Array.from(batch, ([serviceName, { incoming, applied, invalidations }]) => {
+      const service = this.#ensureService(serviceName)
+      const events = this.#applyEntityEvents(service, serviceName, incoming)
+      const effects = this.#updateQueriesForEvents({
+        service,
+        serviceName,
+        touch: id => touched.add(id),
+        processedEvents: applied.length ? events.concat(applied) : events,
+      })
+      return { serviceName, effects, invalidations }
+    })
+    this.#notify(touched)
+
+    // An invalidation and a changed row can both require the same page.
+    const requests: RefreshPlan = new Map()
+    for (const { serviceName, effects, invalidations } of changes) {
+      this.#publishEffects(serviceName, effects, requests)
+      this.#planInvalidations(serviceName, invalidations, requests)
     }
-  }
-
-  #publishRealtimeInvalidations(
-    serviceName: string,
-    invalidations: readonly RealtimeInvalidation[],
-  ): void {
-    if (invalidations.length === 0) return
-    const service = this.#state.get(serviceName)
-
-    const requests = new Map<string, { force: boolean; causes?: TraceCause[] }>()
-    if (service) {
-      for (const invalidation of invalidations) {
-        for (const query of service.queries.values()) {
-          if (query.config.skip || queryPolicy(query.maintenance).responseMode === 'snapshot')
-            continue
-          if (
-            query.desc.method === 'get' &&
-            entityKey(query.desc.resourceId) !== invalidation.itemId
-          ) {
-            continue
-          }
-          const current = requests.get(query.queryId)
-          const causes = this.#telemetry.merge(
-            current?.causes,
-            invalidation.cause ? [invalidation.cause] : undefined,
-          )
-          requests.set(query.queryId, {
-            force: current?.force === true,
-            ...(causes ? { causes: [...causes] } : {}),
-          })
-        }
-      }
-    }
-
     this.#requestAll(requests)
 
-    // Give cache-owning reconciliations the first opportunity to refresh the
-    // entity before dependent query graphs react to the invalidation.
-    for (const invalidation of invalidations) {
-      this.#emitRealtimeInvalidation(invalidation)
+    // Relation filters can still read other services until every listener ran.
+    for (const { invalidations } of batch.values()) {
+      for (const event of invalidations) deliver('invalidation', this.#invalidationListeners, event)
+    }
+    for (const { serviceName, effects } of changes) {
+      this.#trimUnreferencedEntities(
+        serviceName,
+        effects.map(({ event }) => event.itemId),
+      )
     }
   }
 
-  #emitRealtimeInvalidation(event: RealtimeInvalidation): void {
-    for (const listener of this.#invalidationListeners) {
-      try {
-        listener(event)
-      } catch (error) {
-        this.#reportListenerError('invalidation', error)
-      }
-    }
-  }
-
-  #emitProjectionSettlement(event: ProcessedProjectionEvent): void {
-    for (const listener of this.#projectionSettlementListeners) {
-      try {
-        listener(event)
-      } catch (error) {
-        this.#reportListenerError('projection-settlement', error)
+  #planInvalidations(
+    serviceName: string,
+    invalidations: readonly RealtimeInvalidation[],
+    requests: RefreshPlan,
+  ): void {
+    if (!invalidations.length) return
+    const service = this.#state.get(serviceName)
+    if (!service) return
+    for (const query of service.queries.values()) {
+      if (query.config.skip || queryPolicy(query.maintenance).responseMode === 'snapshot') continue
+      for (const event of invalidations) {
+        if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== event.itemId)
+          continue
+        this.#planRefresh(requests, query.queryId, event.cause)
       }
     }
   }
@@ -1782,13 +1564,13 @@ export class QueryStore<
   }
 
   /** Date every invalidation before planning a fetch that could satisfy a waiting get. */
-  #requestAll(
-    requests: ReadonlyMap<string, { force?: boolean; causes?: readonly TraceCause[] }>,
-  ): void {
+  #requestAll(requests: RefreshPlan): void {
+    if (!requests.size) return
     for (const queryId of requests.keys()) this.#require(queryId)
     const isGet = (id: string) => Number(this.#getQuery(id)?.desc.method === 'get')
     const ordered = [...requests].sort(([a], [b]) => isGet(a) - isGet(b))
-    for (const [queryId, options] of ordered) this.#reconciliation.request(queryId, options)
+    for (const [queryId, causes] of ordered)
+      this.#reconciliation.request(queryId, causes ? { causes } : {})
   }
 
   #emitReconcileDecision(
@@ -1902,9 +1684,11 @@ export class QueryStore<
   #notify(queryIds: Set<string>): void {
     if (queryIds.size === 0) return
     for (const queryId of queryIds) {
-      this.#invokeListeners(queryId)
+      const listeners = this.#executions.get(queryId)?.listeners
+      const state = this.getQueryState(queryId)
+      if (listeners && state) deliver('query', listeners, state)
     }
-    this.#invokeGlobalListeners()
+    deliver('global', this.#globalListeners, this.getState())
   }
 
   /**
@@ -1929,10 +1713,7 @@ export class QueryStore<
       const ids = this.#deferredNotifyQueryIds
       this.#deferredNotifyQueryIds = null
       if (!ids || ids.size === 0) return
-      for (const queryId of ids) {
-        this.#invokeListeners(queryId)
-      }
-      this.#invokeGlobalListeners()
+      this.#notify(ids)
     })
   }
 
@@ -1982,7 +1763,7 @@ export class QueryStore<
     if (serviceName !== undefined) this.#sync.forgetQuery(serviceName, queryId)
     this.#executions.delete(queryId)
     if (serviceName) this.#pruneService(serviceName)
-    if (removed) this.#invokeGlobalListeners()
+    if (removed) deliver('global', this.#globalListeners, this.getState())
   }
 
   #pruneService(serviceName: string): void {
@@ -2110,52 +1891,32 @@ export class QueryStore<
     }
   }
 
-  #invokeListeners(queryId: string): void {
-    const listeners = this.#executions.get(queryId)?.listeners
-    if (listeners) {
-      const state = this.getQueryState(queryId)
-      if (state) {
-        for (const listener of listeners) {
-          try {
-            listener(state)
-          } catch (error) {
-            this.#reportListenerError('query', error)
-          }
-        }
-      }
-    }
-  }
-
-  #addGlobalListener(fn: (state: Map<string, ServiceState<TMeta>>) => void): () => void {
-    this.#globalListeners.add(fn)
-    return () => {
-      this.#globalListeners.delete(fn)
-    }
-  }
-
-  #invokeGlobalListeners(): void {
-    const state = this.getState()
-    for (const listener of this.#globalListeners) {
-      try {
-        listener(state)
-      } catch (error) {
-        this.#reportListenerError('global', error)
-      }
-    }
-  }
-
-  #reportListenerError(
-    kind: 'query' | 'global' | 'processed-event' | 'invalidation' | 'projection-settlement',
-    error: unknown,
-  ): void {
-    try {
-      console.error(`figbird: ${kind} listener threw`, error)
-    } catch {
-      // Error reporting must never re-enter or abort the store's update loop.
-    }
-  }
-
   #listenerCount(queryId: string): number {
     return this.#executions.get(queryId)?.listeners.size ?? 0
+  }
+}
+
+function subscribe<T>(listeners: Set<(value: T) => void>, fn: (value: T) => void): () => void {
+  listeners.add(fn)
+  return () => {
+    listeners.delete(fn)
+  }
+}
+
+function deliver<T>(
+  kind: 'query' | 'global' | 'processed-event' | 'invalidation' | 'projection-settlement',
+  listeners: ReadonlySet<(value: T) => void>,
+  value: T,
+): void {
+  for (const listener of listeners) {
+    try {
+      listener(value)
+    } catch (error) {
+      try {
+        console.error(`figbird: ${kind} listener threw`, error)
+      } catch {
+        // A broken error reporter must not abort the batch either.
+      }
+    }
   }
 }
