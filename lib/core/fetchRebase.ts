@@ -1,6 +1,12 @@
 import type { FetchResponseMode } from './queryMaintenance.js'
 import { CappedBuffer } from './cappedBuffer.js'
-import { entityKey, type EntityKey, type ItemId, type ProcessedCacheEvent } from './queryTypes.js'
+import {
+  entityKey,
+  isFetchedValue,
+  type EntityKey,
+  type ItemId,
+  type ProcessedCacheEvent,
+} from './queryTypes.js'
 
 /** Maximum retained events per service while one or more fetches are in flight. */
 export const MAX_FETCH_JOURNAL_EVENTS = 1024
@@ -126,11 +132,7 @@ export function planFetchRebase({
   // A sibling response updates only rows the query actually returned. An
   // unrelated get finishing in parallel cannot invalidate the whole list.
   const relevant = journalEvents.filter(
-    event =>
-      event.mode !== 'server' ||
-      event.source !== 'fetch' ||
-      event.type === 'removed' ||
-      responseItemsById.has(event.itemId),
+    event => !isFetchedValue(event) || responseItemsById.has(event.itemId),
   )
   const latestJournalEventById = new Map<EntityKey, ProcessedCacheEvent>()
   for (const event of relevant) {

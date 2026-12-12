@@ -46,7 +46,8 @@ truth for us, and Figbird is built around it.
 2. **Membership comes from the server.** A query's rows are the ones its own server response
    returned, maintained by events. The entity store shares row *values* between queries. It
    never shares *membership*: a response updates the rows other queries already show, but it
-   adds no row to another query's list, and no list answers for another query.
+   adds no row to another query's list, and no list answers for another query. A verified
+   deletion affects every live query that might have counted the row, even off screen.
 
 3. **Events are hints, not a log.** An event may patch a row everywhere it is shown. It may
    update a list when the effect is provable from what the list already holds. Otherwise it
