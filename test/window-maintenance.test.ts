@@ -334,7 +334,7 @@ test('create sorting into a full window inserts and evicts the overflow row', as
   unsub()
 })
 
-test('create sorting past a full window adjusts total only', async t => {
+test('a create past a full window rechecks a total that includes unseen rows', async t => {
   const { figbird, notes } = createApp()
   const { texts, total, unsub } = await watch(figbird, { $sort: { rank: 1 }, $limit: 3 })
   const finds = notes.counts.find
@@ -342,7 +342,7 @@ test('create sorting past a full window adjusts total only', async t => {
   serverCreate(notes, { id: 5, text: 'z', rank: 99, tag: 'x', updatedAt: 1 })
   await settle()
 
-  t.is(notes.counts.find, finds)
+  t.is(notes.counts.find, finds + 1)
   t.deepEqual(texts(), ['a', 'b', 'c'])
   t.is(total(), 5)
   unsub()
@@ -462,9 +462,10 @@ test('a configured compare places creates like the backend orders them', async t
   const finds = notes.counts.find
 
   serverCreate(notes, { id: 5, text: 'n', rank: null, tag: 'x', updatedAt: 1 })
+  t.deepEqual(texts(), ['a', 'b', 'c'], 'the off-page row never displaces a visible row')
   await settle()
 
-  t.is(notes.counts.find, finds)
+  t.is(notes.counts.find, finds + 1, 'only the total needs verification')
   t.deepEqual(texts(), ['a', 'b', 'c'])
   t.is(total(), 5)
   unsub()
@@ -539,24 +540,24 @@ test('a create tied with the boundary row of a full window refetches', async t =
 // A find without `$limit` against a paginated service gets the server's default page
 // size. A page the server truncated is a window, not the complete result.
 
-test('server page cap: a $sort-only page refills after a removal and ignores creates past it', async t => {
+test('server page cap: a $sort-only page checks off-page totals and refills after a removal', async t => {
   const { figbird, notes } = createApp({ defaultLimit: 2 })
   const { texts, total, unsub } = await watch(figbird, { $sort: { rank: 1 } })
   t.deepEqual(texts(), ['a', 'b'])
   t.is(total(), 4)
   const finds = notes.counts.find
 
-  // Sorts strictly past the full page: only the total changes.
+  // The new row sorts beyond the visible page and may already be counted.
   serverCreate(notes, { id: 9, text: 'z', rank: 9, tag: 'x', updatedAt: 1 })
   await settle()
-  t.is(notes.counts.find, finds)
+  t.is(notes.counts.find, finds + 1)
   t.deepEqual(texts(), ['a', 'b'])
   t.is(total(), 5)
 
   // The row that slides into the page is unseen, so the removal refetches.
   serverRemove(notes, 1)
   await settle()
-  t.is(notes.counts.find, finds + 1)
+  t.is(notes.counts.find, finds + 2)
   t.deepEqual(texts(), ['b', 'c'])
   t.is(total(), 4)
   unsub()
@@ -977,3 +978,104 @@ test('underfilled final offset page does not decrement total on out-of-range rem
   t.is(page.total(), 4)
   t.deepEqual(page.texts(), ['c', 'd'])
 })
+
+test('an unseen row leaving a filter refreshes both the count and a full first page', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+  const count = await watch(figbird, { tag: 'x', $limit: 0 })
+  const page = await watch(figbird, { tag: 'x', $limit: 2, $sort: { rank: 1 } })
+  t.is(count.total(), 4)
+  serverPatch(notes, { id: 4, rank: 4, text: 'd', tag: 'y', updatedAt: 2 })
+  await flushTasks()
+  t.is(count.total(), 3)
+  t.is(page.total(), 3)
+  t.deepEqual(page.texts(), ['a', 'b'])
+})
+
+test('a fetch before a patch event still shifts an offset page when an earlier row leaves', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+  const list = await watch(figbird, {})
+  const page = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $skip: 1, $limit: 2 })
+  t.deepEqual(page.texts(), ['b', 'c'])
+  const changed = { ...seed()[1]!, tag: 'y', updatedAt: 2 }
+  notes.data[1] = changed
+  await list.refetch()
+  await flushTasks()
+  notes.emit('patched', changed)
+  await flushTasks()
+  t.deepEqual(page.texts(), ['c', 'd'])
+  t.is(page.total(), 3)
+})
+
+test('a row first seen by a sibling fetch may still be new to a filtered count', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+  notes.data[4] = { ...seed()[4]!, tag: 'y' }
+  const page = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 2 })
+  t.is(page.total(), 3)
+  const changed = { ...seed()[4]!, updatedAt: 2 }
+  notes.data[4] = changed
+  await watch(figbird, { id: 4 })
+  notes.emit('patched', { ...changed })
+  await flushTasks()
+  t.is(page.total(), 4)
+})
+
+for (const optimistic of [true, false]) {
+  test(`an off-page write and its echo leave an unrelated filtered page alone (optimistic: ${optimistic})`, async t => {
+    const { figbird, notes } = createApp()
+    t.teardown(() => figbird.dispose())
+    notes.data[4] = { ...seed()[4]!, tag: 'y' }
+    await watch(figbird, { id: 4 })
+    const page = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 2 })
+    const finds = notes.counts.find
+    const mutation = optimistic ? figbird.m.notes : figbird.m.notes.confirmed
+    await mutation.patch(4, { text: 'updated' })
+    await flushTasks()
+    t.is(page.total(), 3)
+    t.is(notes.counts.find - finds, 0)
+  })
+}
+
+test('patching an uncached row into the first page does not count it a second time', async t => {
+  const { figbird, notes } = createApp()
+  t.teardown(() => figbird.dispose())
+  const page = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 2 })
+  notes.patch = async () => {
+    const changed = { ...seed()[4]!, rank: 0, updatedAt: 2 }
+    notes.data[4] = changed
+    return changed
+  }
+  await figbird.m.notes.patch(4, { rank: 0 })
+  await flushTasks()
+  t.deepEqual(page.texts(), ['d', 'a'])
+  t.is(page.total(), 4)
+})
+
+for (const type of ['created', 'patched'] as const) {
+  test(`a page can already count an unseen row before its ${type} event arrives`, async t => {
+    const { figbird, notes } = createApp()
+    t.teardown(() => figbird.dispose())
+    if (type === 'patched') {
+      notes.data[4] = { ...seed()[4]!, tag: 'y' }
+      await watch(figbird, { id: 4 })
+    } else {
+      delete notes.data[4]
+    }
+    const page = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 2 })
+    const count = await watch(figbird, { tag: 'x', $limit: 0 })
+    t.is(page.total(), 3)
+    const row = { ...seed()[4]!, updatedAt: 2 }
+    notes.data[4] = row
+    page.refetch()
+    count.refetch()
+    await flushTasks()
+    t.is(page.total(), 4)
+    t.is(count.total(), 4)
+    notes.emit(type, row)
+    await flushTasks()
+    t.is(page.total(), 4)
+    t.is(count.total(), 4)
+  })
+}

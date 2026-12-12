@@ -72,20 +72,12 @@ interface CacheEventBase {
 export type OptimisticOverlayEntry = { kind: 'upsert'; item: unknown } | { kind: 'delete' }
 
 /** Internal entity changes waiting at the store's atomic event boundary. */
-export type QueuedEvent =
-  | (CacheEventBase & {
-      mode: 'server'
-      source: 'realtime' | 'mutation' | 'fetch'
-      /** For a fetched row, the replica's stamp of the request that returned it. */
-      sentAt?: number
-    })
-  | (CacheEventBase & {
-      mode: 'optimistic'
-      mutationLaneKey: string
-      hasOptimistic: boolean
-      /** Confirmed server update to commit to the replica in the same atomic batch. */
-      syncedUpdate?: { type: EventType; item: unknown }
-    })
+export type QueuedEvent = CacheEventBase & {
+  mode: 'server'
+  source: 'realtime' | 'mutation' | 'fetch'
+  /** For a fetched row, the replica's stamp of the request that returned it. */
+  sentAt?: number
+}
 
 /**
  * A realtime event after it has been applied to the entity cache. Carries the
@@ -94,10 +86,7 @@ export type QueuedEvent =
  */
 interface ProcessedEventBase extends CacheEventBase {
   previousItem: unknown | null
-  /**
-   * `previousItem` was cached before the service last may have missed changes and
-   * not confirmed since, so it does not say what the row was on the server.
-   */
+  /** The cached copy may predate missed changes or already include this event. */
   previousUnconfirmed?: true
   /** Always defined — events whose item has no resolvable id are never applied. */
   itemId: EntityKey
@@ -193,9 +182,9 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
   /** Default page size proven by a truncated server response for this query. */
   observedPageCap?: number | undefined
   /**
-   * The server's last answer held a row the query's own filter rejects, so the filter
+   * A server answer held a row the query's own filter rejects, so the filter
    * means something only the server can evaluate (a parameter that is not a field of
-   * the rows). Until an answer says otherwise the filter decides nothing locally: the
+   * the rows). For this query lifetime the filter decides nothing locally: the
    * query keeps the rows the server gave it, asks again when an event may have changed
    * them, and answers no other read.
    */

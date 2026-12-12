@@ -1,3 +1,4 @@
+import type { EntityReplica } from './entityReplica.js'
 import type { Adapter, AdapterTransactionOperation } from '../adapters/adapter.js'
 import { normalizeError } from './errors.js'
 import { GatedMutationAttempt } from './gatedMutationAttempt.js'
@@ -7,9 +8,7 @@ import {
   type MutationLane,
   type MutationOutcome,
   type LaneSettlement,
-  type ProjectionChange,
   type ReleasedLaneEffects,
-  type AuthoritativeTransition,
 } from './mutationLanes.js'
 import { MutationTracker, type MutationActivity } from './mutationTracker.js'
 import {
@@ -28,21 +27,18 @@ import {
   type Event,
   type TraceCause,
   type ProcessedProjectionEvent,
+  type ProcessedServerEvent,
 } from './queryTypes.js'
 
 type MutationAdapter = Pick<Adapter, 'mutate' | 'transaction' | 'getId' | 'isItemStale'>
 
 /** Cache effects are applied by the store at its atomic event boundary. */
 export interface MutationCache {
-  getEntity(serviceName: string, id: ItemId): unknown
+  replica(serviceName: string): EntityReplica
   ingest(serviceName: string, event: Event, cause?: TraceCause): void
-  project(change: ProjectionChange, immediate: boolean, cause?: TraceCause): boolean
+  project(change: ProcessedProjectionEvent | null, immediate: boolean, cause?: TraceCause): void
   settle(
-    settlement: Pick<
-      LaneSettlement<QueuedMutation>,
-      'authoritativeEvent' | 'projection' | 'alreadyProjected'
-    >,
-    publishAuthoritative: boolean,
+    settlement: Pick<LaneSettlement<QueuedMutation>, 'authoritativeEvent' | 'visibleEvent'>,
     cause?: TraceCause,
   ): void
   flush(): void
@@ -141,6 +137,7 @@ export class MutationExecutor {
     this.#telemetry = telemetry
     this.#foreignKeys = foreignKeys
     this.#mutationLanes = new MutationLanes(
+      cache.replica,
       item => this.#peekId(item),
       (current, next) => this.#adapter.isItemStale(current, next),
     )
@@ -167,18 +164,8 @@ export class MutationExecutor {
     return this.#mutationLanes.hasOptimisticCreate(serviceName, id)
   }
 
-  acceptAuthoritative(
-    serviceName: string,
-    type: Event['type'],
-    item: unknown,
-  ): { handled: false } | { handled: true; transition: AuthoritativeTransition | null } {
-    const id = this.#peekId(item)
-    const lane = id === undefined ? undefined : this.#mutationLanes.get(serviceName, id)
-    if (!lane) return { handled: false }
-    return {
-      handled: true,
-      transition: this.#mutationLanes.acceptAuthoritative(lane, type, item),
-    }
+  rebase(event: ProcessedServerEvent, previousVisible: unknown) {
+    return this.#mutationLanes.rebase(event, previousVisible)
   }
 
   overlayEvents(serviceName: string): ProcessedProjectionEvent[] {
@@ -244,11 +231,7 @@ export class MutationExecutor {
 
     this.#applyReceivedEvents()
     for (const operation of planned) {
-      const lane = this.#mutationLanes.ensure(
-        operation.desc.serviceName,
-        operation.id,
-        this.#cache.getEntity(operation.desc.serviceName, operation.id),
-      )
+      const lane = this.#mutationLanes.ensure(operation.desc.serviceName, operation.id)
       const entry: QueuedMutation = {
         desc: operation.desc,
         args: operation.args,
@@ -500,12 +483,7 @@ export class MutationExecutor {
     })
   }
 
-  /**
-   * Run before a lane takes its base from the cache. A realtime event received
-   * before the lane existed waits in the batch window as a plain cache write, so
-   * the lane never hears of it: the write would project over the older record and
-   * a rollback would restore that record, losing the remote change.
-   */
+  /** Rebase against every update received before a write starts or settles. */
   #applyReceivedEvents(): void {
     this.#cache.flush()
   }
@@ -519,11 +497,7 @@ export class MutationExecutor {
     control?: ScheduledMutationControl,
   ): RegisteredMutation {
     this.#applyReceivedEvents()
-    const lane = this.#mutationLanes.ensure(
-      desc.serviceName,
-      id,
-      this.#cache.getEntity(desc.serviceName, id),
-    )
+    const lane = this.#mutationLanes.ensure(desc.serviceName, id)
 
     const entry: QueuedMutation = {
       desc,
@@ -586,7 +560,7 @@ export class MutationExecutor {
       tryUpdate: next => {
         if (!entry.attempt.pending) return false
         const projection = this.#mutationLanes.replaceTail(lane, entry, next)
-        if (!projection) return false
+        if (projection === undefined) return false
         entry.args = this.#buildMutationArgs(next)
         // Merged data can name a record that is still being created.
         if (this.#awaitReferencedCreates(next, write)) entry.attempt.whenReady(onReady)
@@ -792,6 +766,7 @@ export class MutationExecutor {
     outcome: { ok: true; results: readonly unknown[] } | { ok: false; error: Error },
   ): void {
     if (transaction.status !== 'running') return
+    this.#applyReceivedEvents()
     transaction.status = 'settled'
     const lanes = new Set<MutationLane>()
     transaction.entries.forEach(({ lane, entry }, index) => {
@@ -840,6 +815,7 @@ export class MutationExecutor {
     cause?: TraceCause,
   ): void {
     if (!entry.attempt.cancel(error)) return
+    this.#applyReceivedEvents()
     const lanes = new Set([lane])
     const settlement = this.#mutationLanes.abort(lane, entry, error)
     if (settlement) {
@@ -856,6 +832,7 @@ export class MutationExecutor {
     outcome: { ok: true; item: unknown } | { ok: false; error: Error },
     cause?: TraceCause,
   ): void {
+    this.#applyReceivedEvents()
     const settlement = this.#mutationLanes.settle(lane, entry, outcome)
     if (!settlement) return
 
@@ -874,7 +851,7 @@ export class MutationExecutor {
   ): void {
     lanes.add(lane)
 
-    this.#cache.settle(settlement, !this.#mutationLanes.peekNext(lane), cause)
+    this.#cache.settle(settlement, cause)
 
     this.#cancelSettledDependants(lane, entry, outcome, settlement.cancelled, lanes)
     if (!outcome.ok) this.#abortReferencingWrites(lane, entry, lanes)

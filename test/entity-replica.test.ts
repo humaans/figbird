@@ -232,3 +232,30 @@ test('a fetched row is confirmed when it lands, and is not current if sent befor
   fetched({ id: 1, title: 'fresh', count: 1 }, beforeGap)
   t.true(replica.isCurrent('1'))
 })
+
+test('a stale create proves membership without confirming the cached row after a gap', t => {
+  const replica = new EntityReplica()
+  const fresh = { id: 1, title: 'current', count: 1, updatedAt: 2 }
+  replica.writeSynced('1', fresh)
+  replica.invalidate()
+  const sentAt = replica.stamp()
+  const processedEvents: ProcessedCacheEvent[] = []
+  replica.applyEvents({
+    serviceName: 'notes',
+    events: [
+      {
+        mode: 'server',
+        source: 'realtime',
+        serviceName: 'notes',
+        type: 'created',
+        item: { ...fresh, updatedAt: 1 },
+      },
+    ],
+    getId,
+    isItemStale,
+    processedEvents,
+  })
+  t.like(processedEvents[0], { membershipOnly: true, item: fresh })
+  t.false(replica.isCurrent('1'))
+  t.false(replica.confirmedSince('1', sentAt))
+})

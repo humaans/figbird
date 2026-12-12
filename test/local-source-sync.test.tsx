@@ -1,6 +1,8 @@
 import test from 'ava'
 import { EventEmitter } from 'node:events'
 import { createHooks, createSchema, FeathersAdapter, Figbird, service } from '../lib'
+import { flushTasks } from './clock'
+import { deferred } from './mutation-test-helpers'
 import { createTestApp, mockFeathers, waitFor, waitForEmissions, type TestItem } from './helpers'
 
 interface Person extends TestItem {
@@ -183,6 +185,40 @@ for (const kind of ['patch', 'remove'] as const) {
 }
 
 for (const trigger of ['reconnect', 'refetch(service)'] as const) {
+  test(`only gets of rows already on a slow page wait for it after ${trigger}`, async t => {
+    const { figbird, io, people } = app(t)
+    const page = await load(t, figbird.query(q.people.where({ id: 2 }).limit(1)))
+    const adaRef = await load(t, figbird.query(q.people.get(1)))
+    const graceRef = await load(t, figbird.query(q.people.get(2)))
+    const { get, find } = people.counts
+    const release = deferred<void>()
+    const findPage = people.find.bind(people)
+    people.find = async params => {
+      const result = await findPage(params)
+      await release.promise
+      return result
+    }
+    people.data[1] = { ...ada, name: 'Ada L.' }
+    people.data[2] = { ...grace, name: 'Grace H.' }
+
+    if (trigger === 'reconnect') io.emit('reconnect')
+    else figbird.refetch('people')
+    await waitFor(() => people.counts.find > find, 'the page request')
+    await flushTasks()
+    try {
+      t.true(page.getSnapshot().isFetching)
+      t.is(adaRef.getSnapshot().data?.name, 'Ada L.')
+      t.is(graceRef.getSnapshot().data?.name, 'Grace')
+      t.is(people.counts.get - get, 1)
+    } finally {
+      release.resolve()
+    }
+    await waitFor(() => graceRef.getSnapshot().data?.name === 'Grace H.', 'the covered get')
+    await flushTasks()
+    t.is(people.counts.get - get, 1)
+    t.is(people.counts.find - find, 1)
+  })
+
   test(`gets of rows a list brings back need no request of their own after ${trigger}`, async t => {
     const { figbird, io, people } = app(t)
     const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))

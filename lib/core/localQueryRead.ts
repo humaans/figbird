@@ -7,7 +7,6 @@ import {
   queryOfParams,
   type EntityKey,
   type FindQueryConfig,
-  type GetQueryConfig,
   type ItemId,
   type Query,
   type ServiceState,
@@ -56,10 +55,11 @@ function cachedGetRow<TMeta extends Record<string, unknown>>(
 ): { service: ServiceState<TMeta>; id: ItemId; entity: unknown } | null {
   const desc = query.desc
   if (desc.method !== 'get') return null
-  if (query.maintenance.classification !== 'get') return null
-  const config = query.config as GetQueryConfig<unknown, unknown>
-  if (config.server || config.fetchPolicy === 'network-only') return null
-
+  if (
+    query.maintenance.classification !== 'get' ||
+    queryPolicy(query.maintenance).rowSource !== 'entities'
+  )
+    return null
   const service = ctx.service(desc.serviceName)
   const entity = service?.entities.get(entityKey(desc.resourceId))
   if (!service || entity === undefined) return null
@@ -117,36 +117,34 @@ function* rowOwners<TMeta extends Record<string, unknown>>(
       owner?.fetchedAt !== undefined &&
       owner.state.status === 'success' &&
       owner.state.error === null &&
-      !owner.maintenance.isProjection &&
-      queryPolicy(owner.maintenance).responseMode !== 'snapshot'
+      owner.rows.kind === 'entities'
     ) {
       yield owner
     }
   }
 }
 
-/**
- * For a get that owes a refetch: whether another query's answer already brought its
- * row back from the server since the get was asked to check.
- *
- * Returns the count that answer was requested at, `'unconfirmed'` when the row is
- * cached but nothing has confirmed it since, and null when the get can't be read from
- * a cached row at all.
- */
-export function confirmedGet<TMeta extends Record<string, unknown>>(
+type GetRefresh = { kind: 'confirmed'; at: number } | { kind: 'wait' } | { kind: 'fetch' }
+
+/** A pending find can save a get only if it already holds that row. */
+export function planGetRefresh<TMeta extends Record<string, unknown>>(
   query: Query<unknown, TMeta, unknown>,
   ctx: LocalReadContext<TMeta>,
-): number | 'unconfirmed' | null {
-  if (query.state.status !== 'success' || query.state.error !== null) return null
+  hasRequest: (queryId: string) => boolean,
+): GetRefresh {
+  if (query.state.status !== 'success' || query.state.error !== null) return { kind: 'fetch' }
   const cached = cachedGetRow(query, ctx)
-  if (!cached) return null
+  if (!cached) return { kind: 'fetch' }
   let confirmedAt: number | undefined
+  let waiting = false
   for (const owner of rowOwners(cached.service, cached.id)) {
     if (owner.queryId === query.queryId) continue
     const at = ctx.sync.answeredSince(query.desc.serviceName, owner.queryId, query.queryId)
     if (at !== undefined && (confirmedAt === undefined || at > confirmedAt)) confirmedAt = at
+    if (owner.desc.method === 'find' && hasRequest(owner.queryId)) waiting = true
   }
-  return confirmedAt ?? 'unconfirmed'
+  if (confirmedAt !== undefined) return { kind: 'confirmed', at: confirmedAt }
+  return waiting ? { kind: 'wait' } : { kind: 'fetch' }
 }
 
 /**

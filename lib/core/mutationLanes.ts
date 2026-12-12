@@ -7,16 +7,7 @@ import {
   type ProcessedServerEvent,
   type TraceCause,
 } from './queryTypes.js'
-import { datesToIso } from './wireDates.js'
-
-export const ABSENT = Symbol('figbird.absent')
-export type ProjectedEntity = unknown | typeof ABSENT
-
-interface OptimisticData {
-  data: unknown
-  /** An explicit optimistic item, which replaces the entity rather than patching it. */
-  explicit: boolean
-}
+import type { EntityReplica } from './entityReplica.js'
 
 export interface MutationLaneEntry {
   desc: MutationDescriptor
@@ -32,8 +23,6 @@ export interface MutationLane {
 }
 
 interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLane {
-  base: ProjectedEntity
-  visible: ProjectedEntity
   lastPresent: unknown | null
   entries: TEntry[]
   running: boolean
@@ -45,28 +34,12 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
   deferredProjection: ProcessedProjectionEvent | null
 }
 
-export interface ProjectionChange {
-  lane: MutationLane
-  previous: ProjectedEntity
-  next: ProjectedEntity
-  /** Whether the lane still holds optimistic entries masking confirmed state. */
-  hasOptimistic: boolean
-  membershipOnly?: true
-}
-
-export interface AuthoritativeTransition {
-  projection: ProjectionChange
-  event: ProcessedServerEvent
-}
-
 export type MutationOutcome = { ok: true; item: unknown } | { ok: false; error: Error }
 
 export interface LaneSettlement<TEntry extends MutationLaneEntry> {
-  projection: ProjectionChange
+  visibleEvent: ProcessedServerEvent | ProcessedProjectionEvent | null
   cancelled: TEntry[]
   authoritativeEvent: ProcessedServerEvent | null
-  /** True when the settling entry already projected a visible cache transition on enqueue. */
-  alreadyProjected: boolean
 }
 
 export interface ReleasedLaneEffects {
@@ -74,18 +47,20 @@ export interface ReleasedLaneEffects {
   queryIds: ReadonlySet<string>
 }
 
-/** Owns each entity's confirmed base and every transition of its mutation queue. */
+/** Orders writes and tracks their transport and settlement. Row values live in EntityReplica. */
 export class MutationLanes<TEntry extends MutationLaneEntry> {
   readonly #lanes = new Map<string, MutationLaneState<TEntry>>()
   readonly #getId: (item: unknown) => ItemId | undefined
   readonly #isItemStale: (current: unknown, next: unknown) => boolean
-  readonly #wireForms = new WeakMap<MutationDescriptor, OptimisticData>()
+  readonly #replica: (serviceName: string) => EntityReplica
   readonly #projectedEntries = new WeakSet<TEntry>()
 
   constructor(
+    replica: (serviceName: string) => EntityReplica,
     getId: (item: unknown) => ItemId | undefined,
     isItemStale: (current: unknown, next: unknown) => boolean,
   ) {
+    this.#replica = replica
     this.#getId = getId
     this.#isItemStale = isItemStale
   }
@@ -107,18 +82,16 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     return [...this.#require(lane).entries].reverse().find(entry => entry.desc.method === 'create')
   }
 
-  ensure(serviceName: string, id: ItemId, cached: unknown): MutationLane {
+  ensure(serviceName: string, id: ItemId): MutationLane {
     const key = this.#key(serviceName, id)
     let lane = this.#lanes.get(key)
     if (lane) return lane
 
-    const base = cached ?? ABSENT
+    const cached = this.#replica(serviceName).getSynced(entityKey(id))
     lane = {
       key,
       serviceName,
       id,
-      base,
-      visible: base,
       lastPresent: cached ?? null,
       entries: [],
       running: false,
@@ -131,11 +104,14 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     return lane
   }
 
-  enqueue(lane: MutationLane, entry: TEntry): ProjectionChange {
+  enqueue(lane: MutationLane, entry: TEntry): ProcessedProjectionEvent | null {
     const state = this.#require(lane)
     state.entries.push(entry)
-    const change = this.#reproject(state)
-    if (entry.optimistic && change.previous !== change.next) {
+    const change = this.#reproject(
+      state,
+      this.#replica(state.serviceName).getVisible(entityKey(state.id)),
+    )
+    if (entry.optimistic && change) {
       this.#projectedEntries.add(entry)
     }
     return change
@@ -155,12 +131,15 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     lane: MutationLane,
     entry: TEntry,
     desc: MutationDescriptor,
-  ): ProjectionChange | null {
+  ): ProcessedProjectionEvent | null | undefined {
     const state = this.#require(lane)
-    if (state.entries.at(-1) !== entry) return null
+    if (state.entries.at(-1) !== entry) return undefined
     entry.desc = desc
-    const change = this.#reproject(state)
-    if (entry.optimistic && change.previous !== change.next) {
+    const change = this.#reproject(
+      state,
+      this.#replica(state.serviceName).getVisible(entityKey(state.id)),
+    )
+    if (entry.optimistic && change) {
       this.#projectedEntries.add(entry)
     }
     return change
@@ -232,6 +211,12 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     }
     let authoritativeEvent: ProcessedServerEvent | null = null
 
+    const replica = this.#replica(state.serviceName)
+    const key = entityKey(state.id)
+    const hadOverlay = replica.hasOverlay(key)
+    const previous = replica.getVisible(key)
+    const previousItem = replica.getSynced(key) ?? null
+    const previousUnconfirmed = replica.hasSynced(key) && !replica.isCurrent(key)
     const removedDuring = state.removedDuring === entry
     if (removedDuring) state.removedDuring = undefined
     // Realtime can overtake the response: a newer patch or a later removal of the
@@ -239,14 +224,14 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const superseded =
       outcome.ok &&
       entry.desc.method !== 'remove' &&
-      (removedDuring || this.#isStale(state, outcome.item))
+      (removedDuring || (previousItem !== null && this.#isItemStale(previousItem, outcome.item)))
 
     if (outcome.ok && !superseded) {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
-      const previousItem = state.base === ABSENT ? null : state.base
       const eventItem =
         entry.desc.method === 'remove' ? (outcome.item ?? state.lastPresent) : outcome.item
-      this.#setBase(state, type, outcome.item)
+      if (type === 'removed') replica.deleteSynced(key)
+      else replica.writeSynced(key, outcome.item)
       if (eventItem !== null && eventItem !== undefined) {
         authoritativeEvent = {
           mode: 'server',
@@ -255,61 +240,54 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
           type,
           item: eventItem,
           previousItem,
-          itemId: entityKey(state.id),
+          itemId: key,
+          ...(previousUnconfirmed ? { previousUnconfirmed: true } : {}),
           ...(entry.cause === undefined ? {} : { cause: entry.cause }),
         }
       }
     }
 
-    return {
-      projection: this.#reproject(state),
-      cancelled,
-      authoritativeEvent,
-      alreadyProjected: this.#projectedEntries.has(entry),
+    // Transport order alone never makes a confirmed write speculative. Publish
+    // each acknowledgement even when another confirmed write is queued.
+    let visibleEvent: LaneSettlement<TEntry>['visibleEvent']
+    if (!hadOverlay) {
+      visibleEvent = authoritativeEvent
+      const current = replica.getSynced(key)
+      if (current !== undefined) state.lastPresent = current
+    } else {
+      visibleEvent = this.#reproject(state, previous, authoritativeEvent)
+      // A patch without a cached base can have no visible optimistic value.
+      // Its first visible row is still a patch, never proof of a new member.
+      if (authoritativeEvent && !state.entries.length && !this.#projectedEntries.has(entry)) {
+        visibleEvent = authoritativeEvent
+      }
     }
+    return { visibleEvent, cancelled, authoritativeEvent }
   }
 
-  acceptAuthoritative(
-    lane: MutationLane,
-    type: EventType,
-    item: unknown,
-  ): AuthoritativeTransition | null {
-    const state = this.#require(lane)
-    const previousItem = state.base === ABSENT ? null : state.base
-    const stale = type !== 'removed' && this.#isStale(state, item)
-    if (stale && type !== 'created') return null
-
-    // A removal that takes the row away while a write is in flight happened after
-    // that write succeeded, so its acknowledgement is older than everything from
-    // here on — including a re-create — and must not replace it. The mark holds
-    // until that write settles. A removal of an already-absent row (the echo of our
-    // own earlier remove, ahead of a re-create) says nothing about the running write.
-    if (type === 'removed' && state.inFlight && state.base !== ABSENT) {
+  /** A server change retains its origin even when pending edits mask some of its fields. */
+  rebase(event: ProcessedServerEvent, previous: unknown): ProcessedServerEvent | null {
+    if (this.#lanes.size === 0) return event
+    const state = this.#lanes.get(this.#key(event.serviceName, event.itemId))
+    if (!state) return event
+    // A later removal wins against an in-flight patch, even if the id is reused.
+    if (event.type === 'removed' && state.inFlight && event.previousItem !== null) {
       state.removedDuring = state.entries[0]
     }
-    if (!stale) this.#setBase(state, type, item)
-    // A stale create still establishes membership. Use the projected row for
-    // live queries and the confirmed row for replaying the authoritative event.
+    const replica = this.#replica(event.serviceName)
+    if (!replica.hasOverlay(event.itemId)) {
+      if (event.type !== 'removed') state.lastPresent = event.item
+      return event
+    }
+    const next = replica.project(event.itemId, state.entries, this.#getId)
+    if (next !== undefined) state.lastPresent = next
+    if (next === undefined && previous == null) return null
+    if (next === previous && !event.membershipOnly) return null
     return {
-      projection: stale
-        ? {
-            lane,
-            previous: state.visible,
-            next: state.visible,
-            hasOptimistic: this.#hasOptimistic(state),
-            membershipOnly: true,
-          }
-        : this.#reproject(state),
-      event: {
-        mode: 'server',
-        source: 'realtime',
-        serviceName: state.serviceName,
-        type,
-        item: stale ? previousItem : item,
-        previousItem,
-        itemId: entityKey(state.id),
-        ...(stale ? { membershipOnly: true } : {}),
-      },
+      ...event,
+      type: next === undefined ? 'removed' : event.type === 'removed' ? 'patched' : event.type,
+      item: next ?? previous,
+      previousItem: previous ?? null,
     }
   }
 
@@ -355,9 +333,11 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     for (const lane of this.#lanes.values()) {
       if (lane.serviceName !== serviceName || !lane.entries.some(entry => entry.optimistic))
         continue
-      const previousItem = lane.base === ABSENT ? null : lane.base
+      const replica = this.#replica(serviceName)
+      const previousItem = replica.getSynced(entityKey(lane.id)) ?? null
+      const visible = replica.getVisible(entityKey(lane.id))
       const cause = [...lane.entries].reverse().find(entry => entry.optimistic)?.cause
-      if (lane.visible === ABSENT) {
+      if (visible === undefined) {
         if (!lane.lastPresent) continue
         events.push({
           mode: 'optimistic',
@@ -373,8 +353,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
         events.push({
           mode: 'optimistic',
           serviceName,
-          type: lane.base === ABSENT ? 'created' : 'patched',
-          item: lane.visible,
+          type: previousItem === null ? 'created' : 'patched',
+          item: visible,
           previousItem,
           itemId: entityKey(lane.id),
           mutationLaneKey: lane.key,
@@ -385,70 +365,33 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     return events
   }
 
-  #isStale(state: MutationLaneState<TEntry>, item: unknown): boolean {
-    return state.base !== ABSENT && state.base !== null && this.#isItemStale(state.base, item)
-  }
-
-  #setBase(state: MutationLaneState<TEntry>, type: EventType, item: unknown): void {
-    state.base = type === 'removed' ? ABSENT : item
-    if (type !== 'removed') state.lastPresent = item
-  }
-
-  #hasOptimistic(state: MutationLaneState<TEntry>): boolean {
-    return state.entries.some(entry => entry.optimistic)
-  }
-
-  #reproject(state: MutationLaneState<TEntry>): ProjectionChange {
-    const previous = state.visible
-    let next = state.base
-    let hasOptimistic = false
-    for (const entry of state.entries) {
-      if (entry.optimistic) {
-        hasOptimistic = true
-        next = this.#applyIntent(next, entry.desc)
-      }
+  #reproject(
+    state: MutationLaneState<TEntry>,
+    previous: unknown,
+    confirmed: ProcessedServerEvent | null = null,
+  ): ProcessedProjectionEvent | null {
+    const { serviceName, id, key: mutationLaneKey } = state
+    const itemId = entityKey(id)
+    const replica = this.#replica(serviceName)
+    const next = replica.project(itemId, state.entries, this.#getId)
+    if (next !== undefined) state.lastPresent = next
+    if (previous === next) return null
+    const type = next === undefined ? 'removed' : previous === undefined ? 'created' : 'patched'
+    const confirmedItem = confirmed ? undefined : replica.getSynced(itemId)
+    return {
+      mode: 'optimistic',
+      serviceName,
+      itemId,
+      mutationLaneKey,
+      type,
+      previousItem: previous ?? null,
+      item: next ?? previous,
+      ...(confirmed?.previousUnconfirmed ||
+      (!confirmed && replica.hasSynced(itemId) && !replica.isCurrent(itemId))
+        ? { previousUnconfirmed: true }
+        : {}),
+      ...(confirmedItem === undefined ? {} : { confirmedItem }),
     }
-    state.visible = next
-    if (next !== ABSENT) state.lastPresent = next
-    return { lane: state, previous, next, hasOptimistic }
-  }
-
-  /** Projections hold Dates in wire form, so they match like the rows the server sends. */
-  #applyIntent(current: ProjectedEntity, desc: MutationDescriptor): ProjectedEntity {
-    if (desc.method === 'remove') return ABSENT
-    const { data, explicit } = this.#optimisticData(desc)
-    if (desc.method === 'create' || explicit) return data
-
-    const currentRecord =
-      current !== ABSENT && current && typeof current === 'object'
-        ? (current as Record<string, unknown>)
-        : null
-    const patch = data as Record<string, unknown>
-    if (!currentRecord && this.#getId(patch) === undefined) return current
-    return { ...(currentRecord ?? {}), ...patch }
-  }
-
-  /**
-   * The data a write projects — an explicit optimistic item, else its payload (or
-   * `optimisticPatch`) — in the form server rows carry (Dates as ISO strings). A
-   * write's data is re-projected on every lane transition; converting it once per
-   * write keeps the projected item's identity stable across those passes. Keyed by
-   * the descriptor (one per call), not the app's data object, which an app may reuse
-   * and mutate between writes.
-   */
-  #optimisticData(desc: Exclude<MutationDescriptor, { method: 'remove' }>): OptimisticData {
-    let wire = this.#wireForms.get(desc)
-    if (!wire) {
-      const explicit = desc.optimistic != null && typeof desc.optimistic !== 'boolean'
-      const value = explicit
-        ? desc.optimistic
-        : desc.method === 'create'
-          ? desc.data
-          : (desc.optimisticPatch ?? desc.data)
-      wire = { data: datesToIso(value), explicit }
-      this.#wireForms.set(desc, wire)
-    }
-    return wire
   }
 
   #require(lane: MutationLane): MutationLaneState<TEntry> {

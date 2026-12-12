@@ -228,8 +228,9 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
           expected = [...expected].sort((a, b) => a.id - b.id)
         }
         t.deepEqual(actual, expected, ctx)
-        const meta = (snap as { meta?: { total?: unknown } }).meta
-        if (typeof meta?.total === 'number') t.is(meta.total, total, 'total ' + ctx)
+        if (!('rootMetadata' in ref)) throw new Error('expected a relational query')
+        const reported = ref.rootMetadata().total
+        if (typeof reported === 'number' && reported >= 0) t.is(reported, total, 'total ' + ctx)
       }
     }
 

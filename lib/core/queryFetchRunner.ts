@@ -424,10 +424,10 @@ export class QueryFetchRunner<
   async #addUnlistedRows(
     queryId: string,
     result: QueryResponse<unknown[], TMeta>,
-  ): Promise<QueryResponse<unknown[], TMeta>> {
+  ): Promise<StoreResponse<TMeta>> {
     const query = this.#host.getQuery(queryId)
     const service = query && this.#host.getService(query.desc.serviceName)
-    if (!this.#host.adapter.findByIds || !query || !service) return result
+    if (!query || !service) return result
 
     const listed = new Set<EntityKey>()
     for (const item of result.data) {
@@ -447,14 +447,15 @@ export class QueryFetchRunner<
     }
     if (unlisted.size === 0) return result
 
+    const missing = () => new Set(unlisted.keys())
+    if (!this.#host.adapter.findByIds)
+      return { ...result, omissions: { kind: 'removed', ids: missing() } }
     let found: unknown[]
     try {
       found = await this.#host.adapter.findByIds(query.desc.serviceName, [...unlisted.values()])
     } catch {
-      // The lookup only narrows removals: if the service rejects it (e.g. a strict
-      // query schema without the id field), the unlisted rows read as removed, as
-      // they did before it existed, rather than failing the refetch.
-      return result
+      // The page walk still answers this list. Its omissions cannot prove a deletion.
+      return { ...result, omissions: { kind: 'unknown', ids: missing() } }
     }
     const data = [...result.data]
     const { compare } = query.maintenance
@@ -464,7 +465,7 @@ export class QueryFetchRunner<
       if (id === undefined || !unlisted.delete(entityKey(id))) continue
       data.splice(compare ? findInsertIndex(data, item, compare) : data.length, 0, item)
     }
-    return { ...result, data }
+    return { ...result, data, omissions: { kind: 'removed', ids: missing() } }
   }
 
   #recordFetchStats(execution: FetchExecution, entry: QueryFetchHistoryEntry): void {
