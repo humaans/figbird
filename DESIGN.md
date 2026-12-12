@@ -289,8 +289,9 @@ A detail or related lookup can reveal a row a pending list omitted. Even a row
 outside the window can shift later pages or affect the total. The list rechecks
 an ambiguous omission. A hidden server filter can keep the row out, so the same
 evidence cannot trigger another request. A new change during the check can.
-Neighboring pages normally discover disjoint rows. They check the sort bounds
-before requesting a refill. This only covers overlapping reads. A silent change
+Neighboring pages normally discover disjoint rows. They check the sort bounds,
+reported totals and positions shared by offset pages before requesting a refill.
+An empty page can still report a conflicting total. This only covers overlapping reads. A silent change
 after the list settles still needs a notification or a refresh.
 
 A manual refresh or reconnect drains already received notifications first.
