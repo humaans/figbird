@@ -2,6 +2,9 @@
 
 ## 0.26.0
 
+- Parallel pages and delayed changes no longer leave lists with stale rows or totals.
+- Undoing multiple edits restores server order, and late delete replies preserve recreated records.
+
 - Narrower finds now fetch their own results even when an `.all()` list is loaded.
 - Enable `batchGets` on the Feathers adapter to combine simultaneous plain gets per service.
 - Lists recheck their rows and totals when a newer detail read conflicts with the page.

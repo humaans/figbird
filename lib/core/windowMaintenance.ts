@@ -338,6 +338,24 @@ function decideQueryChange<TMeta>(
       }
       return { type: 'reconcile' }
     }
+    // A previously matching row missing from its expected position is
+    // evidence against the cached history, not proof of a fresh arrival.
+    const { matches, compare, skip } = query.maintenance
+    const limit = windowLimit(query)
+    if (
+      event.mode === 'server' &&
+      !hasItem &&
+      type !== 'created' &&
+      type !== 'removed' &&
+      !skip &&
+      previousItem != null &&
+      matches(previousItem) === true &&
+      matches(item) === true &&
+      (limit === undefined ||
+        query.rows.data.length < limit ||
+        (compare && query.rows.data.length && compare(previousItem, query.rows.data.at(-1)) < 0))
+    )
+      return { type: 'reconcile' }
     const hasFilter = windowHasFilter(query)
     const result = maintainWindow(
       {
@@ -463,6 +481,10 @@ function applyMergeEventToQuery<TMeta>(
         state: { ...query.state, meta, data },
       })
       touch(queryId)
+      // Independent edits may have shifted the remembered index. Restore
+      // immediately, then ask the server to establish the unsorted order.
+      if (metaOp === 'added' && !query.maintenance.compare && hiddenPosition(query, event))
+        return 'reconcile'
       return 'applied'
     }
   }

@@ -1015,7 +1015,9 @@ export class QueryStore<
       sentAt,
       ...(cause === undefined ? {} : { cause }),
     })
+    const peers = execution.overlappingReads?.recheck
     delete execution.overlappingReads
+    if (peers?.size) this.#requestAll(new Map([...peers].map(id => [id, undefined])))
     if (plan === 'stale') {
       return this.#fetchFailed({
         queryId,
