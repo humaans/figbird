@@ -54,7 +54,7 @@ async function fixture(filter = 'author.active') {
   return { client, list, ids, docs, authors: feathers.service('authors'), a, c, clock }
 }
 
-for (const author of [1, 3]) {
+for (const author of [1, 2, 3]) {
   test(
     'changing author ' + author + ' only moves documents whose match changed, including rollback',
     async t => {
@@ -66,14 +66,16 @@ for (const author of [1, 3]) {
       const write = client.m.authors.patch(author, { active: author === 3 })
       const rejected = t.throwsAsync(write, { message: 'rejected' })
       await clock.advance(0)
-      t.deepEqual(ids(), author === 1 ? [] : [1, 3])
-      t.is(list.rootMetadata().total, author === 1 ? 0 : 2)
+      const expected = author === 1 ? [] : author === 2 ? [1] : [1, 3]
+      t.deepEqual(ids(), expected)
+      t.is(list.rootMetadata().total, expected.length)
       t.is(docs.counts.find, 1)
       ack.reject(new Error('rejected'))
       await rejected
       await clock.advance(0)
       t.deepEqual(ids(), [1])
       t.is(list.rootMetadata().total, 1)
+      if (author === 2) t.is(docs.counts.find, 2, 'the server confirms the omitted row stays out')
     },
   )
 }

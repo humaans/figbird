@@ -456,6 +456,10 @@ export function applyRelatedChange<TMeta>(
   let changed = data.length !== query.rows.data.length
   for (const [key, item] of service.entities) {
     if (service.itemQueryIndex.get(key)?.has(queryId) || !crossesFilter(item, false)) continue
+    // The confirmed dependency may already match. As with a direct edit,
+    // this could restore a hidden row or introduce one the server omitted.
+    if (isUnprovenJoin(event, previousItem => matches(item, { ...event, previousItem })))
+      undecided = true
     data.push(item)
     meta = itemAdded(meta)
     changed = true
