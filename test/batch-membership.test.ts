@@ -820,3 +820,38 @@ for (const refresh of ['reconnect', 'service', 'list']) {
     }
   })
 }
+
+for (const [skip, limit] of [
+  [0, 2],
+  [2, 2],
+  [0, 10],
+] as const) {
+  test(`a rejected filter change restores its place before a refill, skip=${skip} limit=${limit}`, async t => {
+    const { client, items, q, clock } = fixture(t)
+    const list = client.query(q.skip(skip).limit(limit))
+    list.subscribe(() => {})
+    await clock.advance(0)
+    const original = list.getSnapshot().data
+    const gate = deferred<Row>()
+    const read = deferred<void>()
+    const find = items.find.bind(items)
+    items.find = async params => {
+      await read.promise
+      return find(params)
+    }
+    items.patch = () => gate.promise
+    const write = client.m.items.patch(skip + 1, { active: false })
+    await clock.advance(0)
+    t.deepEqual(list.getSnapshot().data, original?.slice(1))
+    t.is(list.rootMetadata().total, 3)
+    gate.reject(new Error('rejected'))
+    await t.throwsAsync(write, { message: 'rejected' })
+    await clock.advance(0)
+    t.deepEqual(list.getSnapshot().data, original)
+    t.is(list.rootMetadata().total, 4)
+    read.resolve()
+    await clock.advance(10_000)
+    t.deepEqual(list.getSnapshot().data, original)
+    t.is(list.rootMetadata().total, 4)
+  })
+}

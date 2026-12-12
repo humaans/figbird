@@ -30,6 +30,7 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
   inFlight: boolean
   /** The running entry during which realtime reported the row removed. */
   removedDuring: TEntry | undefined
+  hiddenMembers: NonNullable<ProcessedProjectionEvent['hiddenMembers']>
   deferredQueryIds: Set<string>
   deferredProjection: ProcessedProjectionEvent | null
 }
@@ -96,6 +97,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       entries: [],
       running: false,
       inFlight: false,
+      hiddenMembers: new WeakMap(),
       deferredQueryIds: new Set(),
       deferredProjection: null,
       removedDuring: undefined,
@@ -361,6 +363,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
         previousSource: replica.sourceOf(itemId),
         itemId,
         mutationLaneKey: lane.key,
+        hiddenMembers: lane.hiddenMembers,
+        ...(previousItem == null ? {} : { confirmedItem: previousItem }),
         ...(cause === undefined ? {} : { cause }),
       })
     }
@@ -408,6 +412,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       serviceName,
       itemId,
       mutationLaneKey,
+      hiddenMembers: state.hiddenMembers,
       type,
       previousItem: previous ?? null,
       item: next ?? previous,

@@ -435,8 +435,14 @@ export class WindowQueryRef<
 
   /** Drop unowned failed reads when their render lease expires; otherwise defer to `fallback`. */
   #handleLeaseExpired(fallback: () => void): void {
-    if (!this.#lifetime.owned && this.#hasOnlyFailedColdReads()) this.#cleanup()
-    else fallback()
+    // A successful sibling must not keep a failed page alive for the next
+    // render. The window owns its page subscriptions as a group.
+    if (!this.#lifetime.owned && !this.#lifetime.hasPendingReads) {
+      for (const page of this.#pages.values()) {
+        if (page.failure || page.ref.getSnapshot().status === 'error') return this.#cleanup()
+      }
+    }
+    fallback()
   }
 
   /** @internal Evicts an abandoned render-phase read under Figbird cache pressure. */

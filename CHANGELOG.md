@@ -16,6 +16,7 @@
 - Reconnecting leaves snapshots untouched and refreshes server-computed results independently.
 - A queued realtime update no longer undoes a newer refresh.
 - Resetting an error boundary retries failed parallel reads together.
+- Revisiting an abandoned window retries failed pages after the render lease expires.
 - Realtime changes and refreshes avoid duplicate requests for the same page.
 - Unrelated lists no longer delay a `.get(id)` refresh.
 

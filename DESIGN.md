@@ -234,9 +234,10 @@ the filter reads both previous values together, including on rollback. A cached 
 can enter only if the answer changed from false to true. A member leaves only on
 the reverse transition. An unrelated issue loaded
 by a detail view stays out, even if its fields satisfy the local filter. A rollback uses
-the same rule in reverse. If the confirmed row already matched before the write,
-the client cannot distinguish restoring a hidden row from adding a row the server
-omitted. As with a direct edit, it checks membership before adding the row. Unknowns keep their membership until reconciliation. DevTools edits
+the same rule in reverse. A pending write remembers which rows each list actually
+hid. It can restore those rows immediately, until the list gets a new server answer.
+If the confirmed row already matched but the list never showed it, the client checks
+membership before adding it. Unknowns keep their membership until reconciliation. DevTools edits
 perform only the local step.
 
 See [the membership regressions](test/related-membership.test.ts) for the list, the detail
@@ -264,8 +265,9 @@ ask the server about the rest (`lib/core/windowDecision.ts`):
   page, a removal of a matching row that is not shown, anything on a `$skip > 0` page other than
   the in-place update, a tie with the last row, and a row whose earlier membership is unknown.
   The page keeps its rows until the new page lands and replaces it whole. Only the user's own
-  optimistic removal or filter-out hides the row at once, leaving the page one row short until
-  the server fills it.
+  optimistic removal or filter-out hides the row at once. If the write falls through,
+  the page restores the row when its sort position is unchanged. Otherwise it waits
+  for the server to fill the gap.
 
 A detail read can see a filter change before its realtime event. A later write to the same row
 can even make that event stale. Comparing the two row values cannot tell us whether the page

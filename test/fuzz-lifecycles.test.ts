@@ -227,6 +227,8 @@ test.serial(
                 if (ref.getSnapshot().status === 'error') {
                   const pendingBefore = env.pending.length
                   if (ref.retryColdStart()) {
+                    // A batched get leaves the adapter at the end of this microtask.
+                    await Promise.resolve()
                     t.true(
                       env.pending.length > pendingBefore,
                       `${kind} retryColdStart must start a fetch: ${trace.join(' -> ')}`,
@@ -408,3 +410,26 @@ test.serial(
     }
   },
 )
+
+test('a successful sibling range cannot pin an abandoned failed page past the render lease', async t => {
+  const env = createFuzzLifecycleEnv(0)
+  t.teardown(() => env.figbird.dispose())
+  const ref = env.figbird.window(env.figbird.q.jobs.orderBy('rank'), {
+    pageSize: 4,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const first = { start: 0, end: 4 }
+  const second = { start: 4, end: 8 }
+  ref.prepareRead(first)
+  ref.prepareRead(second)
+  await flushTasks()
+  t.is(env.pending.length, 2)
+  env.pending[0]!.reject(new Error('offline'))
+  env.pending[1]!.resolve()
+  await env.clock.advance(0)
+  t.is(ref.getSnapshot(first).status, 'error')
+  t.is(ref.getSnapshot(second).status, 'success')
+  await env.clock.advance(RENDER_READ_LEASE_MS + 1)
+  t.false(env.figbird.inspect().some(row => row.status === 'error'))
+})
