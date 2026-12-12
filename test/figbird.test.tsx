@@ -2026,6 +2026,7 @@ it('subscribeToStateChanges', async t => {
         Object.values(notesState.queries as Record<string, Record<string, unknown>>).forEach(
           query => {
             delete query.fetchedAt
+            delete query.membershipSentAt
             const rows = query.rows as { data: Record<string, unknown>[] }
             for (const item of rows.data) delete item.updatedAt
             const data =
