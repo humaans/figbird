@@ -277,7 +277,12 @@ export class QueryStore<
         replica: serviceName => replicaOf(this.#ensureService(serviceName)),
         ingest: (serviceName, event, cause) => this.#ingest(serviceName, event, 'mutation', cause),
         project: (change, immediate, cause) => this.#applyProjection(change, immediate, cause),
-        settle: ({ authoritativeEvent, visibleEvent }, cause) => {
+        settle: ({ authoritativeEvent, visibleEvent, recheck }, cause) => {
+          if (recheck)
+            this.#eventsFor(recheck.serviceName).invalidations.push({
+              mode: 'invalidation',
+              ...recheck,
+            })
           // Acknowledgements protect in-flight fetches even when an overlay hides them.
           if (authoritativeEvent) this.#fetchEventJournal.record([authoritativeEvent])
           if (visibleEvent?.mode === 'server')
