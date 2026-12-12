@@ -21,148 +21,204 @@ function fixture(t: { teardown(fn: () => void): void }) {
   return { client, clock, items, page, q }
 }
 
+// Compare the page against a fresh server answer after every pair of edits,
+// including changes that swap positions or cross the filter together.
+const edits = {
+  rename: (id: number) => ({ ...row(id), title: 'new', updatedAt: 2 }),
+  promote: (id: number) => ({ ...row(id), rank: -id, updatedAt: 2 }),
+  demote: (id: number) => ({ ...row(id), rank: 10 + id, updatedAt: 2 }),
+  hide: (id: number) => ({ ...row(id), active: false, updatedAt: 2 }),
+}
+
 for (const source of ['sibling .all()', 'realtime batch'] as const) {
-  test('a second row moves off the page in one ' + source, async t => {
-    const { client, clock, items, page } = fixture(t)
+  for (const reverse of [false, true]) {
+    test(`${source} updates a sorted page in ${reverse ? 'descending' : 'ascending'} ID order`, async t => {
+      for (const [a, editA] of Object.entries(edits)) {
+        for (const [b, editB] of Object.entries(edits)) {
+          const { client, clock, items, page } = fixture(t)
+          page.subscribe(() => {})
+          await clock.advance(0)
+          t.deepEqual(page.getSnapshot().data, [row(1), row(2)])
+          const first = editA(1)
+          const second = editB(2)
+          const active = [first, second, row(3), row(4)]
+            .filter(r => r.active)
+            .sort((x, y) => x.rank - y.rank)
+          items.data[1] = first
+          items.data[2] = second
+          if (source === 'sibling .all()') {
+            client
+              .query(client.q.items.orderBy('id', reverse ? 'desc' : 'asc').all())
+              .subscribe(() => {})
+          } else {
+            for (const item of reverse ? [second, first] : [first, second])
+              items.emit('patched', item)
+          }
+          await clock.advance(10_000)
+          const label = 'row 1 ' + a + ', row 2 ' + b
+          t.deepEqual(page.getSnapshot().data, active.slice(0, 2), label)
+          t.is(page.rootMetadata().total, active.length, label)
+          const reads = source === 'sibling .all()' ? 2 : 1
+          t.is(items.counts.find, reads + Number(a !== 'rename' || b !== 'rename'), label)
+        }
+      }
+    })
+  }
+}
+
+for (const cached of [false, true]) {
+  test(`ID-only removal repairs pages and totals, cached=${cached}`, async t => {
+    const { client, clock, items, q, page } = fixture(t)
+    const offset = client.query(q.skip(2).limit(2))
+    const count = client.query(q.limit(0))
+    // Leave page one unloaded so only the detail can supply the previous row.
+    offset.subscribe(() => {})
+    count.subscribe(() => {})
+    await clock.advance(0)
+    if (cached) {
+      const detail = client.query(client.q.items.get(1))
+      detail.subscribe(() => {})
+      await clock.advance(0)
+      t.is(detail.getSnapshot().data?.active, true)
+    }
+    t.deepEqual(offset.getSnapshot().data, [row(3), row(4)])
+    delete items.data[1]
+    items.emit('removed', { id: 1 })
+    await clock.advance(10_000)
+    t.deepEqual(offset.getSnapshot().data, [row(4)])
+    t.is(offset.rootMetadata().total, 3)
+    t.is(count.rootMetadata().total, 3)
     page.subscribe(() => {})
     await clock.advance(0)
-    t.deepEqual(
-      page.getSnapshot().data?.map(r => r.id),
-      [1, 2],
-    )
-    const first = { ...row(1), title: 'new', updatedAt: 2 }
-    const second = { ...row(2), rank: 5, updatedAt: 2 }
-    items.data[1] = first
-    items.data[2] = second
-    if (source === 'sibling .all()') {
-      client.query(client.q.items.all()).subscribe(() => {})
-    } else {
-      items.emit('patched', first)
-      items.emit('patched', second)
-    }
-    await clock.advance(10000)
-    t.deepEqual(
-      page.getSnapshot().data?.map(r => r.id),
-      [1, 3],
-    )
+    t.deepEqual(page.getSnapshot().data, [row(2), row(3)])
+    delete items.data[4]
+    items.emit('removed', { id: 4 })
+    await clock.advance(10_000)
+    t.is(page.rootMetadata().total, 2)
   })
 }
 
-test('an ID-only removal of a cached match shifts an offset page', async t => {
-  const { client, clock, items, q } = fixture(t)
-  const page = client.query(q.skip(2).limit(2))
-  page.subscribe(() => {})
-  await clock.advance(0)
-  const detail = client.query(client.q.items.get(1))
-  detail.subscribe(() => {})
-  await clock.advance(0)
-  t.is(detail.getSnapshot().data?.active, true)
-  t.deepEqual(
-    page.getSnapshot().data?.map(r => r.id),
-    [3, 4],
-  )
-  delete items.data[1]
-  items.emit('removed', { id: 1 })
-  await clock.advance(10000)
-  t.deepEqual(
-    { ids: page.getSnapshot().data?.map(r => r.id), total: page.rootMetadata().total },
-    { ids: [4], total: 3 },
-  )
-})
-
-test('an optimistic update of an uncached row changes its rank without increasing total', async t => {
-  const { client, clock, page } = fixture(t)
-  page.subscribe(() => {})
-  await clock.advance(0)
-  t.is(page.rootMetadata().total, 4)
-  await client.m.items.update(3, { ...row(3), rank: 0, updatedAt: 2 })
-  await clock.advance(10000)
-  t.deepEqual(
-    page.getSnapshot().data?.map(r => r.id),
-    [3, 1],
-  )
-  t.is(page.rootMetadata().total, 4)
-})
+for (const method of ['update', 'patch'] as const) {
+  test(`an optimistic ${method} of an uncached row changes its rank without increasing total`, async t => {
+    const { client, clock, page } = fixture(t)
+    page.subscribe(() => {})
+    await clock.advance(0)
+    t.is(page.rootMetadata().total, 4)
+    await client.m.items[method](3, { ...row(3), rank: 0, updatedAt: 2 })
+    await clock.advance(10_000)
+    t.deepEqual(
+      page.getSnapshot().data?.map(r => r.id),
+      [3, 1],
+    )
+    t.is(page.rootMetadata().total, 4)
+  })
+}
 
 for (const mode of ['page', 'all'] as const) {
-  test('a newer detail overtakes a cold filtered ' + mode, async t => {
-    const { client, clock, items, q, page } = fixture(t)
-    const gate = deferred<void>()
-    const find = items.find.bind(items)
-    items.find = async params => {
-      const snapshot = await find(params)
-      await gate.promise
-      return snapshot
-    }
-    const list = mode === 'page' ? page : client.query(q.all())
-    list.subscribe(() => {})
-    await clock.advance(0)
-    t.is(items.counts.find, 1)
-    items.data[1] = { ...row(1), active: false, updatedAt: 2 }
-    const detail = client.query(client.q.items.get(1))
-    detail.subscribe(() => {})
-    await clock.advance(0)
-    t.is(detail.getSnapshot().data?.active, false)
-    gate.resolve()
-    await clock.advance(10000)
-    t.deepEqual(
-      { ids: list.getSnapshot().data?.map(r => r.id), total: list.rootMetadata().total },
-      { ids: mode === 'page' ? [2, 3] : [2, 3, 4], total: 3 },
-    )
-  })
+  for (const action of ['rename', 'demote', 'hide'] as const) {
+    test(`a newer detail overtakes a cold filtered ${mode}, action=${action}`, async t => {
+      const { client, clock, items, q, page } = fixture(t)
+      const gate = deferred<void>()
+      const find = items.find.bind(items)
+      items.find = async params => {
+        const snapshot = await find(params)
+        await gate.promise
+        return snapshot
+      }
+      const list = mode === 'page' ? page : client.query(q.all())
+      const answers: { ids: number[]; total: number | undefined }[] = []
+      list.subscribe(state => {
+        if (state.status === 'success') {
+          answers.push({ ids: state.data.map(r => r.id), total: list.rootMetadata().total })
+        }
+      })
+      await clock.advance(0)
+      t.is(items.counts.find, 1)
+      const changed = edits[action](1)
+      items.data[1] = changed
+      const detail = client.query(client.q.items.get(1))
+      detail.subscribe(() => {})
+      await clock.advance(0)
+      t.deepEqual(detail.getSnapshot().data, changed)
+      gate.resolve()
+      await clock.advance(10_000)
+      // The list can safely use a newer title without another request.
+      t.is(items.counts.find, action === 'rename' ? 1 : 2)
+      t.true(answers.length > 0)
+      const active = [changed, row(2), row(3), row(4)]
+        .filter(r => r.active)
+        .sort((a, b) => a.rank - b.rank)
+      const expected = mode === 'page' ? active.slice(0, 2) : active
+      for (const answer of answers)
+        t.deepEqual(answer, { ids: expected.map(r => r.id), total: active.length })
+      t.deepEqual(list.getSnapshot().data, expected)
+    })
+  }
 }
 
-test('a rejected transaction rolls back both related predicates', async t => {
-  const doc = { id: 1, authorId: 1, reviewerId: 2 }
-  const schema = createSchema({
-    services: {
-      docs: service<{ item: typeof doc }>(),
-      authors: service<{ item: { id: number; active: boolean } }>(),
-    },
-    relationships: {
-      docs: ({ one }) => ({
-        author: one({ sourceField: 'authorId', destService: 'authors', destField: 'id' }),
-        reviewer: one({ sourceField: 'reviewerId', destService: 'authors', destField: 'id' }),
-      }),
-    },
-  })
-  const f = mockFeathers({
-    docs: { data: { 1: doc } },
-    authors: { data: { 1: { id: 1, active: false }, 2: { id: 2, active: false } } },
-  })
-  const docs = f.service('docs')
-  // Both authors remain inactive on the server throughout the rejected write.
-  docs.find = async () => ({ total: 0, limit: 100, skip: 0, data: [] })
-  const clock = new TestClock()
-  const adapter = new FeathersAdapter(f)
-  const gate = deferred<never>()
-  adapter.transaction = () => gate.promise
-  const client = new Figbird({ schema, adapter, clock })
-  t.teardown(() => client.dispose())
-  const list = client.query(client.q.docs.where({ 'author.active': true, 'reviewer.active': true }))
-  const authors = client.query(client.q.authors)
-  authors.subscribe(() => {})
-  list.subscribe(() => {})
-  await clock.advance(0)
-  client.query(client.q.docs.get(1)).subscribe(() => {})
-  await clock.advance(0)
-  t.deepEqual(list.getSnapshot().data, [])
-  const tx = client.transaction(tx => {
-    tx.m.authors.patch(1, { active: true })
-    tx.m.authors.patch(2, { active: true })
-  })
-  const rejected = t.throwsAsync(tx, { message: 'rejected' })
-  await clock.advance(0)
-  t.deepEqual(list.getSnapshot().data, [doc])
-  gate.reject(new Error('rejected'))
-  await rejected
-  await clock.advance(10000)
-  t.deepEqual(
-    authors.getSnapshot().data?.map(a => a.active),
-    [false, false],
-  )
-  t.deepEqual(
-    { ids: list.getSnapshot().data?.map(r => r.id), total: list.rootMetadata().total },
-    { ids: [], total: 0 },
-  )
-})
+for (const active of [false, true]) {
+  for (const acrossServices of [false, true]) {
+    test(`transaction rollback restores both predicates, active=${active}, acrossServices=${acrossServices}`, async t => {
+      const doc = { id: 1, authorId: 1, reviewerId: 2 }
+      const schema = createSchema({
+        services: {
+          docs: service<{ item: typeof doc }>(),
+          authors: service<{ item: { id: number; active: boolean } }>(),
+          reviewers: service<{ item: { id: number; active: boolean } }>(),
+        },
+        relationships: {
+          docs: ({ one }) => ({
+            author: one({ sourceField: 'authorId', destService: 'authors', destField: 'id' }),
+            reviewer: one({
+              sourceField: 'reviewerId',
+              destService: acrossServices ? 'reviewers' : 'authors',
+              destField: 'id',
+            }),
+          }),
+        },
+      })
+      const f = mockFeathers({
+        docs: { data: { 1: doc } },
+        authors: { data: { 1: { id: 1, active }, 2: { id: 2, active } } },
+        reviewers: { data: { 2: { id: 2, active } } },
+      })
+      const docs = f.service('docs')
+      const original = active ? [doc] : []
+      docs.find = async () => ({ total: original.length, limit: 100, skip: 0, data: original })
+      const clock = new TestClock()
+      const adapter = new FeathersAdapter(f)
+      const gate = deferred<never>()
+      adapter.transaction = () => gate.promise
+      const client = new Figbird({ schema, adapter, clock })
+      t.teardown(() => client.dispose())
+      const list = client.query(
+        client.q.docs.where({ 'author.active': true, 'reviewer.active': true }),
+      )
+      const authors = client.query(client.q.authors)
+      authors.subscribe(() => {})
+      const reviewers = acrossServices ? client.query(client.q.reviewers) : authors
+      if (acrossServices) reviewers.subscribe(() => {})
+      list.subscribe(() => {})
+      await clock.advance(0)
+      client.query(client.q.docs.get(1)).subscribe(() => {})
+      await clock.advance(0)
+      t.deepEqual(list.getSnapshot().data, original)
+      const tx = client.transaction(tx => {
+        tx.m.authors.patch(1, { active: !active })
+        const reviewer = acrossServices ? tx.m.reviewers : tx.m.authors
+        reviewer.patch(2, { active: !active })
+      })
+      const rejected = t.throwsAsync(tx, { message: 'rejected' })
+      await clock.advance(0)
+      t.deepEqual(list.getSnapshot().data, active ? [] : [doc])
+      t.is(list.rootMetadata().total, active ? 0 : 1)
+      gate.reject(new Error('rejected'))
+      await rejected
+      await clock.advance(10_000)
+      t.is(authors.getSnapshot().data?.[0]?.active, active)
+      t.is(reviewers.getSnapshot().data?.find(person => person.id === 2)?.active, active)
+      t.deepEqual(list.getSnapshot().data, original)
+      t.is(list.rootMetadata().total, original.length)
+    })
+  }
+}
