@@ -298,13 +298,21 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // Patches and updates target an existing row even when it was never cached.
     // During a create, a removal with no confirmed row can echo the prior lifetime.
     const head = state.entries[0]
-    if (head?.desc.method === 'remove' && state.inFlight && event.source === 'realtime') {
-      if (event.type === 'created')
+    if (
+      head?.desc.method === 'remove' &&
+      state.inFlight &&
+      event.source === 'realtime' &&
+      event.type === 'created'
+    ) {
+      // The first evidence fixes the queue boundary. Neither a duplicate create
+      // nor a delayed removal echo can revoke the need to verify this lifetime.
+      const seen = this.#recreations.get(head)
+      if (!seen)
         this.#recreations.set(head, {
           prior: new Set(state.entries),
           membershipOnly: !!event.membershipOnly,
         })
-      if (event.type === 'removed') this.#recreations.delete(head)
+      else if (!event.membershipOnly) seen.membershipOnly = false
     }
     if (
       event.type === 'removed' &&
