@@ -117,6 +117,14 @@ export type ProcessedProjectionEvent = ProcessedEventBase & {
   beforeBatch?: PreviousRows
   /** The confirmed row before this change, even when a reply replaced it. */
   confirmedItem?: unknown
+  /** Rows this write actually hid, scoped to the list answer it edited. */
+  hiddenMembers?: WeakMap<
+    QueryMaintenance,
+    {
+      sentAt: number | undefined
+      positions: Map<EntityKey, { index: number; gap?: unknown }>
+    }
+  >
 }
 
 /** A server, optimistic, or explicitly local entity change after cache application. */

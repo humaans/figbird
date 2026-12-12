@@ -129,18 +129,33 @@ export function inspectQueryMaintenance<TMeta>(query: Query<unknown, TMeta, unkn
   return { classification, classificationReasons, realtimeStrategy }
 }
 
-/**
- * Whether a pending write is adding a row to a list on no new evidence: the confirmed
- * copy under the write already matches, and the list did not hold the row. Either the
- * server left the row out and the cached copy is out of date, or the write itself had
- * taken the row out and is now being undone. The list checks before adding the row.
- */
-function isUnprovenJoin(event: ProcessedCacheEvent, matches: (item: unknown) => unknown): boolean {
-  return (
-    event.mode === 'optimistic' &&
-    event.confirmedItem !== undefined &&
-    matches(event.confirmedItem) === true
-  )
+/** A confirmed value can match several lists. Only the one that actually
+ * hid this row can undo the edit without asking the server about membership. */
+function rememberHidden<TMeta>(
+  query: Query<unknown, TMeta>,
+  event: ProcessedCacheEvent,
+  index: number,
+  gap = false,
+): void {
+  if (event.mode !== 'optimistic' || !event.hiddenMembers) return
+  const key = query.rows.ids[index]
+  if (key === undefined) return
+  let hidden = event.hiddenMembers.get(query.maintenance)
+  if (!hidden || hidden.sentAt !== query.membershipSentAt) {
+    hidden = { sentAt: query.membershipSentAt, positions: new Map() }
+    event.hiddenMembers.set(query.maintenance, hidden)
+  }
+  hidden.positions.set(key, gap ? { index, gap: query.rows.data[index] } : { index })
+}
+
+function hiddenPosition<TMeta>(
+  query: Query<unknown, TMeta>,
+  event: ProcessedCacheEvent,
+  key = event.itemId,
+) {
+  if (event.mode !== 'optimistic') return undefined
+  const hidden = event.hiddenMembers?.get(query.maintenance)
+  return hidden?.sentAt === query.membershipSentAt ? hidden?.positions.get(key) : undefined
 }
 
 interface QueryEventContext<TMeta> {
@@ -260,7 +275,7 @@ type QueryDecision =
   | { type: 'ignore' }
   | { type: 'replace' | 'remove' }
   | { type: 'reconcile'; interim?: 'replace' | 'hide' }
-  | Extract<WindowDecision, { type: 'update' }>
+  | (Extract<WindowDecision, { type: 'update' }> & { fillGap?: boolean })
 
 /** What can establish whether a window counted this row before the change? */
 function windowHistory(event: ProcessedCacheEvent, hasFilter: boolean, sentAt = 0) {
@@ -300,11 +315,29 @@ function decideQueryChange<TMeta>(
       return hasItem ? { type: 'replace' } : { type: 'ignore' }
     if (!hasItem && query.maintenance.matches(previousItem) !== false) return { type: 'ignore' }
   }
+  const position = !hasItem ? hiddenPosition(query, event) : undefined
+  const unprovenJoin = () =>
+    position === undefined &&
+    event.mode === 'optimistic' &&
+    event.confirmedItem !== undefined &&
+    query.maintenance.matches(event.confirmedItem) === true
+
   if (isServerMaintained(classification)) {
     if (classification !== 'server-window' || query.desc.method !== 'find')
       return { type: 'reconcile' }
     if (query.state.status !== 'success' || !Array.isArray(query.state.data))
       return { type: 'ignore' }
+    // A pending write left a hole in a full page. Undo it in place only
+    // when the row still sorts there. The scheduled refill still runs.
+    if (position?.gap !== undefined && query.hiddenRows && type !== 'removed') {
+      const { compare, matches } = query.maintenance
+      if (matches(item) === true && (!compare || compare(position.gap, item) === 0)) {
+        const data = query.rows.data.slice()
+        data.splice(position.index, 0, item)
+        return { type: 'update', data: sortQueryRows(data, query), metaOp: 'added', fillGap: true }
+      }
+      return { type: 'reconcile' }
+    }
     const hasFilter = windowHasFilter(query)
     const result = maintainWindow(
       {
@@ -348,11 +381,7 @@ function decideQueryChange<TMeta>(
     ) {
       return { type: 'reconcile' }
     }
-    if (
-      result.type === 'update' &&
-      result.metaOp === 'added' &&
-      isUnprovenJoin(event, query.maintenance.matches)
-    )
+    if (result.type === 'update' && result.metaOp === 'added' && unprovenJoin())
       return { type: 'reconcile' }
     return result.type === 'noop' ? { type: 'ignore' } : result
   }
@@ -366,16 +395,18 @@ function decideQueryChange<TMeta>(
     // A record the server omitted cannot enter just because an optimistic
     // edit ended or an already matching record was patched again.
     if (
-      (isUnprovenJoin(event, query.maintenance.matches) && !isCompleteSetQuery(query)) ||
+      (unprovenJoin() && !isCompleteSetQuery(query)) ||
       (event.mode === 'server' &&
         type !== 'created' &&
         previousItem != null &&
         query.maintenance.matches(previousItem) === true)
     )
       return { type: 'reconcile' }
+    const rows = query.rows.data.slice()
+    rows.splice(position?.index ?? rows.length, 0, item)
     return {
       type: 'update',
-      data: sortQueryRows(query.rows.data.concat(item), query),
+      data: sortQueryRows(rows, query),
       metaOp: 'added',
     }
   }
@@ -393,6 +424,12 @@ function applyMergeEventToQuery<TMeta>(
   const { queryId } = query
   const hasItem = service.itemQueryIndex.get(event.itemId)?.has(queryId) ?? false
   const decision = decideQueryChange(query, event, hasItem, service.getId)
+  if (
+    event.mode === 'optimistic' &&
+    query.desc.method === 'find' &&
+    (decision.type === 'remove' || (decision.type === 'update' && decision.metaOp === 'removed'))
+  )
+    rememberHidden(query, event, query.rows.ids.indexOf(event.itemId))
   switch (decision.type) {
     case 'ignore':
       return 'ignored'
@@ -406,6 +443,7 @@ function applyMergeEventToQuery<TMeta>(
         decision.interim === 'hide' &&
         applyVisibleEventEffect(context, queryId, event, 'remove')
       ) {
+        rememberHidden(query, event, query.rows.ids.indexOf(event.itemId), true)
         const hidden = service.queries.get(queryId)!
         commitQuery(service, { ...hidden, hiddenRows: (hidden.hiddenRows ?? 0) + 1 })
       }
@@ -419,7 +457,11 @@ function applyMergeEventToQuery<TMeta>(
           : metaOp === 'removed'
             ? itemRemoved(query.state.meta)
             : query.state.meta
-      commitQuery(service, { ...query, state: { ...query.state, meta, data } })
+      commitQuery(service, {
+        ...query,
+        hiddenRows: decision.fillGap ? query.hiddenRows! - 1 : query.hiddenRows,
+        state: { ...query.state, meta, data },
+      })
       touch(queryId)
       return 'applied'
     }
@@ -493,21 +535,21 @@ export function applyRelatedChange<TMeta>(
   // Keep the server order for retained rows. The same parent may enter again
   // on rollback, even when no other query is displaying it.
   let meta = query.state.meta
-  const data = query.rows.data.filter(item => {
+  const data = query.rows.data.filter((item, index) => {
     if (!crossesFilter(item, true)) return true
+    rememberHidden(query, event, index)
     meta = itemRemoved(meta)
     return false
   })
   let changed = data.length !== query.rows.data.length
   for (const [key, item] of service.entities) {
     if (service.itemQueryIndex.get(key)?.has(queryId) || !crossesFilter(item, false)) continue
-    // The confirmed dependency may already match. As with a direct edit,
-    // this could restore a hidden row or introduce one the server omitted.
-    if (confirmed && matches(item, confirmed) === true) {
+    const position = hiddenPosition(query, event, key)
+    if (position === undefined && confirmed && matches(item, confirmed) === true) {
       undecided = true
       continue
     }
-    data.push(item)
+    data.splice(position?.index ?? data.length, 0, item)
     meta = itemAdded(meta)
     changed = true
   }
