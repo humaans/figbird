@@ -38,7 +38,10 @@ export interface MutationCache {
   ingest(serviceName: string, event: Event, cause?: TraceCause): void
   project(change: ProcessedProjectionEvent | null, immediate: boolean, cause?: TraceCause): void
   settle(
-    settlement: Pick<LaneSettlement<QueuedMutation>, 'authoritativeEvent' | 'visibleEvent'>,
+    settlement: Pick<
+      LaneSettlement<QueuedMutation>,
+      'authoritativeEvent' | 'visibleEvent' | 'recheck'
+    >,
     cause?: TraceCause,
   ): void
   flush(): void
