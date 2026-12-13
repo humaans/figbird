@@ -23,7 +23,7 @@
 - If older data still conflicts after a retry, Figbird keeps the last good page and reports a refresh error.
 - Lists filtered by related records stay in sync after refreshes, rollbacks and ID-only events.
 - Lists with server-defined filters keep refreshing after an empty result.
-- Conflicting realtime updates with the same timestamp trigger a refresh.
+- Conflicting updates with the same timestamp trigger a refresh, including late write responses.
 - `$select` results keep their server formatting during realtime updates.
 - Realtime updates trigger fewer duplicate page requests.
 - `.get(id)` refreshes no longer wait for unrelated lists.
