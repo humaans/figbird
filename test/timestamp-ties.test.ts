@@ -2,6 +2,8 @@ import test from 'ava'
 import { EventEmitter } from 'node:events'
 import { createSchema, service, FeathersAdapter, Figbird } from '../lib/index.js'
 import { TestClock } from './clock.js'
+import { mockFeathers } from './helpers.js'
+import { deferred } from './mutation-test-helpers.js'
 
 const schema = createSchema({
   services: { items: service<{ item: { id: number; title: string; updatedAt: number } }>() },
@@ -65,4 +67,45 @@ for (const batched of [true, false]) {
     await clock.advance(3000)
     t.is(calls, 2)
   })
+}
+
+for (const optimistic of [true, false]) {
+  for (const latest of ['peer', 'mine', 'echo'] as const) {
+    test(`a patch reply racing a same-time event checks the winner (latest: ${latest}, optimistic: ${optimistic})`, async t => {
+      const clock = new TestClock()
+      const first = { id: 1, title: 'first', updatedAt: 1 }
+      const mine = { ...first, title: 'mine', updatedAt: 2 }
+      const peer = { ...mine, title: 'peer' }
+      const reply = deferred<typeof mine>()
+      const feathers = mockFeathers({ items: { data: { 1: first } } })
+      const items = feathers.service('items')
+      items.patch = () => reply.promise
+      const client = new Figbird({ schema, clock, adapter: new FeathersAdapter(feathers) })
+      t.teardown(() => client.dispose())
+      const list = client.query(client.q.items.orderBy('id').limit(5))
+      const detail = client.query(client.q.items.get(1))
+      t.teardown(list.subscribe(() => {}))
+      t.teardown(detail.subscribe(() => {}))
+      await clock.advance(300)
+      const reads = () => items.counts.find + items.counts.get
+      const before = reads()
+
+      const writer = optimistic ? client.m.items : client.m.items.confirmed
+      const result = writer.patch(1, { title: 'mine' })
+      await clock.advance(0)
+      // Both commit orders can deliver the peer's event before our response.
+      items.data[1] = latest === 'echo' ? { ...mine } : peer
+      items.emit('patched', items.data[1])
+      await clock.advance(300)
+      const current = latest === 'peer' ? peer : mine
+      items.data[1] = current
+      reply.resolve(mine)
+      await clock.advance(3000)
+
+      t.deepEqual(await result, mine)
+      t.deepEqual(list.getSnapshot().data, [current])
+      t.deepEqual(detail.getSnapshot().data, current)
+      if (latest === 'echo') t.is(reads(), before)
+    })
+  }
 }
