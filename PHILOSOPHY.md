@@ -10,18 +10,19 @@ Figbird is a request cache with a normalized entity store, relational assembly a
 updates. The server answers queries. The client remembers the answers, joins them into trees,
 keeps them fresh with events, and asks again whenever it can't be sure.
 
-The idea people start from is "a local database plus projections". Figbird is not that, and the
-difference is the whole design.
+For example, opening issue 42 can update its title in every live list showing it. It tells
+us nothing about whether issue 42 belongs in a different list. If a local edit changes the
+issue's assignee, a list filtered by assignee can act on that change. Other issues in the
+cache have given it no new reason to change.
 
 ## Why it is not a local database
 
-A local database with projections is simple when the local copy is complete, or when something
-authoritative says exactly which part of it is complete. Figbird has neither:
+To answer a new list query locally, Figbird would need to know exactly which part of
+the server's data it holds. Several things make that hard.
 
 - **It holds slices.** A window of people, the job roles for those people, one person's time
-  away. It never holds "all of people". Answering a new query from slices means proving the
-  slices cover it, and that proof is where almost every hard bug has lived. Figbird no longer
-  tries: every query asks the server for its own answer.
+  away. Even a complete `.all()` list is complete only for that request. A different filter
+  or page asks the server for its own membership.
 - **The server decides things the client can't see.** Permissions, default filters, virtual
   fields, temporal views and custom operators all live in server hooks. A filter the client
   sends is not always the filter the server applied.
@@ -53,8 +54,8 @@ truth for us, and Figbird is built around it.
 
 4. **Local answers need a short proof.** The cache may start a read without a request only when
    the reason fits in a sentence:
-   - a `get(id)` of a row some query already loaded;
-   - a find pinned to ids, such as a relation leaf, whose ids are all cached;
+   - a plain `get(id)` of a full row some live query already loaded,
+   - an exhaustive find pinned to ids, such as a `one` relation, whose ids are all cached,
    - a `get(id)` of a row the client has just created and the server has not confirmed yet.
 
    Each of these names its rows by id, so there is no membership to prove. The cached row is as
@@ -93,7 +94,7 @@ truth for us, and Figbird is built around it.
 
 ## How the store is layered
 
-Two layers, the second derived from the first:
+The server supplies two kinds of information.
 
 1. **Rows.** Confirmed server rows and pending optimistic changes are kept apart. The rows
    queries see are the confirmed rows with pending changes applied on top. An optimistic write
@@ -158,7 +159,8 @@ Removed:
   refetch. The cost: when a write emits no event, another query still showing the row stays
   stale. It heals on that query's own next fetch (a remount past `staleTime`, a reconnect, a
   `refetch`), not at once.
-- **A list vouching for its own twin.** Gone with coverage: no list vouches for anything.
+- **Sharing membership between similar lists.** A list can establish the freshness of a
+  full row for a later `get(id)`. Another list still determines its own membership.
 
 The library's size follows from what it promises: normalized rows, live updates, optimistic
 writes, windows and relations. The bugs have come from pairs of those meeting, so the way to

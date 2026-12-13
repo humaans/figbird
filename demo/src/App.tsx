@@ -13,7 +13,7 @@ import { ConnectionStatusPill, EventToasts } from './components/LiveFeedback'
 import { NewIssueModal } from './components/NewIssueModal'
 import { setCurrentUserId, useCurrentUserId } from './currentUser'
 import { demoControl, useDemoState } from './demoControl'
-import { figbird, q, useQuery } from './figbird'
+import { allUsers, figbird, useQuery } from './figbird'
 import { issueDetailRouteQueries } from './pages/IssueDetail/queries'
 import { TeamsPage } from './pages/Teams/screen'
 import { ArchivePage } from './pages/Archive/screen'
@@ -119,7 +119,7 @@ function NavTab({ href, label }: { href: string; label: string }) {
 }
 
 function UserSwitcher() {
-  const users = useQuery(q.users)
+  const users = useQuery(allUsers)
   const currentUserId = useCurrentUserId()
   const active = users.find(u => u.id === currentUserId)
 

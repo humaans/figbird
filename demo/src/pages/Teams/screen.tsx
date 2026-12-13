@@ -11,6 +11,7 @@ import { StatusDot } from '../../components/ui'
 export function TeamsPage() {
   const { data: teams, isFetching } = useQueryResult(
     q.teams
+      .all()
       .related('members')
       .related('spotlight')
       .related('recentIssues', issue => issue.orderBy('updatedAt', 'desc').limit(5)),
@@ -24,7 +25,7 @@ export function TeamsPage() {
           <StatusDot active={isFetching} />
           <Explain
             label='Two ways to "top N per team"'
-            query={`q.teams
+            query={`q.teams.all()
   .related('members')      // fan-in IN(...)
   .related('spotlight')    // embed: server-maintained
                            // spotlightIssueIds, ONE batched

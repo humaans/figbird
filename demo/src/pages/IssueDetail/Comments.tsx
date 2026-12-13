@@ -1,18 +1,8 @@
-/**
- * Threaded comments — local-exact realtime + multi-level nested relations.
- *
- * The comments query is deliberately unwindowed, so figbird classifies it
- * local-exact: new comments, replies, and reactions (yours or a teammate's)
- * merge straight from the socket event, no refetch. Reactions nest
- * `.related('user')`: a lookup by id, seeded from the user rows already in the
- * cache, so it renders without waiting on a request.
- */
-
 import { useMemo, useState } from 'react'
 import { useCurrentUserId } from '../../currentUser'
 import {
+  allUsers,
   nextClientId,
-  q,
   useAction,
   useMutations,
   useQuery,
@@ -50,7 +40,7 @@ interface ReactionGroup {
 
 export function CommentsPanel({ issueId }: { issueId: number }) {
   const { data: comments, isFetching } = useQueryResult(issueCommentsQuery({ id: issueId }))
-  const users = useQuery(q.users)
+  const users = useQuery(allUsers)
   const currentUserId = useCurrentUserId()
   const currentUser = users.find(u => u.id === currentUserId)
   const [replyTo, setReplyTo] = useState<number | null>(null)
@@ -68,6 +58,7 @@ export function CommentsPanel({ issueId }: { issueId: number }) {
           query={`defineQuery(({ id }: { id: number }) =>
   q.comments
     .where({ issueId: id })
+    .all()
     .related('author')
     .related('reactions', r => r.related('user')))
 
@@ -75,11 +66,10 @@ export function CommentsPanel({ issueId }: { issueId: number }) {
 // this screen's lazy chunk:
 prepare(issueCommentsQuery({ id }))`}
         >
-          The route warmed this exact query before the screen's code even downloaded, so the thread
-          usually renders without a fallback. It's deliberately unwindowed — figbird classifies it{' '}
-          <em>local-exact</em>, so new comments, replies, and reactions merge straight from the
-          socket event with no refetch. Reactions nest <code>.related('user')</code> to show real
-          names from the preloaded users cache at zero network cost.
+          The route prepares this exact query. <code>.all()</code> loads every comment on this
+          issue, so a new reply can join the thread locally. Figbird asks the server which reactions
+          belong to those comments. Each reaction names a user by id, so it can reuse a user the app
+          already loaded.
         </Explain>
       </header>
       {threads.length === 0 ? (

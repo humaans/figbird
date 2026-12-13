@@ -8,30 +8,23 @@ toc: true
 
 A realtime, relational data layer for [React](https://reactjs.org/) + [Feathers](https://feathersjs.com/) applications. Used in production at [Humaans](https://humaans.io/).
 
-Ask for a record together with its relations in one typed hook. When data changes — from this component, another component, or a realtime event from the server — every query using it updates automatically. No cache keys to invalidate, no manual refetch choreography.
+Figbird keeps track of two things. **Each list remembers which rows the server returned.
+Live queries that load full records share their values by service and id.**
 
-```tsx
-function IssueDetail({ id }: { id: number }) {
-  const issue = useQuery(
-    q.issues.get(id).related('creator').related('comments').related('labels'),
-  )
-  if (!issue) return null
+Open issue 42 from a list and the detail can show its cached title immediately. Edit the
+title and both views update. Opening issue 43 separately doesn't add it to the list, even
+if it looks like a match. The server may have applied a filter you can't see.
 
-  return (
-    <article>
-      <h1>{issue.title}</h1>
-      <p>by {issue.creator?.name}</p>
-      <Comments comments={issue.comments} />
-    </article>
-  )
-}
-```
+When you close an issue, Figbird applies the write over the latest confirmed row. If the
+server rejects it, Figbird drops that change and keeps intervening edits. Realtime events
+can move rows in or out of a list. When Figbird can't tell which row belongs next, as
+when a full page loses a row, it asks the server again.
 
 ## Why Figbird
 
 - **Relational queries** — declare relations once, assemble live graphs with `.related()`
-- **Live by default** — realtime events and local writes update every matching query
-- **Suspense-native** — cold reads suspend; warm reads render synchronously
+- **Live by default** — Figbird merges known changes and refetches uncertain results
+- **Suspense-native** — cold reads suspend and warm reads render synchronously
 - **Optimistic writes** — mutations update the UI immediately and roll back globally on error
 - **Atomic transactions & autosave queues** — multi-record writes when you need them
 - **Route preparation** — warm the exact queries a screen will read before navigation
@@ -46,7 +39,7 @@ pnpm add figbird
 
 ## Quick Start
 
-Define your schema, create a `Figbird` instance, and bind your React hooks in one module:
+Start with your configured Feathers client in `./feathers`. Define your services and relationships once.
 
 ```ts
 // figbird.ts
@@ -107,38 +100,47 @@ export const {
 } = createHooks(schema)
 ```
 
-Wrap your app in `<FigbirdProvider>` and read/write from any component:
+Read the open issues and their creators in one query. The first read suspends while it loads.
 
 ```tsx
+// App.tsx
 import { Suspense } from 'react'
 import { FigbirdProvider } from 'figbird'
-import { figbird, q, useMutations, useQuery } from './figbird'
+import { figbird, q, useAction, useMutations, useQuery } from './figbird'
 
 function OpenIssues() {
+  const issues = useQuery(q.issues.where({ status: 'open' }).related('creator'))
   const m = useMutations()
-  const issues = useQuery(
-    q.issues.where({ status: 'open' }).orderBy('id', 'desc').related('creator'),
-  )
+  const close = useAction((id: number) => m.issues.patch(id, { status: 'closed' }))
 
-  return issues.map(issue => (
-    <div key={issue.id}>
-      {issue.title} — {issue.creator?.name}
-      {/* Optimistic by default; rolls back everywhere if the server rejects */}
-      <button onClick={() => m.issues.patch(issue.id, { status: 'closed' })}>Close</button>
-    </div>
-  ))
+  return (
+    <>
+      {close.error && <p role="alert">{close.error.message}</p>}
+      {issues.map(issue => (
+        <div key={issue.id}>
+          {issue.title} by {issue.creator?.name}
+          <button disabled={close.pending} onClick={() => close.run(issue.id)}>
+            Close
+          </button>
+        </div>
+      ))}
+    </>
+  )
 }
 
 export function App() {
   return (
     <FigbirdProvider figbird={figbird}>
-      <Suspense fallback={<div>Loading…</div>}>
+      <Suspense fallback="Loading…">
         <OpenIssues />
       </Suspense>
     </FigbirdProvider>
   )
 }
 ```
+
+Click **Close** and the issue leaves the open list immediately. The list owns the action
+so it can show an error even after the row disappears. This example allows one close at a time.
 
 `createHooks(schema)` has no runtime side effects. `<FigbirdProvider>` supplies the live instance, so tests, Storybook stories, and SSR requests can each inject their own `Figbird`.
 
@@ -206,9 +208,9 @@ q.issues                                        // find all (single server page)
 q.issues.where({ status: 'open' })              // filtered
 q.issues.where({ priority: { $gte: 50 } })      // comparison operators
 q.issues.orderBy('updatedAt', 'desc').limit(30) // sorted + windowed
-q.issues.get(id)                                // single record (GET /issues/:id)
+q.issues.get(id)                                // one record by id, GET /issues/:id when cold
 q.issues.related('comments')                    // with relations
-q.issues.where({ id }).snapshot()               // frozen until refetch()
+q.issues.where({ id }).snapshot()               // ignore live events, keep normal freshness rules
 q.issues.where({ visibleTo: userId }).server()  // always refetch on realtime events
 q.locations.all()                               // drain all pages, kept current by events
 ```
@@ -262,7 +264,7 @@ relationships: {
 ```
 
 - **Reverse first hop:** a two-hop `one` can start from an FK on the intermediate record, with a hop `query` selecting the current row: `{ sourceField: 'id', destService: 'employments', destField: 'personId', query: { isCurrent: true } }`. If several intermediate rows match, the first one wins, so make that hop selective.
-- **Batched fetches:** Figbird loads each relation level with batched `IN (...)` queries (up to 100 ids per request; two hops for junctions), not one request per parent. The only exception is a windowed child relation like `.related('comments', c => c.limit(5))` — for large parent lists, prefer `embed` or windowing the child directly.
+- **Batched fetches:** A relation by id can reuse cached full rows. When it needs to fetch, Figbird loads each relation level with batched `IN (...)` queries (up to 100 ids per request; two hops for junctions), not one request per parent. The only exception is a windowed child relation like `.related('comments', c => c.limit(5))` — for large parent lists, prefer `embed` or windowing the child directly.
 - **Live updates:** new comments, renamed users, or junction changes update the assembled result automatically.
 - **Relational filters:** filter by a related entity's field with a dotted path:
 
@@ -294,7 +296,7 @@ function IssueDetail({ id }: { id: number }) {
 How states transition:
 
 1. **Cold mount** → suspends.
-2. **Warm mount** → renders cached data immediately; revalidates in the background if past `staleTime`. Records other queries already loaded count as warm: a `.get(id)`, and a `one` relation whose target records are all cached, render without suspending and are as fresh as the queries that loaded them. A `many` relation still asks the server which records belong.
+2. **Warm mount** → renders cached data immediately; revalidates in the background if past `staleTime`. A plain `.get(id)` and a `one` relation by id can use cached full rows. A `many` relation by foreign key still asks the server which records belong.
 3. **Refetch with data on screen** → never suspends, and a failed refetch never throws. Previous data stays visible; use `useQueryResult` if you want to show `isFetching`, a background `error` (including `ItemRemovedError` if a `.get(id)` record is deleted while on screen), or call `refetch()`.
 4. **Params change** → starts a new query key (suspends if cold). Wrap filter/tab state changes in React's `startTransition` to keep the current UI visible while loading — see [No-flash UI](#no-flash-ui).
 
@@ -441,17 +443,17 @@ function IssueToolbar({ issue }: { issue: Issue }) {
 
 ### Optimistic by default, `confirmed` to wait
 
-Writes update the cache immediately and roll back everywhere if the server rejects. Use `.confirmed` on critical surfaces where the UI should wait for the server response:
+Optimistic writes apply immediately. A rejection removes the failed change and leaves later edits on top of the latest confirmed row. Use `.confirmed` on critical surfaces where the UI should wait for the server response:
 
 ```ts
 m.issues.patch(id, { status: 'closed' })       // optimistic (default)
 m.policies.confirmed.create(policy)            // waits for server ack
 ```
 
-- Both modes return a promise that resolves with the server response.
+- Both modes return a promise that resolves with the server response or rejects on failure. Await it in a `try` block, handle its rejection, or let `useAction` handle it.
 - Writes to the same `(service, id)` run in call order; writes to different records run in parallel. If a `create` fails, later writes depending on it are cancelled.
 - Optimistic `Date` values serialize as ISO strings to match server JSON; declare date fields as `string` on your `item` type.
-- Every failed write emits `mutate:error` on [`figbird.events`](#figbirdexplain-figbirdinspect--figbirdevents), the place to report writes nobody awaits. Skip errors where `isMutationSupersededError(err)` is true: those writes were superseded and never reached the server.
+- Listen for `mutate:error` on [`figbird.events`](#figbirdexplain-figbirdinspect--figbirdevents) to report failures after navigation. The write promise still rejects. Skip errors where `isMutationSupersededError(err)` is true: those writes were superseded and never reached the server.
 
 ### Creates and ids
 
@@ -460,7 +462,7 @@ Optimistic creates need a client-generated id so React keys, navigation, and rea
 ```ts
 // Optimistic — you generate the id
 const id = crypto.randomUUID()
-void m.issues.create({ id, title: 'Ship it' })
+void m.issues.create({ id, title: 'Ship it' }).catch(showError)
 navigate(`/issues/${id}`)
 
 // Confirmed — server generates the id
@@ -484,7 +486,7 @@ Pass an optional trailing options object when a call needs extra transport param
 - `run()` **never rejects** — errors land in `action.error`, so `onClick={action.run}` is always safe. Put success follow-ups (like `navigate('/')`) inside the action body: `await run()` resolves on failure too.
 - Toggles and rapid clicks: the body closes over the render it was created in, so two quick clicks can both read the same `issue.status` and lose an update. Disable the button with `useMutating` while the record is busy, as in the example above.
 - Runs inside a React async transition, so post-write navigation keeps the current UI on screen instead of flashing a fallback. Also works as a React 19 `<form action={submit.run}>`.
-- One hook per button/row (don't multiplex N rows through one `useAction`).
+- Use a separate hook per row for independent pending states. If an optimistic write removes the row, keep the error handler mounted in the parent or use a global notification.
 
 ### Custom write methods
 
@@ -628,13 +630,41 @@ Safe to call repeatedly — calls within `staleTime` are no-ops.
 
 ## Realtime & caching
 
-Figbird subscribes to realtime events once per active service. Each query node (root and every relation) is classified automatically:
+### Which requests can share data?
 
-- **`local-exact`** — unwindowed queries whose filters are locally evaluable (no `.orderBy()`, `.limit()`, or `.skip()`, unless `.all()` is used). Realtime events merge directly into the cache with no network request.
-- **`server-window`** — sorted or windowed queries (`.orderBy()`, `.limit()`, `.skip()`, `.paginate()`). Changes the page itself proves merge locally: a patch that leaves a shown row in place, a new row that sorts inside a full first page, and any change to a first page that isn't full. Everything else refetches the page, such as a row leaving a full page or most changes on a later page.
-- **`server-authoritative`** — queries with server-only operators (`$regex`), `$select` projections, or `.server()`. Realtime events trigger a refetch.
+To preload a picker, give the shell and the picker the same query.
 
-Inspect any query's classification without fetching using `figbird.explain(query)`:
+```ts
+const allUsers = defineQuery('allUsers', () => q.users.all())
+const prepared = figbird.prepare(allUsers) // at app startup
+// In the picker component, read useQuery(allUsers).
+// Release the pin with prepared.release() when the shell unmounts.
+```
+
+| After preparing `q.users.all()` | What happens while the result is fresh |
+| --- | --- |
+| `useQuery(q.users.all())` | Reuses the same list, including its membership and order |
+| `useQuery(q.users.get(7))` | Can show user 7 immediately if the list contains that row |
+| `useQuery(q.users)` | Requests its own list, subject to the server's default page size |
+| `useQuery(q.users.where({ active: true }))` | Requests its own membership, even if all active users are cached |
+
+A plain `.get(id)` or an exhaustive lookup by a fixed set of ids can start from cached full rows.
+A `$select` result keeps its own fields and cannot supply a full row. A `.server()`
+or `.snapshot()` read also keeps its own result. If two versions of a record must
+coexist, give them distinct identities or request a versioned result from the server.
+
+### What changes after an event?
+
+Figbird subscribes once per active service. It evaluates the root and each relation separately.
+
+- **`local-exact`** — the client can maintain the complete result for this filter. Closing a shown issue removes it from a complete list of open issues.
+- **`server-window`** — the server owns the page boundary. A title edit can update a row in place if its position and membership stay the same. Losing a row on a full page usually calls for a refetch. A remote change keeps the page together while it reloads. Your own optimistic removal hides the row immediately.
+- **`server-authoritative`** — the answer depends on server logic such as an unregistered `$regex`, a `$select` projection or an explicit `.server()`. Relevant events trigger a refetch.
+
+`figbird.explain(query)` describes the query before it runs. The response matters too.
+Even a plain find may return only one page. If a response includes a row the local
+filter rejects, Figbird defers to the server for that cached query. Use `figbird.inspect()`
+to see the running queries.
 
 ```ts
 figbird.explain(q.issues.where({ title: { $regex: term } }).limit(30).related('comments'))
@@ -643,11 +673,11 @@ figbird.explain(q.issues.where({ title: { $regex: term } }).limit(30).related('c
 ### Common query & cache controls
 
 - **`.server()`** — force server-authoritative refetching on realtime events (for computed fields, permissions, or server-only params). Works on both finds and `.get(id)`.
-- **`.snapshot()`** — fetch once and ignore all realtime events until `refetch()` is called.
+- **`.snapshot()`** — ignore live events for the query and its relations. A new reader can still revalidate stale data and `refetch()` can refresh it. Use `staleTime: Infinity` for readers that should skip age-based refreshes. Readers of the same snapshot share any refresh. For a historical view, request a specific revision from your backend.
 - **`.all()`** — drain every page instead of stopping at the server's default page cap.
   - The list is complete for its filter, so realtime events keep it current locally (rows joining, leaving and re-sorting) with no refetch, as long as the client can evaluate the filter and sort.
-  - It does not answer other queries. A later find on the same service, even a narrower filter or a page of the list, is its own query and fetches from the server.
-  - `.get(id)` of a row that any query has already loaded starts from the cached row and revalidates per `staleTime`, like any warm query.
+  - A narrower filter or a page is a separate list and fetches its own membership.
+  - A plain `.get(id)` can start from a cached full row and revalidate per `staleTime`.
   - An idle `.all()` expires with `gcTime` like any other query; to keep it loaded, hold `figbird.prepare(figbird.q.locations.all())` and release it when you no longer need it.
 - **`staleTime`** — how long successful data stays fresh before a new mount revalidates in the background (default: **5 minutes**). Set globally on `new Figbird({ staleTime })` or per hook (`useQuery(q.roles, { staleTime: Infinity })`, or `0` to revalidate every mount).
 - **`retry` & `retryDelay`** — failed network/timeout/`408`/`429`/`5xx` fetches retry 3 times with exponential backoff (1s, 2s, 4s, max 30s). Other `4xx` errors fail immediately. Pass `retry: false` to disable, or `retry: Infinity` to keep retrying while the query is mounted, prepared or prefetched. A suspended render that hasn't committed gets up to its 5-minute render lease, then its boundary sees the error.
@@ -678,7 +708,7 @@ const figbird = new Figbird({
 
 ### Custom query operators
 
-Teach the client how to evaluate custom server operators so queries using them stay `local-exact` instead of refetching:
+Teach the client how to evaluate custom filters. A complete list can then merge matching changes locally. A paged query still follows the window rules.
 
 ```ts
 const adapter = new FeathersAdapter(feathers, {
@@ -806,14 +836,15 @@ The core instance mirrors the React hooks (`q`, `query`, `m`, `prepare`, `prefet
 ```ts
 const figbird = new Figbird({ adapter, schema })
 
-const ref = figbird.query(figbird.q.issues.where({ status: 'open' }).related('creator'))
-const unsub = ref.subscribe(state => {
-  if (state.status === 'success') console.log(state.data)
-})
-unsub()
-
-await figbird.m.tasks.patch(id, { done: true })
-await figbird.m.tasks.confirmed.patch(id, { done: true })
+const input = figbird.q.issues.where({ status: 'open' }).related('creator')
+const prepared = figbird.prepare(input)
+try {
+  await prepared.promise
+  const { data } = figbird.query(input).getSnapshot()
+  console.log(data)
+} finally {
+  prepared.release()
+}
 ```
 
 For schema-less usage, use transport-path descriptors directly: `figbird.queryDesc({ serviceName: 'tasks', method: 'find', params })` and `figbird.mutateDesc({ serviceName: 'tasks', method: 'patch', id, data })`.
@@ -853,7 +884,7 @@ Figbird works with any service-oriented REST, WebSocket, or RPC backend by imple
 
 ## Comparison
 
-- **TanStack Query** — caches arbitrary async functions by opaque keys, so keeping copies in sync means invalidating keys after mutations. Figbird is normalized: every record lives once, realtime events and optimistic writes update every matching query automatically. Choose TanStack for heterogeneous APIs without realtime; choose Figbird for service-shaped apps with live updates.
+- **TanStack Query** — caches arbitrary async functions by opaque keys, so keeping copies in sync means invalidating keys after mutations. Figbird shares full rows by service and id. Each list keeps its own membership. Choose TanStack for heterogeneous APIs without realtime; choose Figbird for service-shaped apps with live updates.
 - **React Server Components** — great for request-scoped, document-like pages. Figbird is for long-lived interactive workspaces where edits from teammates should appear without navigating. They compose well together.
 - **Relay + GraphQL** — gives you a normalized store via a GraphQL server, compiler, and fragments. Figbird gives you a normalized relational store directly on your existing services using plain TypeScript inference, with realtime built in.
 - **Zero (sync engines)** — syncs a local replica via Postgres logical replication and custom infrastructure. Figbird works with your existing backend, adopts incrementally screen by screen, and handles server-only logic (search, permissions) naturally via `.server()` refetching.
@@ -871,12 +902,12 @@ Read builder proxy (`q.<service>` or `q(serviceName)`), also on `figbird.q`.
 | `.where(filters)` | Filter records (chainable; ANDs conditions) |
 | `.orderBy(field, dir?)` | Add sort clause (`'asc'` or `'desc'`) |
 | `.limit(n)` / `.skip(n)` | Window results (`$limit` / `$skip`) |
-| `.get(id)` | Fetch one record by id (`GET /:service/:id`) |
+| `.get(id)` | Read one record by id. A cold read calls `GET /:service/:id` |
 | `.related(name, refine?)` | Attach a schema relation (optionally filter/sort/nest) |
 | `.paginate({ pageSize, includeTotal? })` | Infinite-scroll page accumulator |
 | `.server()` | Always refetch on realtime events (works on finds and `.get()`) |
-| `.snapshot()` | Fetch once; ignore realtime until `refetch()` |
-| `.all()` | Drain all pages; the list is kept current by realtime events |
+| `.snapshot()` | Ignore realtime events. New readers can still revalidate stale data |
+| `.all()` | Drain all pages for this filter, then maintain that list |
 | `.<customQuery>(...args)` | Call a read declared with `service().queries(...)` |
 
 ### `useQuery` & `useQueryResult`

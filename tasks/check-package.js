@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
+import { createElement } from 'react'
+import { renderToReadableStream } from 'react-dom/server'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -136,8 +139,68 @@ try {
     'consumer.mts',
     'consumer.cts',
   ])
+  // Compile the published examples verbatim. Supply only the app's Feathers client.
+  await writeFile(join(consumer, 'package.json'), JSON.stringify({ type: 'commonjs' }))
+  const examples = ['README.md', 'docs/content/_index.md']
+  const folders = []
+  for (const file of examples) {
+    const markdown = await readFile(join(root, file), 'utf8')
+    const dir = join(consumer, file.slice(0, -3))
+    await mkdir(dir, { recursive: true })
+    for (const filename of ['figbird.ts', 'App.tsx']) {
+      const blocks = markdown
+        .split('```')
+        .filter(block => block.split('\n')[1] === `// ${filename}`)
+      assert.equal(blocks.length, 1, `${file} must include one ${filename} example`)
+      await writeFile(join(dir, filename), blocks[0].slice(blocks[0].indexOf('\n') + 1))
+    }
+    await writeFile(
+      join(dir, 'feathers.ts'),
+      `
+      import { mockFeathers } from 'figbird/testing'
+      export const feathersClient = mockFeathers({
+        issues: { data: {
+          1: { id: 1, title: 'Open issue', status: 'open', creatorId: 7 },
+          2: { id: 2, title: 'Closed issue', status: 'closed', creatorId: 7 },
+        } },
+        users: { data: { 7: { id: 7, name: 'Ada' } } },
+      }, { queryAwareFind: true })
+    `,
+    )
+    folders.push(dir)
+  }
+  run(join(root, 'node_modules/.bin/tsc'), [
+    '--ignoreConfig',
+    '--strict',
+    '--skipLibCheck',
+    '--module',
+    'nodenext',
+    '--target',
+    'es2022',
+    '--jsx',
+    'react-jsx',
+    ...folders.flatMap(dir =>
+      ['App.tsx', 'figbird.ts', 'feathers.ts'].map(name => join(dir, name)),
+    ),
+  ])
+  for (const dir of folders) {
+    const require = createRequire(join(dir, 'App.js'))
+    const { App } = require('./App.js')
+    const { figbird } = require('./figbird.js')
+    try {
+      const stream = await renderToReadableStream(createElement(App))
+      await stream.allReady
+      const html = await new Response(stream).text()
+      assert.match(html, /Open issue/)
+      assert.match(html, /Ada/)
+      assert.doesNotMatch(html, /Closed issue/)
+    } finally {
+      figbird.dispose()
+    }
+  }
+
   console.log(
-    'Packed ESM, CommonJS, declarations, type-only exports, legacy hooks, and private exports verified.',
+    'Packed ESM, CommonJS, declarations, type-only exports, legacy hooks, private exports, and rendered quick starts verified.',
   )
 } finally {
   await rm(consumer, { recursive: true, force: true })
