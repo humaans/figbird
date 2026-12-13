@@ -137,6 +137,45 @@ const cases: {
     context: { ...context, compare: undefined },
     expected: { type: 'update', data: [one, two, three], metaOp: 'added' },
   },
+  {
+    name: 'refetches when an unseen row enters an offset page and its cached copy may be out of date',
+    state: offsetPage,
+    change: {
+      type: 'patched',
+      item: { ...later, rank: 3.5 },
+      previousItem: later,
+      previousUnconfirmed: true,
+      itemId: '4',
+      hasItem: false,
+    },
+    expected: { type: 'refetch' },
+  },
+  {
+    name: 'refetches a created event for a row whose cached copy may be out of date',
+    state: firstPage,
+    change: {
+      type: 'created',
+      item: later,
+      previousItem: later,
+      previousUnconfirmed: true,
+      itemId: '4',
+      hasItem: false,
+    },
+    expected: { type: 'refetch' },
+  },
+  {
+    name: 'adds an unseen row to an underfilled first page whatever its cached copy said',
+    state: { ...firstPage, limit: 3 },
+    change: {
+      type: 'patched',
+      item: three,
+      previousItem: { ...three, active: false },
+      previousUnconfirmed: true,
+      itemId: '3',
+      hasItem: false,
+    },
+    expected: { type: 'update', data: [one, two, three], metaOp: 'added' },
+  },
 ]
 
 for (const fixture of cases) {

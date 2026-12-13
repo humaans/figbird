@@ -385,6 +385,9 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
       return origPush(...a)
     }
     const check = () => {
+      // A list and its coverage record must hold the same rows whenever both are settled.
+      const broken = figbird.queryStore.checkCoverage()
+      if (broken.length > 0) t.fail(`coverage: ${broken.join('; ')} after: ${log.join(' | ')}`)
       const rows = Object.values(people.data).filter(Boolean) as Person[]
       for (const [index, { ref }] of mounted) {
         const spec = pool[index]!

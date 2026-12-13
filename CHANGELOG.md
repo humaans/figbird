@@ -1,5 +1,10 @@
 # Figbird Changelog
 
+## 0.25.5
+
+- A failed optimistic write no longer rolls back over newer fields fetched from the server while it
+  was in flight.
+
 ## 0.25.4
 
 - A filtered `.all()` list now answers, with no request, `.get(id)` of any record it holds and

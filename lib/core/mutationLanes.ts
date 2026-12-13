@@ -49,6 +49,8 @@ export interface ProjectionChange {
   lane: MutationLane
   previous: ProjectedEntity
   next: ProjectedEntity
+  /** Whether the lane still holds optimistic entries masking confirmed state. */
+  hasOptimistic: boolean
   membershipOnly?: true
 }
 
@@ -290,7 +292,13 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // live queries and the confirmed row for replaying the authoritative event.
     return {
       projection: stale
-        ? { lane, previous: state.visible, next: state.visible, membershipOnly: true }
+        ? {
+            lane,
+            previous: state.visible,
+            next: state.visible,
+            hasOptimistic: this.#hasOptimistic(state),
+            membershipOnly: true,
+          }
         : this.#reproject(state),
       event: {
         mode: 'server',
@@ -386,15 +394,23 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     if (type !== 'removed') state.lastPresent = item
   }
 
+  #hasOptimistic(state: MutationLaneState<TEntry>): boolean {
+    return state.entries.some(entry => entry.optimistic)
+  }
+
   #reproject(state: MutationLaneState<TEntry>): ProjectionChange {
     const previous = state.visible
     let next = state.base
+    let hasOptimistic = false
     for (const entry of state.entries) {
-      if (entry.optimistic) next = this.#applyIntent(next, entry.desc)
+      if (entry.optimistic) {
+        hasOptimistic = true
+        next = this.#applyIntent(next, entry.desc)
+      }
     }
     state.visible = next
     if (next !== ABSENT) state.lastPresent = next
-    return { lane: state, previous, next }
+    return { lane: state, previous, next, hasOptimistic }
   }
 
   /** Projections hold Dates in wire form, so they match like the rows the server sends. */

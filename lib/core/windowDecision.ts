@@ -15,6 +15,8 @@ export interface WindowChange {
   type: EventType
   item: unknown
   previousItem: unknown | null
+  /** `previousItem` is a cached copy that may predate changes the client missed. */
+  previousUnconfirmed?: boolean
   itemId: string
   hasItem: boolean
 }
@@ -62,8 +64,9 @@ export function findInsertIndex(
  *   any overflow row, which returns on the next fetch of a later window;
  * - membership changes provably beyond the window only adjust the metadata total.
  *
- * Everything unprovable refetches, including shifts before an offset page and
- * removals from a full window whose replacement row is unseen. The caller compiles
+ * Everything unprovable refetches, including shifts before an offset page,
+ * removals from a full window whose replacement row is unseen, and an unseen row
+ * whose cached copy may predate changes the client missed. The caller compiles
  * the comparator from `$sort`, or from `defaultSort` matching the backend's implicit
  * order. With neither, visible patches keep their position and an underfilled
  * first page appends. Membership stays exact; order is approximate until a fetch.
@@ -76,9 +79,16 @@ export function maintainWindow(
   context: WindowContext,
 ): WindowDecision {
   const { rows, skip, limit, hasFilter = true, tracksTotal = true } = state
-  const { type, item, previousItem, itemId, hasItem } = change
+  const { type, item, itemId, hasItem } = change
   const { matches: match, compare: cmp, keyOf } = context
   const full = limit !== undefined && rows.length >= limit
+  let { previousItem } = change
+  if (!hasItem && previousItem != null && change.previousUnconfirmed) {
+    // Where an unseen row was is known only from a copy that may be out of date. An
+    // underfilled first page holds every member, so there the copy is not needed.
+    if (type === 'created' && !(skip === 0 && !full)) return { type: 'refetch' }
+    previousItem = null
+  }
   const matches = type !== 'removed' && match(item)
   const last = rows.length > 0 ? rows[rows.length - 1] : undefined
   // Is an invisible member provably past the window? An underfilled page is always

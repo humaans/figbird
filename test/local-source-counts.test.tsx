@@ -202,3 +202,70 @@ test('root-only: an event during the root first load costs only root requests', 
   t.deepEqual(ids(active), [1, 3])
   t.deepEqual(log.filter(notRoot), [], 'only the root asked the server')
 })
+
+for (const trigger of ['an id-only event', 'a reconnect'] as const) {
+  test(`twin lists share one refetch after ${trigger}`, async t => {
+    const { figbird, io, people, slow, log } = app(t)
+    const byName = await load(
+      t,
+      figbird.query(q.people.where({ status: 'active' }).orderBy('name').all()),
+    )
+    const plain = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+    await sleep(10)
+    log.length = 0
+    slow.ms = 10
+    people.data[2] = { ...grace, status: 'active' }
+    if (trigger === 'a reconnect') io.emit('reconnect')
+    else people.emit('patched', { id: 2 })
+    await waitForEmissions()
+    await sleep(100)
+    t.false(byName.getSnapshot().isFetching || plain.getSnapshot().isFetching)
+    t.deepEqual([...ids(byName)].sort(), [1, 2, 3])
+    t.deepEqual([...ids(plain)].sort(), [1, 2, 3])
+    t.is(log.length, 1, 'one request answers both lists')
+  })
+}
+
+test('a list whose unmounted twin is owed a refetch still answers narrower reads', async t => {
+  const { figbird, people, log } = app(t)
+  await load(t, figbird.query(q.people.where({ status: 'active' }).orderBy('name').all()))
+  const twin = figbird.query(q.people.where({ status: 'active' }).all())
+  const off = twin.subscribe(() => {})
+  await waitFor(() => twin.getSnapshot().status === 'success', 'the twin to load')
+  off()
+  await sleep(10)
+  people.data[2] = { ...grace, status: 'active' }
+  people.emit('patched', { id: 2 })
+  await waitForEmissions()
+  await sleep(60)
+  log.length = 0
+  const narrower = await load(
+    t,
+    figbird.query(q.people.where({ status: 'active', teamId: 1 }).all()),
+  )
+  const detail = await load(t, figbird.query(q.people.get(3)))
+  await sleep(60)
+  t.deepEqual([...ids(narrower)].sort(), [1, 2])
+  t.is((detail.getSnapshot().data as Person).id, 3)
+  t.deepEqual(log, [], 'answered from the mounted list')
+})
+
+test("a list's refetch that drops a row answers its twin with no second request", async t => {
+  const { figbird, people, slow, log } = app(t)
+  const byName = await load(
+    t,
+    figbird.query(q.people.where({ status: 'active' }).orderBy('name').all()),
+  )
+  const plain = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
+  await sleep(10)
+  log.length = 0
+  slow.ms = 10
+  // The row leaves the filter with no event.
+  people.data[3] = { ...alan, status: 'archived' }
+  byName.refetch()
+  await sleep(100)
+  t.false(byName.getSnapshot().isFetching || plain.getSnapshot().isFetching)
+  t.deepEqual(ids(byName), [1])
+  t.deepEqual(ids(plain), [1])
+  t.is(log.length, 1, 'one request answers both lists')
+})

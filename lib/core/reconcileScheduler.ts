@@ -20,8 +20,6 @@ export type ReconcilePreparation =
   | { kind: 'missing' | 'inactive' | 'hidden' | 'network' }
 
 interface SchedulerHost {
-  /** A query now owes a reconcile: its rows may have stopped matching the server. */
-  owe(queryId: string): void
   prepare(queryId: string, force: boolean): ReconcilePreparation
   notify(queryId: string): void
   fetch(queryId: string, causes: readonly TraceCause[] | undefined): void
@@ -33,7 +31,12 @@ interface SchedulerHost {
   ): readonly TraceCause[] | undefined
 }
 
-/** Owns outstanding reconciliations and cooldowns; the store owns how queries resolve. */
+/**
+ * Owns outstanding reconciliations and cooldowns; the store owns how queries resolve.
+ * It only schedules. Whoever learns that a query's rows may have stopped matching the
+ * server records that with the coverage ledger when it happens, so a reconcile sent
+ * later, after a cooldown or a hidden tab, is still dated to its cause.
+ */
 export class ReconcileScheduler {
   readonly #clock: Clock
   readonly #entries = new Map<string, Entry>()
@@ -63,7 +66,6 @@ export class ReconcileScheduler {
    * a hidden deferral still drains on visible, a cooldown still fires its trailing edge.
    */
   markPending(queryId: string): void {
-    this.#host.owe(queryId)
     const entry = this.#entries.get(queryId)
     if (entry?.request) return
     this.#set(queryId, {
@@ -76,7 +78,6 @@ export class ReconcileScheduler {
     queryId: string,
     { force = false, causes }: { force?: boolean; causes?: readonly TraceCause[] } = {},
   ): void {
-    this.#host.owe(queryId)
     const entry = this.#entries.get(queryId)
     const merged = this.#host.merge(entry?.request?.causes, causes)
     force ||= entry?.request?.force ?? false

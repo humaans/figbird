@@ -1,3 +1,4 @@
+import { replicaOf } from './entityReplica.js'
 import type { Adapter, QueryResponse } from '../adapters/adapter.js'
 import type { Clock } from './clock.js'
 import { normalizeError } from './errors.js'
@@ -100,16 +101,22 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   /** Someone still uses the query; an `unbounded` (`retry: Infinity`) chain asks for one still in use. */
   hasRetryOwner(queryId: string, unbounded: boolean): boolean
   causeContext(kind: TraceCause['kind']): { causes?: TraceCause[] }
-  readLocal(query: Query<unknown, TMeta, unknown>): LocalAnswer<TMeta> | null
-  /** The service's `syncSeq` now: a server answer requested now is current as of it. */
+  readLocal(query: Query<unknown, TMeta, unknown>, reason: FetchReason): LocalAnswer<TMeta> | null
+  /** The service's coverage `seq` now: a server answer requested now is current as of it. */
   syncSeq(serviceName: string): number
+  /** Stamp a request being sent, to order its rows against other confirmations. */
+  stampRequest(serviceName: string): number
+  /** Record that a server attempt started for `queryId` at `startedAt`. */
+  beginInFlight(serviceName: string, queryId: string, startedAt: number): void
   markFetching(queryId: string): void
   commitResponse(input: {
     queryId: string
     result: StoreResponse<TMeta>
     source: 'cache' | 'server'
     syncedAt: number | undefined
-    localSourceId?: string | undefined
+    sentAt: number | undefined
+    localSliceKey?: string | undefined
+    localFetchedAt?: number | undefined
     journalEvents: readonly ProcessedCacheEvent[]
     cause?: TraceCause
   }): void
@@ -277,20 +284,25 @@ export class QueryFetchRunner<
     })
 
     try {
-      const local = this.#host.readLocal(query)
+      const local = this.#host.readLocal(query, context.reason)
       const syncedAt = this.#host.syncSeq(trace.serviceName)
-      if (!local) execution.attemptSyncedAt = syncedAt
+      const sentAt = local ? undefined : this.#host.stampRequest(trace.serviceName)
+      if (!local) {
+        execution.attemptSyncedAt = syncedAt
+        this.#host.beginInFlight(trace.serviceName, queryId, syncedAt)
+      }
       const answered = await (local?.response ?? this.#fetch(queryId))
       // Settled: whatever commits next must not count the request as still out.
       delete execution.attemptSyncedAt
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt
       const current = this.#host.getQuery(queryId)
-      // A local answer is read again at commit: the list it came from may have
+      // A local answer is read again at commit: the slice it came from may have
       // changed or stopped vouching meanwhile. The re-read already reflects all
       // events and optimistic overlays in the live cache, so it skips journal replay
       // rather than double-applying them to meta.total.
-      const refreshedLocal = local && current ? this.#host.readLocal(current) : undefined
+      const refreshedLocal =
+        local && current ? this.#host.readLocal(current, context.reason) : undefined
       if (current && this.#host.getExecution(queryId) === execution) {
         const journal = local
           ? { overflowed: false, events: [] }
@@ -304,7 +316,9 @@ export class QueryFetchRunner<
             result: refreshedLocal?.response ?? answered,
             source: local ? 'cache' : 'server',
             syncedAt: refreshedLocal ? refreshedLocal.syncedAt : syncedAt,
-            localSourceId: refreshedLocal?.sourceId,
+            sentAt,
+            localSliceKey: refreshedLocal?.sliceKey,
+            localFetchedAt: refreshedLocal?.fetchedAt,
             journalEvents: journal.events,
             ...(cacheCause === undefined ? {} : { cause: cacheCause }),
           })
@@ -437,9 +451,14 @@ export class QueryFetchRunner<
       const id = this.#host.adapter.getId(item)
       if (id !== undefined) listed.add(entityKey(id))
     }
+    // The same rows the complete-set diff would remove: the root's own, and any
+    // with a pending optimistic write, which may hide them from the root's rows.
+    const replica = replicaOf(service)
     const unlisted = new Map<EntityKey, ItemId>()
-    for (const key of query.rows.ids) {
-      const entity = listed.has(key) ? undefined : service.entities.get(key)
+    for (const key of new Set([...query.rows.ids, ...replica.overlay.keys()])) {
+      const entity = listed.has(key)
+        ? undefined
+        : (replica.getSynced(key) ?? service.entities.get(key))
       const id = entity === undefined ? undefined : this.#host.adapter.getId(entity)
       if (id !== undefined) unlisted.set(key, id)
     }

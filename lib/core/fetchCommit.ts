@@ -1,5 +1,7 @@
 import { servedPageCap } from '../adapters/queryPage.js'
+import { sameValue } from './valueEquality.js'
 import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
+import { replicaOf } from './entityReplica.js'
 import { rebaseResponseData, type FetchRebasePlan } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
 import { commitQuery } from './queryRows.js'
@@ -15,6 +17,7 @@ import {
   type TraceCause,
 } from './queryTypes.js'
 import {
+  isWholeRowAllQuery,
   applyEventsToService,
   canMaterializeService,
   diffCompleteSet,
@@ -43,6 +46,8 @@ export interface FetchCommitPlan<TMeta> {
   materialize: boolean
   replayEvents: readonly ProcessedCacheEvent[]
   deferredMutationLaneKeys: readonly string[]
+  /** The response held a row that something confirmed after the request was sent. */
+  overlapped: boolean
 }
 
 /** Plan against the confirmed lane bases and current overlays without mutating the cache. */
@@ -57,7 +62,7 @@ export function buildFetchCommit<TMeta>({
   isItemStale,
   meta,
   fetchedAt,
-  syncedAt,
+  sentAt,
   cause,
 }: EntityAccess & {
   service: ServiceState<TMeta>
@@ -68,8 +73,8 @@ export function buildFetchCommit<TMeta>({
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
   fetchedAt: number
-  /** The `syncSeq` the answer is current as of; see `ServiceState.syncSeq`. */
-  syncedAt: number | undefined
+  /** The replica's stamp of the request. */
+  sentAt: number | undefined
   cause?: TraceCause
 }): FetchCommitPlan<TMeta> {
   const policy = queryPolicy(query.maintenance)
@@ -81,10 +86,14 @@ export function buildFetchCommit<TMeta>({
   const overlayReplayEvents = source === 'cache' ? [] : queryMutationEvents
   const latestEventById = new Map(rebasePlan.latestEventById)
   for (const event of overlayReplayEvents) latestEventById.set(event.itemId, event)
-  const ignoredItemIds = new Set(rebasePlan.itemIds)
-  // Every pending mutation protects its canonical entity from a fetch overwrite,
-  // including snapshots, whose returned rows deliberately ignore those mutations.
-  for (const event of pendingMutationEvents) ignoredItemIds.add(event.itemId)
+  // Only server events journaled during the fetch are newer than its response, so
+  // only they keep a fetched row out of confirmed storage. An optimistic write that
+  // started meanwhile lives in the overlay and says nothing about the server's row.
+  const latestServerEventById = new Map<EntityKey, ProcessedCacheEvent>()
+  for (const event of rebasePlan.events) {
+    if (event.mode === 'server') latestServerEventById.set(event.itemId, event)
+  }
+  const ignoredItemIds = new Set(latestServerEventById.keys())
 
   // Observe the raw server page before concurrent events rebase its membership.
   // A later complete page can confirm the old bound is too small, but contains
@@ -104,6 +113,14 @@ export function buildFetchCommit<TMeta>({
       (observedPageCap !== undefined && count <= observedPageCap ? observedPageCap : undefined)
   }
 
+  // A row the server returned and the query's own filter rejects shows the filter is
+  // not one the client can evaluate. Judged on the raw response, before any rebase.
+  const serverDecided =
+    source !== 'server' || !isWholeRowAllQuery(query)
+      ? query.serverDecided
+      : Array.isArray(result.data) &&
+        result.data.some(item => query.maintenance.matchesLocal(item) === false)
+
   const rebased = rebaseResponseData({
     data: result.data,
     mode,
@@ -120,17 +137,42 @@ export function buildFetchCommit<TMeta>({
       ),
   })
   const entityEvents: QueuedEvent[] = []
-  // Projections never replace complete canonical entities, even at the same revision.
+  // Confirmed server rows write directly to the replica's confirmed rows (projections never
+  // replace complete canonical entities). For non-snapshot responses, raw server
+  // items are confirmed so pending changes can rebase cleanly
+  // over fresh server values without being contaminated by optimistic fields.
+  const replica = replicaOf(service)
+  const rawServerItems = Array.isArray(result.data)
+    ? result.data
+    : result.data == null
+      ? []
+      : [result.data]
+  let overlapped = false
   if (source === 'server' && !query.maintenance.isProjection) {
-    for (const item of rebased.items) {
+    for (const item of rawServerItems) {
       const id = getId(item)
       if (id === undefined || ignoredItemIds.has(entityKey(id))) continue
+      // Another response or an event confirmed this row after the request was sent,
+      // so it is at least as recent as ours. Ours replaces it only when a version
+      // proves it newer. Otherwise the confirmed copy stays and the query asks again.
+      const confirmed = replica.getSynced(entityKey(id))
+      if (
+        sentAt !== undefined &&
+        replica.confirmedSince(entityKey(id), sentAt) &&
+        !sameValue(confirmed, item) &&
+        !isItemStale(confirmed, item) &&
+        !isItemStale(item, confirmed)
+      ) {
+        overlapped = true
+        continue
+      }
       entityEvents.push({
         mode: 'server',
         source: 'fetch',
         serviceName: query.desc.serviceName,
-        type: service.entities.has(entityKey(id)) ? 'updated' : 'created',
+        type: replica.hasSynced(entityKey(id)) ? 'updated' : 'created',
         item,
+        ...(sentAt === undefined ? {} : { sentAt }),
         ...(cause === undefined ? {} : { cause }),
       })
     }
@@ -139,13 +181,17 @@ export function buildFetchCommit<TMeta>({
   let completeSet: CompleteSetCommit | null = null
   if (source === 'server' && isCompleteSetQuery(query)) {
     const previousEntities = new Map<EntityKey, unknown>()
-    for (const itemId of query.rows.ids) {
-      const entity = service.entities.get(itemId)
+    for (const itemId of new Set([...query.rows.ids, ...replica.overlay.keys()])) {
+      const entity = replica.getSynced(itemId)
       if (entity !== undefined) previousEntities.set(itemId, entity)
     }
-    const nextItemIds = new Set(rebased.itemIds)
-    // A stale complete response cannot delete a newly created row or resurrect a removal.
-    for (const [itemId, event] of latestEventById) {
+    const nextItemIds = new Set<EntityKey>()
+    for (const item of rawServerItems) {
+      const id = getId(item)
+      if (id !== undefined) nextItemIds.add(entityKey(id))
+    }
+    // A stale complete response cannot delete a newly created server row or resurrect a server removal.
+    for (const [itemId, event] of latestServerEventById) {
       if (event.type === 'removed') nextItemIds.delete(itemId)
       else nextItemIds.add(itemId)
     }
@@ -164,8 +210,8 @@ export function buildFetchCommit<TMeta>({
     query: {
       ...query,
       observedPageCap,
+      serverDecided,
       fetchedAt,
-      syncedAt,
       state: {
         status: 'success',
         data: rebased.data,
@@ -180,6 +226,7 @@ export function buildFetchCommit<TMeta>({
     materialize: completeSet !== null && canMaterializeService(query),
     replayEvents,
     deferredMutationLaneKeys: queryMutationEvents.map(event => event.mutationLaneKey),
+    overlapped,
   }
 }
 

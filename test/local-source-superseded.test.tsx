@@ -114,3 +114,37 @@ test('twin lists keep a row an id-only event announced while one of them was ref
   t.deepEqual(ids(plain), [1, 10], 'the plain list')
   t.deepEqual(ids(byName), [1, 10], 'the sorted list')
 })
+
+test("a list's first load sent before refetch(service) does not overwrite its twin's newer rows", async t => {
+  const { figbird, people, gate, mount, releaseAll } = app(t, {
+    1: { id: 1, name: 'a', status: 'active' },
+    5: { id: 5, name: 'e', status: 'active' },
+  })
+  // The plain list's first load is computed now and arrives late.
+  gate.hold = query => !sorted(query)
+  const plain = figbird.query(q.people.where({ status: 'active' }).all() as never)
+  t.teardown(plain.subscribe(() => {}))
+  await sleep(5)
+  gate.hold = () => false
+  delete people.data[5]
+  figbird.refetch('people')
+  const byName = await mount(q.people.where({ status: 'active' }).orderBy('name').all())
+  await sleep(20)
+  t.deepEqual(ids(byName), [1], 'twin loaded fresh')
+  const seen: number[][] = []
+  t.teardown(byName.subscribe(() => seen.push(ids(byName))))
+  // Hold the plain list's follow-up so the window is observable.
+  gate.hold = query => !sorted(query)
+  releaseAll()
+  await sleep(30)
+  t.true(
+    seen.every(shown => shown.length === 1 && shown[0] === 1),
+    'the twin never shows the older response',
+  )
+  t.deepEqual(ids(byName), [1], 'the twin keeps its newer rows')
+  gate.hold = () => false
+  releaseAll()
+  await sleep(60)
+  t.deepEqual(ids(byName), [1])
+  t.deepEqual(ids(plain), [1], 'the plain list follows the server')
+})

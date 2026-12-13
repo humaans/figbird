@@ -307,6 +307,8 @@ test('mutation lanes: the echo of our own remove does not swallow a re-create', 
   // Feathers acknowledges before it publishes: the remove's echo lands mid-create.
   notes.emit('removed', { id: 1, content: 'hello' })
   await new Promise(resolve => setTimeout(resolve, 10))
+  // The server now holds the new row, for the refetch a re-create over our own remove asks for.
+  notes.data = { ...notes.data, 1: { id: 1, content: 'again' } }
   createGate.resolve({ id: 1, content: 'again' })
   await recreating
   await new Promise(resolve => setTimeout(resolve, 10))

@@ -49,6 +49,7 @@ export interface ClassificationReason {
     | 'native-pagination'
     | 'select-projection'
     | 'server-only-operator'
+    | 'server-decided'
     | 'empty-condition'
     | 'window-filter'
     | 'relational-filter'
