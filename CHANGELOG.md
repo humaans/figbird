@@ -7,6 +7,7 @@
 
 ## 0.25.5
 
+- Realtime batches and subscriber-triggered refreshes avoid duplicate page requests.
 - Filtered pages keep accurate totals when a detail refresh and a write beat a realtime update.
 - Unrelated lists no longer delay a `.get(id)` refresh.
 - Realtime changes and confirmed writes refresh queries while other writes are pending.

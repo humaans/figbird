@@ -1793,13 +1793,25 @@ Where skew is actually visible: server-side transactions spanning services. A ba
 creates a parent and its children atomically, but the events arrive as separate socket messages —
 if they straddle two client batches, one frame shows the parent without children.
 
-Near-term hardening (cheap, no protocol changes):
+#### One batch, one refresh plan
 
-- Emit related events in the same tick server-side so they coalesce into one client batch.
-- Make the event batch the atomicity unit for observers: apply all services' events from a batch
-  before notifying any listener (today notification runs per service within the batch — React's
-  render batching hides it, but intermediate snapshots are computed and non-React subscribers see
-  them).
+Emit related events in the same server tick so they can share a client batch. Figbird groups
+incoming changes, writes already applied to the replica, and ID-only invalidations by service.
+It commits all affected query rows before notifying subscribers. An event emitted by a listener
+runs in the next batch, even when batching is disabled. Otherwise a later listener could see
+the second update before the first.
+
+Each query gets one entry in the batch's refresh plan. A full row and an ID-only notification
+can both require a page refill. They contribute their causes to the same request. Finds go
+first so they can answer waiting gets. Inactive queries keep the obligation until they remount.
+
+On fetch completion, replay protects the visible answer while a follow-up verifies uncertain
+membership. A subscriber may already have started that read. Only the dispatch that still owns
+the request token can consume a queued follow-up or ask for another check.
+
+`test/batch-orders.test.ts` exercises these boundaries with two queued writes, a delayed page,
+a batched remote edit, cross-service notifications and listeners that refetch or unsubscribe.
+`test/event-orders.test.ts` covers detail reads, single writes, reconnects and filtered windows.
 
 #### Candidate direction: version the stream, not the database
 
