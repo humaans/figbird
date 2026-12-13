@@ -242,7 +242,7 @@ export function applyVisibleEventToQuery<TMeta>(
   )
 }
 
-function reportedTotal(meta: unknown): number | undefined {
+export function reportedTotal(meta: unknown): number | undefined {
   if (!meta || typeof meta !== 'object' || !('total' in meta)) return undefined
   return typeof meta.total === 'number' && meta.total >= 0 ? meta.total : undefined
 }

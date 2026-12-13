@@ -1,5 +1,6 @@
 import test from 'ava'
 import { createSchema, FeathersAdapter, Figbird, service } from '../lib/index.js'
+import { MAX_FETCH_JOURNAL_EVENTS } from '../lib/core/fetchRebase.js'
 import { TestClock } from './clock.js'
 import { mockFeathers } from './helpers.js'
 import { deferred } from './mutation-test-helpers.js'
@@ -258,7 +259,7 @@ for (const cached of [false, true]) {
   }
 
   for (const mode of ['page', 'all'] as const) {
-    for (const action of ['rename', 'demote', 'hide', 'return'] as const) {
+    for (const action of ['rename', 'demote', 'hide', 'same timestamp', 'return'] as const) {
       test(`a newer detail overtakes a cold filtered ${mode}, action=${action}, cached=${cached}`, async t => {
         const { client, clock, items, q, page } = fixture(t)
         const detail = client.query(client.q.items.get(1))
@@ -268,10 +269,11 @@ for (const cached of [false, true]) {
           t.deepEqual(detail.getSnapshot().data, row(1))
         }
         const gate = deferred<void>()
+        const refill = deferred<void>()
         const find = items.find.bind(items)
         items.find = async params => {
           const snapshot = await find(params)
-          await gate.promise
+          await (items.counts.find === 1 ? gate.promise : refill.promise)
           return snapshot
         }
         const list = mode === 'page' ? page : client.query(q.all())
@@ -283,7 +285,12 @@ for (const cached of [false, true]) {
         })
         await clock.advance(0)
         t.is(items.counts.find, 1)
-        const first = action === 'return' ? edits.hide(1) : edits[action](1)
+        const first =
+          action === 'same timestamp'
+            ? { ...row(1), active: false }
+            : action === 'return'
+              ? edits.hide(1)
+              : edits[action](1)
         items.data[1] = first
         if (cached) detail.refetch()
         else detail.subscribe(() => {})
@@ -298,6 +305,13 @@ for (const cached of [false, true]) {
           t.deepEqual(detail.getSnapshot().data, changed)
         }
         gate.resolve()
+        await clock.advance(1_000)
+        if (action === 'demote') {
+          // Only the complete result can prove the new order without the refill.
+          if (mode === 'all') t.deepEqual(answers[0], { ids: [2, 3, 4, 1], total: 4 })
+          else t.deepEqual(answers, [])
+        }
+        refill.resolve()
         await clock.advance(10_000)
         // The list can safely use a newer title without another request.
         t.is(items.counts.find, action === 'rename' || action === 'return' ? 1 : 2)
@@ -311,6 +325,96 @@ for (const cached of [false, true]) {
         t.deepEqual(list.getSnapshot().data, expected)
       })
     }
+  }
+}
+
+test('a large sibling refresh does not force a second page request', async t => {
+  const { client, items, clock, q, page } = fixture(t)
+  const size = MAX_FETCH_JOURNAL_EVENTS + 1
+  const many = client.query(q.limit(size))
+  for (let id = 1; id <= size; id++) items.data[id] = row(id)
+  many.subscribe(() => {})
+  await clock.advance(0)
+  t.is(many.getSnapshot().data?.length, size)
+
+  const release = deferred<void>()
+  const find = items.find.bind(items)
+  items.find = async params => {
+    const result = await find(params)
+    if (params?.query?.$limit === 2) await release.promise
+    return result
+  }
+  page.subscribe(() => {})
+  await clock.advance(0)
+  for (let id = 1; id <= size; id++) items.data[id] = edits.rename(id)
+  many.refetch()
+  await clock.advance(0)
+  t.deepEqual(many.getSnapshot().data?.at(-1), edits.rename(size))
+  release.resolve()
+  await clock.advance(10_000)
+  t.deepEqual(page.getSnapshot().data, [edits.rename(1), edits.rename(2)])
+  t.is(items.counts.find, 3, 'two large reads and one page')
+})
+
+for (const source of ['cold detail', 'warm detail', 'unchanged detail', 'realtime'] as const) {
+  for (const shape of ['computed', 'selected'] as const) {
+    test(`${shape} fields keep their server format (${source})`, async t => {
+      const { client, items, clock, q } = fixture(t)
+      const detail = client.query(client.q.items.get(1))
+      const cached = source === 'warm detail' || source === 'unchanged detail'
+      if (cached) {
+        detail.subscribe(() => {})
+        await clock.advance(0)
+      }
+      const release = deferred<void>()
+      const refresh = deferred<void>()
+      const find = items.find.bind(items)
+      items.find = async params => {
+        const result = await find(params)
+        const data = result.data.map(item =>
+          shape === 'computed'
+            ? { ...item, label: 'formatted ' + item.title }
+            : { id: item.id!, title: 'formatted ' + item.title },
+        )
+        await (items.counts.find === 1 ? release.promise : refresh.promise)
+        return { ...result, data }
+      }
+      const base = q.limit(1).server()
+      const list = client.query(
+        shape === 'computed' ? base : base.where({ $select: ['id', 'title'] }),
+      )
+      const published: unknown[] = []
+      list.subscribe(state => {
+        if (state.status === 'success') published.push(state.data)
+      })
+      await clock.advance(0)
+      t.is(items.counts.find, 1)
+      const changed = source !== 'unchanged detail'
+      const current = changed ? edits.rename(1) : row(1)
+      items.data[1] = current
+      if (source === 'realtime') {
+        items.emit('patched', current)
+        await clock.advance(250)
+      } else {
+        if (cached) detail.refetch()
+        else detail.subscribe(() => {})
+        await clock.advance(0)
+        t.deepEqual(detail.getSnapshot().data, current)
+      }
+      const formatted = (item: Row) =>
+        shape === 'computed'
+          ? { ...item, label: 'formatted ' + item.title }
+          : { id: 1, title: 'formatted ' + item.title }
+      // Repeated changes must not keep the first server answer from ever appearing.
+      release.resolve()
+      await clock.advance(1_000)
+      t.true(published.length > 0)
+      for (const answer of published) t.deepEqual(answer, [formatted(row(1))])
+      refresh.resolve()
+      await clock.advance(10_000)
+      t.deepEqual(list.getSnapshot().data, [formatted(current)])
+      t.is(items.counts.find, changed ? 2 : 1)
+    })
   }
 }
 
