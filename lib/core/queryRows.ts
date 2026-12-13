@@ -16,6 +16,7 @@ export interface QueryRows {
 export function commitQuery<TMeta>(
   service: ServiceState<TMeta>,
   next: Omit<Query<unknown, TMeta>, 'rows'>,
+  source: 'fetch' | 'cache' = 'cache',
 ): void {
   const previous = service.queries.get(next.queryId)
   if (previous?.state === next.state) {
@@ -72,10 +73,11 @@ export function commitQuery<TMeta>(
 
   const query = { ...next, rows }
   if (query.state.status === 'success') {
-    // Removed entities remain in the previous row position until their event
-    // updates membership at this same commit boundary.
+    // Resolve a new response against the replica once. During a batch, the
+    // replica already holds later changes. Keep each untouched row as it was
+    // until its own event has compared the old and new sort positions.
     const data =
-      rows.kind === 'entities'
+      source === 'fetch' && rows.kind === 'entities'
         ? rows.ids.map((id, index) => service.entities.get(id) ?? items[index])
         : items
     const previousData = previous?.rows.data

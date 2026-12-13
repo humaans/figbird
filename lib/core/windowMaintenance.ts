@@ -418,7 +418,7 @@ export function updateQueriesFromEvent<TMeta>(
 }
 
 /**
- * A related edit can move a parent only if it changed the filter's answer.
+ * Related edits can move a parent only if they changed the filter's answer.
  * A cache hit alone says nothing about membership in this server result.
  */
 export function applyRelatedChange<TMeta>(
@@ -432,6 +432,14 @@ export function applyRelatedChange<TMeta>(
   if (query.desc.method !== 'find' || query.state.status !== 'success') return 'ignored'
 
   const { matches } = query.maintenance
+  const singleRow = (value: unknown) =>
+    new Map([[event.serviceName, new Map([[event.itemId, value]])]])
+  const previous =
+    (event.mode === 'optimistic' && event.beforeBatch) || singleRow(event.previousItem)
+  const confirmed =
+    event.mode === 'optimistic' && event.confirmedItem !== undefined
+      ? singleRow(event.confirmedItem)
+      : undefined
   let undecided = false
   function crossesFilter(item: unknown, member: boolean): boolean {
     const after = matches(item)
@@ -440,7 +448,7 @@ export function applyRelatedChange<TMeta>(
       return false
     }
     if (after === member) return false
-    const before = matches(item, event)
+    const before = matches(item, previous)
     if (before === 'unknown') undecided = true
     return before === member
   }
@@ -458,8 +466,7 @@ export function applyRelatedChange<TMeta>(
     if (service.itemQueryIndex.get(key)?.has(queryId) || !crossesFilter(item, false)) continue
     // The confirmed dependency may already match. As with a direct edit,
     // this could restore a hidden row or introduce one the server omitted.
-    if (isUnprovenJoin(event, previousItem => matches(item, { ...event, previousItem })))
-      undecided = true
+    if (confirmed && matches(item, confirmed) === true) undecided = true
     data.push(item)
     meta = itemAdded(meta)
     changed = true

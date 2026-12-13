@@ -229,8 +229,10 @@ row is missing, the matcher can return `unknown`. Paths through `many`, junction
 `embed` need the server to determine membership.
 
 When an optimistic edit changes a related person, the root filter compares its answer
-before and after that change. A cached issue can enter only if the answer changed from
-false to true. A member leaves only on the reverse transition. An unrelated issue loaded
+before and after the entire batch. If a transaction changes both the author and reviewer,
+the filter reads both previous values together, including on rollback. A cached issue
+can enter only if the answer changed from false to true. A member leaves only on
+the reverse transition. An unrelated issue loaded
 by a detail view stays out, even if its fields satisfy the local filter. A rollback uses
 the same rule in reverse. If the confirmed row already matched before the write,
 the client cannot distinguish restoring a hidden row from adding a row the server
@@ -272,6 +274,15 @@ counted the row. For a filtered window, a previous version learned from a fetch 
 only if the replica saw it before the window sent its request. Unchanged reads preserve that
 ordering. A first page showing every counted row can ignore an absent row that fails the filter
 regardless of when it was fetched.
+
+An ID-only removal proves the row is gone. A filtered page uses the previous row to
+decide whether it counted that ID, and asks again when it cannot tell. An optimistic
+update can supply a complete record that the client has never seen. Its ID alone
+does not establish a new member of the set.
+
+If a detail read discovers a newer version of a row while a list is loading, the
+list can use the newer value when it still matches and sorts in place. Otherwise
+Figbird discards the conflicting response and requests a fresh list.
 
 `test/event-orders.test.ts` checks this boundary by interleaving server changes, notifications
 or reconnects, detail reads and writes. Each step drains the test clock. At the end, the test
@@ -1493,6 +1504,10 @@ It commits all affected query rows before notifying subscribers. An event emitte
 runs in the next batch, even when batching is disabled. Otherwise a later listener could see
 the second update before the first.
 
+The replica may already hold the final values for a batch. Each page keeps the old
+position and value of an untouched row until that row's own change is evaluated.
+This also applies when several rows change in one sibling response.
+
 Each query gets one entry in the batch's refresh plan. A full row and an ID-only notification
 can both require a page refill. They contribute their causes to the same request. Finds go
 first so they can answer waiting gets. Inactive queries keep the obligation until they remount.
@@ -1504,6 +1519,8 @@ the request token can consume a queued follow-up or ask for another check.
 `test/batch-orders.test.ts` exercises these boundaries with two queued writes, a delayed page,
 a batched remote edit, cross-service notifications and listeners that refetch or unsubscribe.
 `test/event-orders.test.ts` covers detail reads, single writes, reconnects and filtered windows.
+`test/batch-membership.test.ts` checks pairs of edits in both orders and transactions
+that change multiple dependencies of the same filter.
 
 #### Candidate direction: version the stream, not the database
 
