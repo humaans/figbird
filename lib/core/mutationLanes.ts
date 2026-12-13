@@ -27,8 +27,8 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
   lastPresent: unknown | null
   entries: TEntry[]
   running: boolean
-  /** True once the head entry's transport has actually started (not merely waiting on peer transaction lanes). */
-  inFlight: boolean
+  /** Confirmed row at dispatch. Null while waiting for transport, including transaction peers. */
+  inFlight: { base: unknown; sentAt: number } | null
   /** The running entry during which realtime reported the row removed. */
   removedDuring: TEntry | undefined
   hiddenMembers: NonNullable<ProcessedProjectionEvent['hiddenMembers']>
@@ -101,7 +101,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       lastPresent: cached ?? null,
       entries: [],
       running: false,
-      inFlight: false,
+      inFlight: null,
       hiddenMembers: new WeakMap(),
       deferredQueryIds: new Set(),
       deferredProjection: null,
@@ -164,7 +164,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   markInFlight(lane: MutationLane, entry: TEntry): void {
     const state = this.#lanes.get(lane.key)
     if (state === lane && state.entries[0] === entry && state.running) {
-      state.inFlight = true
+      const replica = this.#replica(state.serviceName)
+      state.inFlight = { base: replica.getSynced(entityKey(state.id)), sentAt: replica.stamp() }
     }
   }
 
@@ -195,10 +196,11 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // Cancelled dependants reject their gates after the lane has forgotten them.
     if (index === -1) return null
 
+    const inFlight = index === 0 ? state.inFlight : null
     state.entries.splice(index, 1)
     if (index === 0) {
       state.running = false
-      state.inFlight = false
+      state.inFlight = null
     }
 
     const recreation = this.#recreations.get(entry)
@@ -207,11 +209,22 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const previousItem = replica.getSynced(key) ?? null
     const removedDuring = state.removedDuring === entry
     if (removedDuring) state.removedDuring = undefined
-    const older =
-      outcome.ok &&
-      previousItem !== null &&
-      outcome.item != null &&
-      this.#isItemStale(previousItem, outcome.item)
+    const reply = outcome.ok ? outcome.item : null
+    const comparable = previousItem !== null && reply != null
+    const older = comparable && this.#isItemStale(previousItem, reply)
+    // A conflicting event can change the row or just invalidate it. Even
+    // a reply matching our own echo cannot settle a later invalidation.
+    const ambiguous =
+      comparable &&
+      !older &&
+      !removedDuring &&
+      entry.desc.method !== 'remove' &&
+      inFlight !== null &&
+      (replica.pendingInvalidation(key) > inFlight.sentAt ||
+        (!sameValue(inFlight.base, previousItem) &&
+          !this.#isItemStale(reply, previousItem) &&
+          !sameValue(previousItem, reply)))
+    if (ambiguous) replica.invalidateRow(key)
     const replaced = previousItem !== null && (removedDuring || older || recreation != null)
     let cancelled: TEntry[] = []
     if (!outcome.ok && entry.desc.method === 'create') {
@@ -236,11 +249,13 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const hadOverlay = replica.hasOverlay(key)
     const previous = replica.getVisible(key)
     const previousSource = replica.sourceOf(key)
-    const superseded = entry.desc.method === 'remove' ? replaced : removedDuring || older
+    const superseded =
+      entry.desc.method === 'remove' ? replaced : removedDuring || older || ambiguous
     // A create might also be an old echo, and clocks can restart with an ID.
     // Confirm membership from the server after settling the delete.
     const recheck =
-      outcome.ok && entry.desc.method === 'remove' && (recreation !== undefined || replaced)
+      ambiguous ||
+      (outcome.ok && entry.desc.method === 'remove' && (recreation !== undefined || replaced))
 
     if (outcome.ok && !superseded) {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
