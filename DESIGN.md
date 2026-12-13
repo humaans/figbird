@@ -282,12 +282,15 @@ does not establish a new member of the set.
 
 If a detail read discovers a newer version of a row while a list is loading, the
 list can use the newer value when it still matches and sorts in place. Otherwise
-Figbird discards the conflicting response and requests a fresh list.
+Figbird discards the conflicting response and requests a fresh list. This holds whether
+the detail was cached or newly loaded. The journal protects confirmed values from older
+responses. Only the latest value matters when checking the list against sibling reads.
 
 `test/event-orders.test.ts` checks this boundary by interleaving server changes, notifications
 or reconnects, detail reads and writes. Each step drains the test clock. At the end, the test
 filters and sorts the server rows from scratch and compares the live results without forcing
-a refresh.
+a refresh. `test/page-equivalence.test.ts` runs pairs of edits with each page alone or
+alongside other pages, with and without a complete list, in one batch or two.
 
 Sort position is judged by `$sort`, falling back to the configured `defaultSort` (the backend's
 implicit order — a correctness contract like custom operators).
@@ -573,6 +576,9 @@ custom methods have no record key and keep the direct path.
 A row's pending writes can change the visible value of a fetch or realtime event. The event
 keeps its source, and the journal records the server change once. Confirmed writes publish each
 acknowledgement as it arrives, even while another confirmed write waits its turn.
+If a removal overtakes a patch or update, the reply cannot bring back the deleted
+row, even if no query had loaded it. A create can start a new lifetime for the ID,
+so a delayed removal from the previous lifetime must still allow that create to settle.
 
 The active intent overlay participates in fetch rebasing even when it predates the fetch cursor.
 Locally exact query nodes consume projected entity events immediately. Reconciliation that needs
@@ -711,10 +717,12 @@ we double-check).
   from the server. A list the server contradicts (it returns a row the filter rejects) becomes
   server-decided for its lifetime, even across empty results. A paginated walk of an
   unfiltered `.all()` can skip a row if another row disappears between pages. When available,
-  `findByIds` verifies omissions before they count as deletions. If verification fails, the
-  list still gets its response and other live queries showing the missing rows check again.
-  Like any query it refetches on reconnect
-  only while something holds it. Refuses `.limit()`/`.skip()` at the verb level (windowing
+  `findByIds` verifies omissions before they count as deletions. A verified deletion
+  can shift an offset page or change a count even when the row was off screen. The
+  lookup proves absence, but the cached row may predate the version the page counted.
+  If verification fails, the list still gets its response and other live queries showing
+  the missing rows check again. Like any query it refetches on reconnect only while
+  something holds it. Refuses `.limit()`/`.skip()` at the verb level (windowing
   contradicts "all"; `.orderBy()` is fine — order doesn't affect completeness); server-only
   predicates still go to the server.
 
