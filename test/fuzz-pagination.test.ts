@@ -570,18 +570,21 @@ test('fuzz: window() converges to exact visible server slice across offset and c
         }
 
         await env.drainAll()
-        // Recover from a transient page or revalidation failure that hit the newest request
-        // for its query.
-        for (let recover = 0; recover < 3 && env.newestRequestFailed(); recover++) {
-          const current = ref.getSnapshot(range)
-          if (current.status === 'error' || current.error !== null) {
-            trace.push('recover:refetch()')
-            ref.refetch()
-            await env.drainAll()
-          } else {
-            break
+        // Scrolling back can expose a retained failed page that was outside
+        // the previous range. Retry only actual failed requests in either range.
+        const recoverRange = async () => {
+          for (let recover = 0; recover < 3 && env.newestRequestFailed(); recover++) {
+            const current = ref.getSnapshot(range)
+            if (current.status === 'error' || current.error !== null) {
+              trace.push('recover:refetch()')
+              ref.refetch()
+              await env.drainAll()
+            } else {
+              break
+            }
           }
         }
+        await recoverRange()
 
         /** Assert the current range against server truth; returns how many rows it compared. */
         const verifyRange = (): number => {
@@ -617,6 +620,7 @@ test('fuzz: window() converges to exact visible server slice across offset and c
           // deleted since): also check the last rows, so every seed compares real data.
           scrollTo(Math.max(0, truthLength - pageSize), 'verify:scroll')
           await env.drainAll()
+          await recoverRange()
           t.true(
             verifyRange() > 0,
             `window must show rows after scrolling back: ${trace.join(' -> ')}`,

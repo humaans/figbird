@@ -117,3 +117,157 @@ test('a related edit follows the destination field when it differs from the id',
   t.deepEqual(ids(), [1])
   t.is(docs.counts.find, 1)
 })
+
+for (const rejected of [true, false]) {
+  for (const via of ['author', 'document']) {
+    test(
+      'an omitted row stays out during an edit to ' + via + ', rejected=' + rejected,
+      async t => {
+        const { client, ids, list, docs, authors, clock } = await fixture(
+          via === 'author' ? 'author.active' : 'active',
+        )
+        t.teardown(() => client.dispose())
+        t.deepEqual(ids(), [1])
+        const answers: number[][] = []
+        t.teardown(
+          list.subscribe(state => {
+            if (state.status === 'success') answers.push(state.data.map(doc => doc.id))
+          }),
+        )
+        const gate = deferred<void>()
+        authors.patch = async () => {
+          await gate.promise
+          return { id: 2, code: 1, active: true }
+        }
+        docs.patch = async () => {
+          await gate.promise
+          return { id: 2, authorId: 2, title: 'B', active: true }
+        }
+        const write =
+          via === 'author'
+            ? client.m.authors.patch(2, { active: false })
+            : client.m.docs.patch(2, { active: false })
+        await clock.advance(0)
+        t.deepEqual(ids(), [1])
+        if (rejected) {
+          gate.reject(new Error('rejected'))
+          await t.throwsAsync(write, { message: 'rejected' })
+        } else {
+          gate.resolve()
+          await write
+        }
+        await clock.advance(10_000)
+        for (const answer of answers) t.deepEqual(answer, [1])
+        t.deepEqual({ ids: ids(), total: list.rootMetadata().total }, { ids: [1], total: 1 })
+      },
+    )
+  }
+}
+
+for (const via of ['author', 'document']) {
+  for (const rejected of [true, false]) {
+    test(`restore a hidden member before revalidation, via=${via}, rejected=${rejected}`, async t => {
+      const { client, list, ids, authors, docs, a, clock } = await fixture(
+        via === 'author' ? 'author.active' : 'active',
+      )
+      t.teardown(() => client.dispose())
+      const gate = deferred<void>()
+      const read = deferred<void>()
+      const find = docs.find.bind(docs)
+      docs.find = async params => {
+        await read.promise
+        return find(params)
+      }
+      authors.patch = async () => {
+        await gate.promise
+        return { id: 1, code: 3, active: true }
+      }
+      docs.patch = async () => {
+        await gate.promise
+        return a
+      }
+      const write =
+        via === 'author'
+          ? client.m.authors.patch(1, { active: false })
+          : client.m.docs.patch(1, { active: false })
+      await clock.advance(0)
+      t.deepEqual(ids(), [])
+      t.is(list.rootMetadata().total, 0)
+      if (rejected) {
+        gate.reject(new Error('rejected'))
+        await t.throwsAsync(write, { message: 'rejected' })
+      } else {
+        gate.resolve()
+        await write
+      }
+      await clock.advance(0)
+      t.deepEqual(ids(), [1])
+      t.is(list.rootMetadata().total, 1)
+      read.resolve()
+      await clock.advance(10_000)
+      t.deepEqual(ids(), [1])
+      t.is(list.rootMetadata().total, 1)
+    })
+  }
+}
+
+test('refetching while an omitted record is being renamed cannot introduce it', async t => {
+  const { client, list, ids, docs, clock } = await fixture('active')
+  t.teardown(() => client.dispose())
+  const gate = deferred<Doc>()
+  docs.patch = () => gate.promise
+  const write = client.m.docs.patch(2, { title: 'edited' })
+  await clock.advance(0)
+  t.deepEqual(ids(), [1])
+  list.refetch()
+  await clock.advance(0)
+  t.deepEqual(ids(), [1])
+  gate.reject(new Error('rejected'))
+  await t.throwsAsync(write, { message: 'rejected' })
+  await clock.advance(10_000)
+  t.deepEqual(ids(), [1])
+})
+
+test('a new list answer supersedes the membership before a pending edit', async t => {
+  const { client, list, ids, docs, clock } = await fixture('active')
+  t.teardown(() => client.dispose())
+  const gate = deferred<Doc>()
+  docs.patch = () => gate.promise
+  const write = client.m.docs.patch(1, { active: false })
+  await clock.advance(0)
+  t.deepEqual(ids(), [])
+  docs.find = async () => ({ total: 0, limit: 100, skip: 0, data: [] })
+  list.refetch()
+  await clock.advance(0)
+  const answers: number[][] = []
+  t.teardown(
+    list.subscribe(state => {
+      if (state.status === 'success') answers.push(state.data.map(row => row.id))
+    }),
+  )
+  gate.reject(new Error('rejected'))
+  await t.throwsAsync(write, { message: 'rejected' })
+  await clock.advance(10_000)
+  for (const answer of answers) t.deepEqual(answer, [])
+  t.deepEqual(ids(), [])
+})
+
+test('rollback restores multiple related rows in server order even when details loaded in reverse', async t => {
+  const { client, list, ids, authors, docs, a, clock } = await fixture()
+  t.teardown(() => client.dispose())
+  const rows = [{ ...a, id: 3 }, a, { ...a, id: 2, authorId: 2 }]
+  docs.find = async () => ({ data: rows, total: 3, limit: 100, skip: 0 })
+  list.refetch()
+  await clock.advance(0)
+  t.deepEqual(ids(), [3, 1, 2])
+  const gate = deferred<Author>()
+  authors.patch = () => gate.promise
+  const write = client.m.authors.patch(1, { active: false })
+  await clock.advance(0)
+  t.deepEqual(ids(), [2])
+  gate.reject(new Error('rejected'))
+  await t.throwsAsync(write, { message: 'rejected' })
+  await clock.advance(0)
+  t.deepEqual(ids(), [3, 1, 2])
+  t.is(list.rootMetadata().total, 3)
+})

@@ -234,10 +234,10 @@ the filter reads both previous values together, including on rollback. A cached 
 can enter only if the answer changed from false to true. A member leaves only on
 the reverse transition. An unrelated issue loaded
 by a detail view stays out, even if its fields satisfy the local filter. A rollback uses
-the same rule in reverse. If the confirmed row already matched before the write,
-the client cannot distinguish restoring a hidden row from adding a row the server
-omitted. As with a direct edit, it shows the provisional result and checks membership
-after settlement. Unknowns keep their membership until reconciliation. DevTools edits
+the same rule in reverse. A pending write remembers which rows each list actually
+hid. It can restore those rows immediately, until the list gets a new server answer.
+If the confirmed row already matched but the list never showed it, the client checks
+membership before adding it. Unknowns keep their membership until reconciliation. DevTools edits
 perform only the local step.
 
 See [the membership regressions](test/related-membership.test.ts) for the list, the detail
@@ -265,8 +265,9 @@ ask the server about the rest (`lib/core/windowDecision.ts`):
   page, a removal of a matching row that is not shown, anything on a `$skip > 0` page other than
   the in-place update, a tie with the last row, and a row whose earlier membership is unknown.
   The page keeps its rows until the new page lands and replaces it whole. Only the user's own
-  optimistic removal or filter-out hides the row at once, leaving the page one row short until
-  the server fills it.
+  optimistic removal or filter-out hides the row at once. If the write falls through,
+  the page restores the row when its sort position is unchanged. Otherwise it waits
+  for the server to fill the gap.
 
 A detail read can see a filter change before its realtime event. A later write to the same row
 can even make that event stale. Comparing the two row values cannot tell us whether the page
@@ -281,10 +282,30 @@ update can supply a complete record that the client has never seen. Its ID alone
 does not establish a new member of the set.
 
 If a detail read discovers a newer version of a row while a list is loading, the
-list can use the newer value when it still matches and sorts in place. Otherwise
-Figbird discards the conflicting response and requests a fresh list. This holds whether
-the detail was cached or newly loaded. The journal protects confirmed values from older
-responses. Only the latest value matters when checking the list against sibling reads.
+list can use the newer value when it still matches and sorts in place. A complete
+list can also sort its rows again. An older event cannot undo a later confirmation.
+
+A detail or related lookup can reveal a row a pending list omitted. Even a row
+outside the window can shift later pages or affect the total. The list rechecks
+an ambiguous omission. A hidden server filter can keep the row out, so the same
+evidence cannot trigger another request. A new change during the check can.
+Neighboring pages normally discover disjoint rows. They check the sort bounds,
+reported totals and positions shared by offset pages before requesting a refill.
+An empty page can still report a conflicting total. This only covers overlapping reads. A silent change
+after the list settles still needs a notification or a refresh.
+
+A manual refresh or reconnect drains already received notifications first.
+A notification delivered later can still describe older data. A patch whose
+previous row also matched cannot explain why a complete list omitted it, so
+the list asks again. A removal carrying an older row also needs verification
+because an ID can be reused. With no previous row or event sequence, a delayed
+creation and a genuinely new record can look identical.
+
+A list endpoint can lag behind a record the client already held when it sent the
+request. If the older version would contradict the filter or order, Figbird asks
+again. If the endpoint still returns a conflicting older version, the read fails.
+A warm reader keeps the last good page with a refresh error. A cold reader uses
+the usual error path. A later refetch can recover.
 
 `test/event-orders.test.ts` checks this boundary by interleaving server changes, notifications
 or reconnects, detail reads and writes. Each step drains the test clock. At the end, the test

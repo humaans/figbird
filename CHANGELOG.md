@@ -4,32 +4,21 @@
 
 - Narrower finds now fetch their own results even when an `.all()` list is loaded.
 - Enable `batchGets` on the Feathers adapter to combine simultaneous plain gets per service.
-
-## 0.25.5
-
-- Selected fields keep their server formatting when a detail read or realtime change arrives.
-- Refreshing a large list no longer forces an extra request for an unchanged page.
-- Deletions found by an `.all()` refresh now update other pages and counts.
-- A late patch or update response no longer brings back a deleted record.
-- Sorted pages keep the right rows when several records change together.
-- Rolling back a transaction restores lists filtered by multiple related records.
-- ID-only removals update filtered pages and counts.
-- Lists loading alongside a newer detail read no longer briefly show the wrong rows or total.
-- Optimistic updates to off-page records no longer count them twice.
-- Resetting an error boundary retries failed parallel reads even when a sibling is still loading.
-- Optimistic changes and DevTools edits no longer add unrelated records to filtered lists.
-- Realtime batches and subscriber-triggered refreshes avoid duplicate page requests.
-- Filtered pages keep accurate totals when a detail refresh and a write beat a realtime update.
-- Unrelated lists no longer delay a `.get(id)` refresh.
-- Realtime changes and confirmed writes refresh queries while other writes are pending.
-- Changes outside a page's filter avoid unnecessary refreshes.
-- Pages no longer count a row twice when its event arrives after a refresh.
-- A failed lookup of rows missing from an `.all()` refresh no longer reports false deletions.
-- Reconnecting keeps snapshots frozen and refreshes server-computed results independently.
-- Filtered pages keep their totals current when unseen rows leave the filter.
+- Lists recheck their rows and totals when a newer detail read conflicts with the page.
+- If two reads return conflicting older rows, Figbird keeps the last good page and reports a refresh error.
+- Queued edits to off-page records no longer count them twice.
+- Filtered lists stay accurate when edits to related records are rolled back or changed by the server.
+- A failed optimistic edit preserves newer changes to the same record.
+- Late write replies no longer bring back deleted records.
+- Deletions discovered during an `.all()` refresh update other pages and counts.
+- Selected fields keep their server formatting during realtime updates.
 - Lists with server-defined filters keep refreshing after an empty result.
-- A failed optimistic write no longer rolls back over newer fields fetched from the server while it
-  was in flight.
+- Reconnecting leaves snapshots untouched and refreshes server-computed results independently.
+- A queued realtime update no longer undoes a newer refresh.
+- Resetting an error boundary retries failed parallel reads together.
+- Revisiting an abandoned window retries failed pages after the render lease expires.
+- Realtime changes and refreshes avoid duplicate requests for the same page.
+- Unrelated lists no longer delay a `.get(id)` refresh.
 
 ## 0.25.4
 

@@ -1,7 +1,7 @@
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { replicaOf } from './entityReplica.js'
 import { compileQueryMaintenance, queryPolicy } from './queryMaintenance.js'
-import { buildFetchCommit, type StoreResponse } from './fetchCommit.js'
+import { buildFetchCommit, OverlappingReads, type StoreResponse } from './fetchCommit.js'
 import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
 import { commitQuery, deleteQuery } from './queryRows.js'
@@ -123,6 +123,8 @@ interface QueryExecution<TMeta> extends FetchExecution {
   /** Listeners that may stop holding an unbounded retry chain; see `holdsRetry`. */
   readonly retryHolds: Map<(state: QueryState<unknown, TMeta>) => void, () => boolean>
   fetchedRevision: number
+  checkingMembership?: boolean
+  overlappingReads?: OverlappingReads
 }
 
 export const DEFAULT_STALE_TIME = 5 * 60_000
@@ -773,6 +775,12 @@ export class QueryStore<
       ...(options.graph ? { graph: [options.graph] } : {}),
     }
 
+    if (fetchContext.reason === 'manual' && this.#batch.has(q.desc.serviceName)) {
+      const before = this.#executions.get(queryId)?.inFlight
+      this.#flushEvents()
+      // A refill started by this batch already covers the manual request.
+      if (before !== this.#executions.get(queryId)?.inFlight) return
+    }
     this.#fetchRunner.dispatch(queryId, fetchContext)
   }
 
@@ -932,7 +940,10 @@ export class QueryStore<
   #fetching({ queryId }: { queryId: string }): void {
     this.#reconciliation.settle(queryId)
     const execution = this.#executions.get(queryId)
-    if (execution) delete execution.followup
+    if (execution) {
+      delete execution.followup
+      delete execution.overlappingReads
+    }
     // This is the only listener-notifying transition reachable synchronously from
     // a React render (useQuery → suspensePromise → root/relation setup → subscribe
     // → QueryFetchRunner → here); everything past `await` is already async. Deferring
@@ -994,6 +1005,8 @@ export class QueryStore<
       result,
       source,
       journalEvents,
+      checkingMembership: execution.checkingMembership === true,
+      overlappingReads: execution.overlappingReads,
       pendingMutationEvents: this.#mutationExecutor.overlayEvents(query.desc.serviceName),
       getId,
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
@@ -1002,7 +1015,18 @@ export class QueryStore<
       sentAt,
       ...(cause === undefined ? {} : { cause }),
     })
-    if (!plan) return this.#discardFetchedResponse(queryId)
+    delete execution.overlappingReads
+    if (plan === 'stale') {
+      return this.#fetchFailed({
+        queryId,
+        error: new Error(
+          `figbird: ${serviceName} returned an older row that conflicts with the list after a second read`,
+        ),
+      })
+    }
+    if (plan === 'check-membership' || plan === null)
+      return this.#discardFetchedResponse(queryId, plan === 'check-membership')
+    delete execution.checkingMembership
     for (const laneKey of plan.deferredMutationLaneKeys) {
       this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
     }
@@ -1025,6 +1049,22 @@ export class QueryStore<
     }
     if (source === 'server' && syncedAt !== undefined) {
       this.#sync.recordAnswer(serviceName, queryId, syncedAt)
+    }
+    if (
+      source === 'server' &&
+      (visibleChanges.length || queryPolicy(query.maintenance).rowSource === 'entities')
+    ) {
+      const answer = service.queries.get(queryId)!
+      for (const sibling of service.queries.values()) {
+        if (!sibling.state.isFetching || sibling.desc.method !== 'find' || sibling.serverDecided)
+          continue
+        const policy = queryPolicy(sibling.maintenance)
+        if (!policy.mergeEvents || policy.rowSource !== 'entities') continue
+        const pending = this.#executions.get(sibling.queryId)
+        if (!pending?.inFlight) continue
+        pending.overlappingReads ??= new OverlappingReads()
+        pending.overlappingReads.observe(sibling, answer, visibleChanges)
+      }
     }
     const eventEffects = this.#updateQueriesForEvents({
       service,
@@ -1067,7 +1107,12 @@ export class QueryStore<
   }
 
   #fetchFailed({ queryId, error }: { queryId: string; error: Error }): void {
-    const inFlight = this.#executions.get(queryId)?.inFlight
+    const execution = this.#executions.get(queryId)
+    const inFlight = execution?.inFlight
+    if (execution) {
+      delete execution.checkingMembership
+      delete execution.overlappingReads
+    }
     const touched = this.#transactOverService(queryId, (service, query) => {
       if (!query) return
 
@@ -1095,7 +1140,10 @@ export class QueryStore<
   }
 
   /** Discard an unsafe response and reconcile from a fresh journal cursor. */
-  #discardFetchedResponse(queryId: string): void {
+  #discardFetchedResponse(queryId: string, checkingMembership = false): void {
+    // Journal overflow or a racing change invalidates even a verification read.
+    const execution = this.#executions.get(queryId)
+    if (execution) execution.checkingMembership = checkingMembership
     const touched = this.#transactOverService(queryId, (service, query) => {
       if (!query) return
       commitQuery(service, {
@@ -1360,6 +1408,24 @@ export class QueryStore<
     const changes = Array.from(batch, ([serviceName, { incoming, applied, invalidations }]) => {
       const service = this.#ensureService(serviceName)
       const events = this.#applyEntityEvents(service, serviceName, incoming)
+      // A removal carries the old row's timestamp. Apply it, but verify
+      // whether a newer copy belongs to a subsequent lifetime of that ID.
+      for (const event of events) {
+        if (
+          event.mode === 'server' &&
+          event.source === 'realtime' &&
+          event.type === 'removed' &&
+          event.previousItem != null &&
+          this.#adapter.isItemStale(event.previousItem, event.item)
+        ) {
+          invalidations.push({
+            mode: 'invalidation',
+            serviceName,
+            itemId: event.itemId,
+            ...(event.cause ? { cause: event.cause } : {}),
+          })
+        }
+      }
       const effects = this.#updateQueriesForEvents({
         service,
         touch: id => touched.add(id),
@@ -1743,6 +1809,9 @@ export class QueryStore<
    * another read until it is synced again, and rows no query holds, which nothing will refetch, leave the cache.
    */
   #invalidateService(serviceName: string): void {
+    // A notification received before the gap must not run after the answer
+    // that repairs it. Drain the batch before taking the new sync stamp.
+    if (this.#batch.has(serviceName)) this.#flushEvents()
     const service = this.#state.get(serviceName)
     if (!service) return
     this.#sync.invalidateService(serviceName)

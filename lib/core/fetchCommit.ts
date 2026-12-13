@@ -1,12 +1,14 @@
-import { servedPageCap } from '../adapters/queryPage.js'
+import { servedLimit, servedPageCap } from '../adapters/queryPage.js'
 import { sameValue } from './valueEquality.js'
 import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
 import { replicaOf } from './entityReplica.js'
-import { changesToReplay, overlayProjectionItem } from './fetchRebase.js'
+import { changesToReplay, overlayProjectionItem, MAX_FETCH_JOURNAL_EVENTS } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
 import {
   entityKey,
+  queryOfParams,
   type EntityKey,
+  isFetchedValue,
   type ItemId,
   type ProcessedCacheEvent,
   type ProcessedProjectionEvent,
@@ -15,7 +17,7 @@ import {
   type ServiceState,
   type TraceCause,
 } from './queryTypes.js'
-import { isWholeRowAllQuery, reportedTotal } from './windowMaintenance.js'
+import { isWholeRowAllQuery, reportedTotal, windowLimit } from './windowMaintenance.js'
 
 export type StoreResponse<TMeta> = (
   | QueryResponse<unknown, TMeta | undefined>
@@ -35,13 +37,131 @@ export interface FetchCommitPlan<TMeta> {
   deferredMutationLaneKeys: readonly string[]
 }
 
-/** Plan without mutating the cache. A null plan requires a fresh response. */
+// Only a page of the same ordered result can explain a disjoint set of
+// new IDs. A limit on a different filter is still an independent lookup.
+function pageCriteria<TMeta>(query: Query<unknown, TMeta>) {
+  const { $sort, ...filters } = queryOfParams(query.desc.params) ?? {}
+  delete filters.$limit
+  delete filters.$skip
+  return { filters, order: $sort && typeof $sort === 'object' ? Object.entries($sort) : undefined }
+}
+
+/**
+ * While a list loads, remember only IDs whose omission could contradict a
+ * sibling read. A detail or related lookup can change a count or shift a
+ * later page without appearing on it. Neighboring pages normally discover
+ * disjoint rows, so check their position before asking for another read.
+ * Values stay in the replica. Many reads of one ID still cost one entry.
+ */
+export class OverlappingReads {
+  readonly #ids = new Map<EntityKey, 'position' | 'membership'>()
+  readonly #pages = new Set<string>()
+
+  observe<TMeta>(
+    query: Query<unknown, TMeta>,
+    source: Query<unknown, TMeta>,
+    events: readonly ProcessedCacheEvent[],
+  ): void {
+    const fromPage =
+      source.desc.method === 'find' &&
+      (source.desc.page !== undefined ||
+        source.maintenance.skip > 0 ||
+        windowLimit(source) !== undefined) &&
+      source.config.matcher === query.config.matcher &&
+      sameValue(pageCriteria(source), pageCriteria(query))
+    // Even an empty page can contradict another page's total. A cursor
+    // has no absolute position to compare with an offset.
+    if (
+      fromPage &&
+      source.desc.method === 'find' &&
+      !source.desc.page &&
+      query.desc.method === 'find' &&
+      !query.desc.page &&
+      source.rows.kind === 'entities' &&
+      this.#pages.size <= MAX_FETCH_JOURNAL_EVENTS
+    )
+      this.#pages.add(source.queryId)
+    for (const event of events) {
+      if (isFetchedValue(event)) this.#observeRow(query, event, fromPage)
+    }
+  }
+
+  #observeRow<TMeta>(
+    query: Query<unknown, TMeta>,
+    event: ProcessedCacheEvent,
+    fromPage: boolean,
+  ): void {
+    if (this.#ids.size > MAX_FETCH_JOURNAL_EVENTS) return
+    const { matches, compare } = query.maintenance
+    const { item, previousItem, itemId } = event
+    if (previousItem == null) {
+      if (!fromPage) this.#ids.set(itemId, 'membership')
+      else if (!this.#ids.has(itemId) && matches(item) === true) this.#ids.set(itemId, 'position')
+      return
+    }
+    const before = matches(previousItem)
+    const after = matches(item)
+    if (before !== after || (after === true && compare && compare(previousItem, item) !== 0))
+      this.#ids.set(itemId, 'membership')
+  }
+
+  conflicts<TMeta>(
+    query: Query<unknown, TMeta>,
+    service: ServiceState<TMeta>,
+    rows: unknown[],
+    meta: TMeta,
+  ): boolean {
+    if (!this.#ids.size && !this.#pages.size) return false
+    if (this.#ids.size > MAX_FETCH_JOURNAL_EVENTS || this.#pages.size > MAX_FETCH_JOURNAL_EVENTS)
+      return true
+    const { matches, compare, skip } = query.maintenance
+    const total = reportedTotal(meta)
+    const complete = !skip && total === rows.length
+    const limit = servedLimit(meta, query.maintenance.limit)
+    const atEnd =
+      total !== undefined ? skip + rows.length >= total : limit !== undefined && rows.length < limit
+    const returned = new Map<EntityKey, number>()
+    for (const [i, item] of rows.entries()) {
+      const id = service.getId(item)
+      if (id !== undefined) returned.set(entityKey(id), skip + i)
+    }
+    for (const id of this.#pages) {
+      const page = service.queries.get(id)
+      if (page?.state.status !== 'success') continue
+      const otherTotal = reportedTotal(page.state.meta)
+      if (total !== undefined && otherTotal !== undefined && total !== otherTotal) return true
+      if (!compare) continue
+      for (const [i, key] of page.rows.ids.entries()) {
+        const index = page.maintenance.skip + i
+        const here = returned.get(key)
+        if (here !== undefined ? here !== index : index >= skip && index < skip + rows.length)
+          return true
+      }
+    }
+    for (const [key, reason] of this.#ids) {
+      if (returned.has(key)) continue
+      if (reason === 'position' && !rows.length && total !== undefined && skip >= total) continue
+      if (!complete && reason === 'membership') return true
+      const item = replicaOf(service).getSynced(key)
+      if (!item || matches(item) !== true) continue
+      if (complete || !rows.length || !compare) return true
+      if (skip && compare(item, rows[0]) < 0) continue
+      if (atEnd || compare(item, rows.at(-1)) <= 0) return true
+    }
+    return false
+  }
+}
+
+/** A missing plan means the request raced a change. A membership conflict
+ * predating dispatch may persist, so it gets a single verification read. */
 export function buildFetchCommit<TMeta>({
   service,
   query,
   result,
   source,
   journalEvents,
+  checkingMembership,
+  overlappingReads,
   pendingMutationEvents,
   getId,
   isItemStale,
@@ -55,13 +175,15 @@ export function buildFetchCommit<TMeta>({
   result: StoreResponse<TMeta>
   source: 'cache' | 'server'
   journalEvents: readonly ProcessedCacheEvent[]
+  checkingMembership: boolean
+  overlappingReads: OverlappingReads | undefined
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
   fetchedAt: number
   /** The replica's stamp of the request. */
   sentAt: number | undefined
   cause?: TraceCause
-}): FetchCommitPlan<TMeta> | null {
+}): FetchCommitPlan<TMeta> | 'check-membership' | 'stale' | null {
   const policy = queryPolicy(query.maintenance)
   const mode = policy.responseMode
   const queryMutationEvents = mode === 'snapshot' ? [] : pendingMutationEvents
@@ -73,6 +195,7 @@ export function buildFetchCommit<TMeta>({
   const { data } = result
   const rows = Array.isArray(data) ? [...data] : data == null ? [] : [data]
   const ownKey = query.desc.method === 'get' ? entityKey(query.desc.resourceId) : undefined
+  const replica = replicaOf(service)
   const changes = changesToReplay(
     ownKey === undefined ? journalEvents : journalEvents.filter(event => event.itemId === ownKey),
     rows,
@@ -80,9 +203,19 @@ export function buildFetchCommit<TMeta>({
     isItemStale,
   )
 
-  // A realtime payload may lack computed fields. Refresh server-owned
+  // A detail can overtake a change that itself overtook this request.
+  // Keep the obligation to refresh, but never replay the superseded change
+  // over that detail. Pending edits are reapplied from the current lanes.
+  const currentChanges =
+    mode === 'entity' && sentAt !== undefined
+      ? changes.filter(event => {
+          const source = replica.sourceOf(event.itemId)
+          return typeof source !== 'object' || source.fetchTick <= sentAt
+        })
+      : changes
+  const events = [...currentChanges, ...overlayReplayEvents]
+  // Realtime payloads can lack computed fields. Refresh server-owned
   // results for these events, but only replay writes and verified deletions.
-  const events = [...changes, ...overlayReplayEvents]
   const applicable =
     mode === 'fetch-owned'
       ? events.filter(event => event.mode !== 'server' || event.source !== 'realtime')
@@ -93,7 +226,7 @@ export function buildFetchCommit<TMeta>({
   // Only a server change protects a row from replacement. Pending writes
   // still need the fetched value as the base for a possible rollback.
   const protectedIds = new Set<EntityKey>()
-  for (const event of changes) {
+  for (const event of currentChanges) {
     if (event.mode === 'server') protectedIds.add(event.itemId)
   }
 
@@ -122,8 +255,12 @@ export function buildFetchCommit<TMeta>({
       ? query.serverDecided
       : Array.isArray(data) && data.some(item => query.maintenance.matchesLocal(item) === false)
 
+  const entityList =
+    policy.rowSource === 'entities' && query.desc.method === 'find' && !serverDecided
+  if (entityList && sentAt !== undefined && overlappingReads?.conflicts(query, service, rows, meta))
+    return null
+
   const entityEvents: QueuedEvent[] = []
-  const replica = replicaOf(service)
   // Replay alone cannot prove every page boundary.
   let needsRefresh = changes.length > 0
   let reorder = false
@@ -151,7 +288,7 @@ export function buildFetchCommit<TMeta>({
         }
         // An entity answer will show the confirmed row. Even equal timestamps
         // cannot make an incompatible order or filter safe to publish.
-        if (query.desc.method === 'find') {
+        if (query.desc.method === 'find' && !serverDecided) {
           const { matches, compare } = query.maintenance
           if (matches(confirmed) !== true) return null
           if (compare && compare(item, confirmed) !== 0) {
@@ -168,15 +305,17 @@ export function buildFetchCommit<TMeta>({
       }
       if (query.maintenance.isProjection || protectedIds.has(key)) continue
 
-      // A stale response may predate even the value we had at dispatch.
-      const visible = service.entities.get(key)
-      if (mode === 'entity' && !change && visible && isItemStale(visible, item)) {
-        const exclude =
-          query.desc.method === 'find' &&
-          policy.rebaseMembership &&
-          observedPageCap === undefined &&
-          query.maintenance.matches(visible) === false
-        rows[index] = exclude ? undefined : visible
+      // Even before dispatch we may have held a newer revision. Replacing
+      // the row alone could contradict the server's order, filter or total.
+      if (mode === 'entity' && !change && confirmed && isItemStale(confirmed, item)) {
+        const { matches, compare } = query.maintenance
+        if (
+          entityList &&
+          (matches(confirmed) === false || (compare && compare(item, confirmed) !== 0))
+        )
+          return checkingMembership ? 'stale' : 'check-membership'
+        rows[index] = confirmed
+        continue
       }
       entityEvents.push({
         mode: 'server',
@@ -220,7 +359,6 @@ export function buildFetchCommit<TMeta>({
     }
   }
 
-  if (reorder) rows.sort(query.maintenance.compare)
   if ((needsRefresh || reorder) && mode !== 'snapshot') recheck.add(query.queryId)
 
   const rebased = Array.isArray(data)
@@ -228,6 +366,7 @@ export function buildFetchCommit<TMeta>({
     : data == null
       ? data
       : rows[0]
+  if (reorder && Array.isArray(rebased)) rebased.sort(query.maintenance.compare)
   const pageInfo = 'pageInfo' in result ? result.pageInfo : undefined
   return {
     query: {

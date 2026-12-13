@@ -722,35 +722,31 @@ test('server page cap: in-flight removal replayed onto a capped page removes the
   t.deepEqual(snapshots[0], { ids: [2], total: 3 })
 })
 
-test('server page cap: stale-entity rebase keeps capped page membership intact', async t => {
+test('server page cap: two lagging responses keep the last good page until a retry succeeds', async t => {
   const { figbird, notes } = createApp({ defaultLimit: 2 })
-  // Cache entity 1 via a get query, then update it to a newer revision that no
-  // longer matches tag: 'x' while the find response still returns the stale row.
-  const getRef = figbird.queryDesc(
-    { serviceName: 'notes', method: 'get', resourceId: 1 },
-    { realtime: 'merge' },
-  )
-  const unsubGet = getRef.subscribe(() => {})
-  await settle()
-  notes.emit('patched', { id: 1, text: 'a', rank: 1, tag: 'other', updatedAt: 5 })
-  await settle()
-
+  t.teardown(() => figbird.dispose())
   const ref = figbird.queryDesc(
     { serviceName: 'notes', method: 'find', params: { query: { tag: 'x' } } },
     { realtime: 'merge' },
   )
-  const unsub = ref.subscribe(() => {})
-  await settle()
-
-  // Server returned [1(v1), 2(v1)] with total 4 (observed cap 2). Because the
-  // page is treated as a server-window (not local-exact), rebaseMembership is
-  // disabled and the newer entity is kept in place rather than shrinking the page.
-  const rows = (ref.getSnapshot()?.data ?? []) as Note[]
-  t.is(rows.length, 2)
-  t.is(rows[0]?.id, 1)
-  t.is(rows[0]?.tag, 'other')
-  unsub()
-  unsubGet()
+  t.teardown(ref.subscribe(() => {}))
+  await flushTasks()
+  const before = ref.getSnapshot()?.data
+  t.deepEqual(before, [seed()[1], seed()[2]])
+  const newer = { ...seed()[1]!, tag: 'other', updatedAt: 5 }
+  // The socket is ahead of the endpoint. Neither of its next two answers
+  // can fill the hole without displaying an item outside the filter.
+  notes.emit('patched', newer)
+  await flushTasks()
+  t.is(notes.counts.find, 3)
+  t.deepEqual(ref.getSnapshot()?.data, before)
+  t.regex(ref.getSnapshot()?.error?.message ?? '', /older row/)
+  notes.data[1] = newer
+  ref.refetch()
+  await flushTasks()
+  t.is(ref.getSnapshot()?.error, null)
+  t.deepEqual(ref.getSnapshot()?.data, [seed()[2], seed()[3]])
+  t.is(ref.getSnapshot()?.meta.total, 3)
 })
 
 test('server page cap: a larger server response clears a previously observed cap', async t => {

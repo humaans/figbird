@@ -481,64 +481,72 @@ it('a parallel read does not evict an unowned failure before a reader has thrown
   d.unmount()
 })
 
-it('a staggered sibling failure in a parallel read still cleans up for boundary retry', async t => {
-  const { App, figbird, adapter } = createTestApp(schema, { jobs: { data: {} } })
-  t.teardown(() => figbird.dispose())
-  const calls: Array<string | number> = []
-  let failFirst!: (error: Error) => void
-  let failSecond!: (error: Error) => void
-  let recover = false
-  adapter.get = (_service, id) => {
-    calls.push(id)
-    if (recover) return Promise.resolve({ data: { id, status: `ok-${id}` } })
-    return new Promise((_resolve, reject) => {
-      if (id === 1) failFirst = reject
-      else failSecond = reject
-    })
-  }
-  const first = q.jobs.get(1)
-  const second = q.jobs.get(2)
-  function Probe() {
-    const [a, b] = useQueries([first, second])
-    return (
-      <div className='ready'>
-        {a?.status},{b?.status}
-      </div>
+for (const order of ['staggered', 'together', 'reversed']) {
+  it('one boundary reset retries both parallel failures, ' + order, async t => {
+    const { App, figbird, adapter } = createTestApp(schema, { jobs: { data: {} } })
+    t.teardown(() => figbird.dispose())
+    const calls: Array<string | number> = []
+    let failFirst!: (error: Error) => void
+    let failSecond!: (error: Error) => void
+    let recover = false
+    adapter.get = (_service, id) => {
+      calls.push(id)
+      if (recover) return Promise.resolve({ data: { id, status: `ok-${id}` } })
+      return new Promise((_resolve, reject) => {
+        if (id === 1) failFirst = reject
+        else failSecond = reject
+      })
+    }
+    const first = q.jobs.get(1)
+    const second = q.jobs.get(2)
+    function Probe() {
+      const [a, b] = useQueries([first, second])
+      return (
+        <div className='ready'>
+          {a?.status},{b?.status}
+        </div>
+      )
+    }
+    const d = dom({ onCaughtError: () => {} })
+    const view = (attempt: number) => (
+      <App>
+        <Boundary key={attempt}>
+          <Suspense fallback={<div>Loading</div>}>
+            <Probe />
+          </Suspense>
+        </Boundary>
+      </App>
     )
-  }
-  const d = dom({ onCaughtError: () => {} })
-  const view = (attempt: number) => (
-    <App>
-      <Boundary key={attempt}>
-        <Suspense fallback={<div>Loading</div>}>
-          <Probe />
-        </Suspense>
-      </Boundary>
-    </App>
-  )
-  d.render(view(1))
-  await d.flush()
-  t.deepEqual(calls, [1, 2])
+    d.render(view(1))
+    await d.flush()
+    t.deepEqual(calls, [1, 2])
 
-  // First query fails and throws to the boundary while the second is still in flight.
-  await d.flush(() => failFirst(new Error('first failed')))
-  t.truthy(d.$('.failed'))
+    if (order === 'staggered') {
+      await d.flush(() => failFirst(new Error('first failed')))
+      t.truthy(d.$('.failed'))
+      await d.flush(async () => {
+        failSecond(new Error('second failed'))
+        await new Promise(resolve => setTimeout(resolve, 10))
+      })
+    } else {
+      // Both promises reject before React renders the first error.
+      await d.flush(() => {
+        const failures = order === 'reversed' ? [failSecond, failFirst] : [failFirst, failSecond]
+        for (const reject of failures) reject(new Error('failed'))
+      })
+      t.truthy(d.$('.failed'))
+    }
 
-  // Second query fails afterward while the boundary is already displayed.
-  await d.flush(async () => {
-    failSecond(new Error('second failed'))
-    await new Promise(resolve => setTimeout(resolve, 10))
+    // Boundary retry must refetch both cleanly instead of throwing the second's stale error.
+    recover = true
+    await d.flush(() => d.render(view(2)))
+    await d.flush()
+    t.falsy(d.$('.failed'))
+    t.is(d.$('.ready')?.textContent, 'ok-1,ok-2')
+    t.deepEqual(calls, [1, 2, 1, 2])
+    d.unmount()
   })
-
-  // Boundary retry must refetch both cleanly instead of throwing the second's stale error.
-  recover = true
-  await d.flush(() => d.render(view(2)))
-  await d.flush()
-  t.falsy(d.$('.failed'))
-  t.is(d.$('.ready')?.textContent, 'ok-1,ok-2')
-  t.deepEqual(calls, [1, 2, 1, 2])
-  d.unmount()
-})
+}
 
 for (const pendingSibling of [false, true]) {
   const scenario = pendingSibling ? 'while a third query loads' : 'without a timer'

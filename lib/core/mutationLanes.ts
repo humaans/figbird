@@ -30,6 +30,7 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
   inFlight: boolean
   /** The running entry during which realtime reported the row removed. */
   removedDuring: TEntry | undefined
+  hiddenMembers: NonNullable<ProcessedProjectionEvent['hiddenMembers']>
   deferredQueryIds: Set<string>
   deferredProjection: ProcessedProjectionEvent | null
 }
@@ -96,6 +97,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       entries: [],
       running: false,
       inFlight: false,
+      hiddenMembers: new WeakMap(),
       deferredQueryIds: new Set(),
       deferredProjection: null,
       removedDuring: undefined,
@@ -255,10 +257,15 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       const current = replica.getSynced(key)
       if (current !== undefined) state.lastPresent = current
     } else {
-      visibleEvent = this.#reproject(state, previous, authoritativeEvent)
+      visibleEvent = this.#reproject(state, previous, authoritativeEvent, entry)
       // A patch without a cached base can have no visible optimistic value.
       // Its first visible row is still a patch, never proof of a new member.
-      if (authoritativeEvent && !state.entries.length && !this.#projectedEntries.has(entry)) {
+      if (
+        authoritativeEvent &&
+        previous == null &&
+        !state.entries.length &&
+        !this.#projectedEntries.has(entry)
+      ) {
         visibleEvent = authoritativeEvent
       }
     }
@@ -356,6 +363,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
         previousSource: replica.sourceOf(itemId),
         itemId,
         mutationLaneKey: lane.key,
+        hiddenMembers: lane.hiddenMembers,
+        ...(previousItem == null ? {} : { confirmedItem: previousItem }),
         ...(cause === undefined ? {} : { cause }),
       })
     }
@@ -364,20 +373,22 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
 
   /** An update carrying an ID can project an uncached row. Reserve "created"
    * for an actual create or the return of a previously hidden confirmed row. */
-  #projectionType(lane: MutationLane, previous: unknown, next: unknown): EventType {
+  #projectionType(
+    lane: MutationLane,
+    previous: unknown,
+    next: unknown,
+    restoring = false,
+  ): EventType {
     if (next === undefined) return 'removed'
     if (previous != null) return 'patched'
-    const { serviceName, id } = lane
-    return this.#replica(serviceName).hasSynced(entityKey(id)) ||
-      this.hasOptimisticCreate(serviceName, id)
-      ? 'created'
-      : 'patched'
+    return restoring || this.hasOptimisticCreate(lane.serviceName, lane.id) ? 'created' : 'patched'
   }
 
   #reproject(
     state: MutationLaneState<TEntry>,
     previous: unknown,
     confirmed: ProcessedServerEvent | null = null,
+    settled?: TEntry,
   ): ProcessedProjectionEvent | null {
     const { serviceName, id, key: mutationLaneKey } = state
     const itemId = entityKey(id)
@@ -385,18 +396,28 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const next = replica.project(itemId, state.entries, this.#getId)
     if (next !== undefined) state.lastPresent = next
     if (previous === next) return null
-    const type = this.#projectionType(state, previous, next)
-    const confirmedItem = confirmed ? undefined : replica.getSynced(itemId)
+    // The base before the reply lets lists check whether a join is proven.
+    // Only undoing a removal can restore a row. A detail arriving mid-patch
+    // can supply the base without making the patch a creation.
+    const confirmedItem = confirmed ? confirmed.previousItem : replica.getSynced(itemId)
+    const type = this.#projectionType(
+      state,
+      previous,
+      next,
+      confirmed?.type === 'created' ||
+        (settled?.desc.method === 'remove' && !confirmed && this.#projectedEntries.has(settled)),
+    )
     return {
       mode: 'optimistic',
       serviceName,
       itemId,
       mutationLaneKey,
+      hiddenMembers: state.hiddenMembers,
       type,
       previousItem: previous ?? null,
       item: next ?? previous,
       previousSource: confirmed?.previousSource ?? replica.sourceOf(itemId),
-      ...(confirmedItem === undefined ? {} : { confirmedItem }),
+      ...(confirmedItem == null ? {} : { confirmedItem }),
     }
   }
 

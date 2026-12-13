@@ -2,8 +2,13 @@
 
 A realtime, relational data layer for React + Feathers applications. Used in production at [Humaans](https://humaans.io/).
 
-Figbird keeps track of two things. **Each list remembers which rows the server returned.
-Live queries that load full records share their values by service and id.**
+**Declare the data your screen needs.** Figbird fetches the window you're looking at
+and the related records you asked for. Open a record you've already loaded and it's
+there instantly. Figbird keeps everything fresh as you and others make changes.
+When it can't tell what belongs on screen, it asks the server.
+
+Each list remembers which rows the server returned. Live queries share full records by
+service and id.
 
 Open issue 42 from a list and the detail can show its cached title immediately. Edit the
 title and both views update. Opening issue 43 separately doesn't add it to the list, even

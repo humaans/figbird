@@ -115,8 +115,16 @@ export type ProcessedProjectionEvent = ProcessedEventBase & {
   mutationLaneKey: string
   /** Available to relationship filters while the batch is being delivered. */
   beforeBatch?: PreviousRows
-  /** The confirmed copy under this pending change, when the event brought no new one. */
+  /** The confirmed row before this change, even when a reply replaced it. */
   confirmedItem?: unknown
+  /** Rows this write actually hid, scoped to the list answer it edited. */
+  hiddenMembers?: WeakMap<
+    QueryMaintenance,
+    {
+      sentAt: number | undefined
+      positions: Map<EntityKey, { index: number; gap?: unknown }>
+    }
+  >
 }
 
 /** A server, optimistic, or explicitly local entity change after cache application. */

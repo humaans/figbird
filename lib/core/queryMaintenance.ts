@@ -36,8 +36,6 @@ interface QueryPolicy {
   mergeEvents: boolean
   /** Keep visible row values current when a membership merge cannot be proved. */
   replayVisibleEvents: boolean
-  /** Whether a newer entity can be rejected by the fetched query's local predicate. */
-  rebaseMembership: boolean
   refetchEvents: boolean
   realtimeStrategy: 'manual' | 'refetch' | 'merge'
 }
@@ -142,7 +140,6 @@ export function compileQueryMaintenance({
       config.realtime === 'refetch' ||
       config.fetchPolicy === 'network-only' ||
       isServerMaintained(classification),
-    rebaseMembership: config.realtime === 'merge' && !isServerMaintained(classification),
     refetchEvents: config.realtime === 'refetch',
     realtimeStrategy:
       config.realtime === 'disabled'
