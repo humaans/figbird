@@ -450,8 +450,8 @@ for (let seed = BASE; seed < BASE + SEEDS; seed++) {
             )
         }
         t.deepEqual(actual, expected, ctx)
-        const meta = (snap as any).meta
-        if (typeof meta?.total === 'number') t.is(meta.total, total, 'total ' + ctx)
+        const reported = ref.rootMetadata().total
+        if (typeof reported === 'number' && reported >= 0) t.is(reported, total, 'total ' + ctx)
       }
     }
     const randomChange = () =>

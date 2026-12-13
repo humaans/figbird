@@ -361,8 +361,9 @@ ask the server about the rest (`lib/core/windowDecision.ts`):
   updates in place.
 - On a full first page, a row that sorts inside the page is placed and the last row dropped,
   provided the client knows whether the total already counts it: the row is new to the set, a
-  cached earlier copy says it was in the set, or the query has no filter. One that sorts after
-  the page only bumps the total. A `$limit: 0` count query just counts.
+  cached earlier copy says it was in the set, or the query has no filter. A row beyond the
+  page may already be included in the server's total. When that total includes unseen rows,
+  recheck it before counting a new member. This applies to `$limit: 0` too.
 - Everything else refetches the page: a shown row removed, filtered out or re-sorted on a full
   page, a removal of a matching row that is not shown, anything on a `$skip > 0` page other than
   the in-place update, a tie with the last row, and a row whose earlier membership is unknown.
@@ -717,15 +718,20 @@ intent belongs to the UI); no event-stream-based `useMutating` (see above).
 `useMutation` remains as a deprecated, fully-functional legacy hook.
 
 **Per-record mutation lanes.** Keyed CRUD calls for one `(service, id)` apply their optimistic
-intents immediately but reach the adapter one at a time. A lane keeps the last authoritative item
-as its base and folds the remaining create/update/patch/remove intents over that base after every
-acknowledgement or failure. This prevents an older response from replacing newer optimistic state
-and makes rollback compositional: remove only the failed intent, then replay what remains. A failed
+intents immediately but reach the adapter one at a time. A lane owns the ordered intents and their
+transport. The service's entity replica owns both the confirmed row and the visible row. Each
+fetch, realtime change or acknowledgement updates the confirmed row before the replica projects
+the remaining intents over it. Rejection drops the failed intent, so rollback preserves newer
+fields even when the write began before the last fetch. A failed
 create cancels the queued writes that depended on the identity. Different records stay parallel,
 except that a write whose data references a record with a pending create (through a direct `one`
 relation to its id) waits for that create, so a child never reaches the server before its parent,
 and rolls back with it if the create fails. Id-less confirmed creates, batch creates, and opaque
 custom methods have no record key and keep the direct path.
+
+A row's pending writes can change the visible value of a fetch or realtime event. The event
+keeps its source, and the journal records the server change once. Confirmed writes publish each
+acknowledgement as it arrives, even while another confirmed write waits its turn.
 
 The active intent overlay participates in fetch rebasing even when it predates the fetch cursor.
 Locally exact query nodes consume projected entity events immediately. Reconciliation that needs
@@ -917,8 +923,11 @@ we double-check).
   whenever the client can evaluate the filter and sort, custom operators included. It answers
   no other query: a narrower find, or a page of the same rows, is its own query and fetches
   from the server. A list the server contradicts (it returns a row the filter rejects) becomes
-  server-decided and refetches on events. An unfiltered `.all()` response is the complete set,
-  so rows missing from it are removed from the cache. Like any query it refetches on reconnect
+  server-decided for its lifetime, even across empty results. A paginated walk of an
+  unfiltered `.all()` can skip a row if another row disappears between pages. When available,
+  `findByIds` verifies omissions before they count as deletions. If verification fails, the
+  list still gets its response and other live queries showing the missing rows check again.
+  Like any query it refetches on reconnect
   only while something holds it. Refuses `.limit()`/`.skip()` at the verb level (windowing
   contradicts "all"; `.orderBy()` is fine — order doesn't affect completeness); server-only
   predicates still go to the server.
@@ -1942,10 +1951,10 @@ already holds is discarded.
 On a reconnect or `figbird.refetch(service)` each active find refetches itself, and a query
 nobody holds is not refetched in the background. A get shows one row, so it is treated by row:
 once another query's answer, requested after the get was asked to check, has brought its row
-back, the get is current with no request of its own. Finds are sent first. A get whose row is
-not yet confirmed waits while a find on its service has a request out (not while one backs off
-to retry), and looks again each time a request on the service ends: confirmed, still waiting,
-or asking for itself. `query.refetch()` on a get always asks the server.
+back, the get is current with no request of its own. Finds are sent first. A get waits only
+for a live find that holds its row and has a request in flight. When that request finishes,
+the get checks again. An unrelated find or a retry in backoff never delays it.
+`query.refetch()` on a get always asks the server.
 
 The ledger is read in one more place. A get, or a find pinned to ids, that starts from cached
 rows takes its `fetchedAt` from the settled, synced queries that hold those rows. When none

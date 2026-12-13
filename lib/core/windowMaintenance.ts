@@ -1,6 +1,5 @@
 import { servedLimit } from '../adapters/queryPage.js'
-import { replicaOf } from './entityReplica.js'
-import { maintainWindow } from './windowDecision.js'
+import { maintainWindow, type WindowDecision } from './windowDecision.js'
 import { commitQuery } from './queryRows.js'
 /** Apply entity changes and window decisions to queries before publishing effects. */
 
@@ -20,11 +19,8 @@ import {
   type ProcessedCacheEvent,
   type Query,
   type QueryState,
-  type QueuedEvent,
   type ServiceState,
 } from './queryTypes.js'
-
-export type QueryMembershipScope = 'all-matching' | 'visible-only'
 
 export function createServiceState<TMeta = Record<string, unknown>>(
   getId: (item: unknown) => ItemId | undefined,
@@ -59,15 +55,6 @@ export function isCompleteSetQuery<TMeta>(query: Query<unknown, TMeta, unknown>)
     query.config.allPages === true &&
     (!q || Object.keys(q).every(key => key === '$sort'))
   )
-}
-
-/**
- * Whether an `.all()` query holds every row its filter matches and realtime keeps it
- * so: unpaged, matched locally, merging events, and holding whole rows. Filtered or
- * not, such a query can answer narrower reads of the rows it holds.
- */
-export function isLocallyMaintainedAllQuery<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
-  return !query.serverDecided && isWholeRowAllQuery(query)
 }
 
 /** An `.all()` query that would hold every row its filter matches, if the filter is the server's. */
@@ -151,92 +138,6 @@ export function groupEventsByService<TEvent extends { serviceName: string }>(
     eventsByService[event.serviceName]!.push(event)
   }
   return eventsByService
-}
-
-export function applyEventsToService<TMeta>({
-  service,
-  serviceName,
-  events,
-  getId,
-  isItemStale,
-  processedEvents,
-}: {
-  service: ServiceState<TMeta>
-  serviceName: string
-  events: QueuedEvent[]
-  getId: (item: unknown) => ItemId | undefined
-  isItemStale: (curr: unknown, next: unknown) => boolean
-  processedEvents: ProcessedCacheEvent[]
-}): void {
-  replicaOf(service).applyEvents({ serviceName, events, getId, isItemStale, processedEvents })
-}
-
-/**
- * Diff a complete-set fetch (unfiltered allPages — the service's authoritative row
- * set) against the pre-fetch confirmed entity store, expressing the changes as
- * synthetic realtime events. Rows absent from the new set are deleted from
- * confirmed storage here (the fetch already upserted the present ones); creations
- * and updates are reported by comparing confirmed references against the snapshot.
- */
-export function diffCompleteSet<TMeta>({
-  service,
-  serviceName,
-  previousEntities,
-  nextItemIds,
-  ignoredItemIds,
-}: {
-  service: ServiceState<TMeta>
-  serviceName: string
-  previousEntities: Map<EntityKey, unknown>
-  nextItemIds: Set<EntityKey>
-  /** Items changed by events during the fetch; those events already own their diff. */
-  ignoredItemIds?: ReadonlySet<EntityKey>
-}): ProcessedCacheEvent[] {
-  const replica = replicaOf(service)
-  const events: ProcessedCacheEvent[] = []
-  for (const [itemId, previousItem] of previousEntities) {
-    if (ignoredItemIds?.has(itemId)) continue
-    if (!nextItemIds.has(itemId)) {
-      replica.deleteSynced(itemId)
-      events.push({
-        mode: 'server',
-        serviceName,
-        type: 'removed',
-        item: previousItem,
-        previousItem,
-        itemId,
-        source: 'fetch',
-      })
-    }
-  }
-  for (const itemId of nextItemIds) {
-    if (ignoredItemIds?.has(itemId)) continue
-    const item = replica.getSynced(itemId)
-    if (item === undefined) continue
-    const previousItem = previousEntities.get(itemId)
-    if (!previousItem) {
-      events.push({
-        mode: 'server',
-        serviceName,
-        type: 'created',
-        item,
-        previousItem: null,
-        itemId,
-        source: 'fetch',
-      })
-    } else if (previousItem !== item) {
-      events.push({
-        mode: 'server',
-        serviceName,
-        type: 'updated',
-        item,
-        previousItem,
-        itemId,
-        source: 'fetch',
-      })
-    }
-  }
-  return events
 }
 
 /**
@@ -367,6 +268,11 @@ export function applyVisibleEventToQuery<TMeta>({
   )
 }
 
+function reportedTotal(meta: unknown): number | undefined {
+  if (!meta || typeof meta !== 'object' || !('total' in meta)) return undefined
+  return typeof meta.total === 'number' && meta.total >= 0 ? meta.total : undefined
+}
+
 function windowHasFilter<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
   if ('matcher' in query.config && query.config.matcher !== undefined) return true
   const q = queryOfParams(query.desc.params)
@@ -377,27 +283,34 @@ function sortQueryRows<TMeta>(rows: unknown[], query: Query<unknown, TMeta, unkn
   return query.maintenance.compare ? rows.sort(query.maintenance.compare) : rows
 }
 
-function applyMergeEventToQuery<TMeta>(
-  context: QueryEventContext<TMeta>,
-  queryId: string,
-  event: ProcessedCacheEvent,
-): QueryEventApplication {
-  const { service, touch, getId, itemAdded, itemRemoved } = context
-  const query = service.queries.get(queryId)
-  if (!query) return 'ignored'
-  if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== event.itemId) {
-    return 'ignored'
-  }
+type QueryDecision =
+  | { type: 'ignore' }
+  | { type: 'replace' | 'remove' }
+  | { type: 'reconcile'; interim?: 'replace' | 'hide' }
+  | Extract<WindowDecision, { type: 'update' }>
 
+/** Decide against the old snapshot. Only a query's own answer or a live change
+ * can introduce a member. A sibling fetch can change a row already on screen. */
+function decideQueryChange<TMeta>(
+  query: Query<unknown, TMeta>,
+  event: ProcessedCacheEvent,
+  hasItem: boolean,
+  getId: QueryEventContext<TMeta>['getId'],
+): QueryDecision {
   const { type, item, previousItem, itemId } = event
+  if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== itemId)
+    return { type: 'ignore' }
+  if (event.mode === 'server' && event.source === 'fetch') {
+    if (!hasItem || query.maintenance.isProjection) return { type: 'ignore' }
+    if (query.rows.kind === 'values')
+      return type === 'removed' ? { type: 'remove' } : { type: 'ignore' }
+  }
   const classification = maintenanceClass(query)
   if (isServerMaintained(classification)) {
-    // Server windows merge every provable effect locally. An unprovable effect,
-    // and every server-authoritative query, reconciles from the server.
-    if (classification !== 'server-window' || query.desc.method !== 'find') {
-      return 'reconcile'
-    }
-    if (query.state.status !== 'success' || !Array.isArray(query.state.data)) return 'ignored'
+    if (classification !== 'server-window' || query.desc.method !== 'find')
+      return { type: 'reconcile' }
+    if (query.state.status !== 'success' || !Array.isArray(query.state.data))
+      return { type: 'ignore' }
     const result = maintainWindow(
       {
         rows: query.rows.data,
@@ -405,6 +318,7 @@ function applyMergeEventToQuery<TMeta>(
         limit: windowLimit(query),
         hasFilter: windowHasFilter(query),
         hidden: query.hiddenRows ?? 0,
+        total: reportedTotal(query.state.meta),
       },
       {
         type,
@@ -412,7 +326,7 @@ function applyMergeEventToQuery<TMeta>(
         previousItem,
         previousUnconfirmed: event.previousUnconfirmed === true,
         itemId,
-        hasItem: service.itemQueryIndex.get(itemId)?.has(queryId) ?? false,
+        hasItem,
       },
       {
         matches: query.maintenance.matches,
@@ -424,170 +338,96 @@ function applyMergeEventToQuery<TMeta>(
       },
     )
     if (result.type === 'refetch') {
-      if (result.replaceVisible) {
-        applyVisibleEventEffect(context, queryId, event, 'replace')
-      } else if (
+      if (result.replaceVisible) return { type: 'reconcile', interim: 'replace' }
+      if (
+        hasItem &&
         event.mode === 'optimistic' &&
         (type === 'removed' || query.maintenance.matches(item) === false)
       ) {
-        // The user's own write took the row away: hide it now, one row short, and
-        // not when the server answers. A change from elsewhere keeps the page whole.
-        if (applyVisibleEventEffect(context, queryId, event, 'remove')) {
-          const hidden = service.queries.get(queryId)!
-          commitQuery(service, { ...hidden, hiddenRows: (hidden.hiddenRows ?? 0) + 1 })
-        }
+        return { type: 'reconcile', interim: 'hide' }
       }
-      return 'reconcile'
+      return { type: 'reconcile' }
     }
-    if (result.type === 'noop') {
-      // A stale realtime created event for an already-cached off-page row may still
-      // require server reconciliation to keep the window total accurate.
-      return event.membershipOnly && type === 'created' ? 'reconcile' : 'ignored'
+    if (
+      event.membershipOnly &&
+      (type === 'created' || (result.type === 'update' && result.metaOp !== null))
+    ) {
+      return { type: 'reconcile' }
     }
-    // The server's total may already include this row outside the loaded page.
-    if (event.membershipOnly && (result.metaOp !== null || type === 'created')) return 'reconcile'
-
-    commitQuery(service, {
-      ...query,
-      state: {
-        ...query.state,
-        meta:
-          result.metaOp === 'added'
-            ? itemAdded(query.state.meta)
-            : result.metaOp === 'removed'
-              ? itemRemoved(query.state.meta)
-              : query.state.meta,
-        data: result.data,
-      },
-    })
-    touch(queryId)
-    return result.metaOp === 'added' && isUnprovenJoin(event, query.maintenance.matches)
-      ? 'reconcile'
-      : 'applied'
+    return result.type === 'noop' ? { type: 'ignore' } : result
   }
 
-  // When the server has returned a row the filter rejects, the filter cannot say
-  // which rows belong: that is as unknown as a field local state can't read.
   const matches =
     type !== 'removed' && (query.serverDecided ? 'unknown' : query.maintenance.matches(item))
-  const hasItem = service.itemQueryIndex.get(itemId)?.has(queryId) ?? false
-  if (matches === 'unknown') {
-    // Local state can't decide the item: keep membership as it is and ask the
-    // server, while a visible row still shows its new values.
-    if (hasItem) applyVisibleEventEffect(context, queryId, event, 'replace')
-    return 'reconcile'
-  }
-  if (hasItem) {
-    return applyVisibleEventEffect(context, queryId, event, matches ? 'replace' : 'remove')
-      ? 'applied'
-      : 'ignored'
-  }
-
+  if (matches === 'unknown')
+    return hasItem ? { type: 'reconcile', interim: 'replace' } : { type: 'reconcile' }
+  if (hasItem) return { type: matches ? 'replace' : 'remove' }
   if (matches && query.desc.method === 'find' && query.state.status === 'success') {
-    commitQuery(service, {
-      ...query,
-      state: {
-        ...query.state,
-        meta: itemAdded(query.state.meta),
-        data: sortQueryRows(query.rows.data.concat(item), query),
-      },
-    })
-    touch(queryId)
-    return isUnprovenJoin(event, query.maintenance.matches) ? 'reconcile' : 'applied'
+    return {
+      type: 'update',
+      data: sortQueryRows(query.rows.data.concat(item), query),
+      metaOp: 'added',
+    }
   }
-
-  if (
-    matches &&
-    type === 'created' &&
-    query.desc.method === 'get' &&
-    entityKey(query.desc.resourceId) === itemId
-  ) {
-    // Restore a get query when its resource reappears after a removal or rollback.
-    return applyVisibleEventEffect(context, queryId, event, 'replace') ? 'applied' : 'ignored'
-  }
-
-  return 'ignored'
+  if (matches && type === 'created' && query.desc.method === 'get') return { type: 'replace' }
+  return { type: 'ignore' }
 }
 
-export function updateQueriesFromEvents<TMeta>({
-  service,
-  appliedItems,
-  membershipScope,
-  touch,
-  getId,
-  itemAdded,
-  itemRemoved,
-  serverMaintainedQueriesToRefetch,
-  onEffect,
-  excludeQueryId,
-  excludeQueryIds,
-}: {
-  service: ServiceState<TMeta>
-  appliedItems: readonly ProcessedCacheEvent[]
-  membershipScope: QueryMembershipScope
-  touch: (queryId: string) => void
-  getId: (item: unknown) => ItemId | undefined
-  itemAdded: (meta: TMeta) => TMeta
-  itemRemoved: (meta: TMeta) => TMeta
-  serverMaintainedQueriesToRefetch: Set<string>
-  onEffect?: (queryId: string, effect: 'merged' | 'reconcile') => void
-  /** A query whose state already reflects the applied items (e.g. the fetch they came from). */
-  excludeQueryId?: string
-  excludeQueryIds?: ReadonlySet<string>
-}): void {
-  const context: QueryEventContext<TMeta> = {
-    service,
-    touch,
-    getId,
-    itemAdded,
-    itemRemoved,
-  }
-  for (const event of appliedItems) {
-    for (const [queryId, query] of service.queries) {
-      if (queryId === excludeQueryId || excludeQueryIds?.has(queryId)) continue
-      if (!queryPolicy(query.maintenance).mergeEvents) continue
-      const visible = service.itemQueryIndex.get(event.itemId)?.has(queryId) ?? false
-      if (membershipScope === 'visible-only' && !visible) continue
-      const classification = maintenanceClass(query)
+/** Live changes and journal replay commit through the same decision boundary. */
+function applyMergeEventToQuery<TMeta>(
+  context: QueryEventContext<TMeta>,
+  query: Query<unknown, TMeta>,
+  event: ProcessedCacheEvent,
+): QueryEventApplication {
+  const { service, touch, getId, itemAdded, itemRemoved } = context
+  const { queryId } = query
+  const hasItem = service.itemQueryIndex.get(event.itemId)?.has(queryId) ?? false
+  const decision = decideQueryChange(query, event, hasItem, getId)
+  switch (decision.type) {
+    case 'ignore':
+      return 'ignored'
+    case 'remove':
+    case 'replace':
+      return applyVisibleEventEffect(context, queryId, event, decision.type) ? 'applied' : 'ignored'
+    case 'reconcile':
+      if (decision.interim === 'replace')
+        applyVisibleEventEffect(context, queryId, event, 'replace')
       if (
-        isServerMaintained(classification) &&
-        event.mode === 'server' &&
-        event.source === 'fetch'
+        decision.interim === 'hide' &&
+        applyVisibleEventEffect(context, queryId, event, 'remove')
       ) {
-        // New fetch rows may already be counted in another server page's total.
-        // Only reconcile known membership when a previously visible row changes.
-        if (!visible || query.maintenance.isProjection) continue
-        // A sibling fetch may update the canonical entity, but it cannot replace
-        // values owned by this query. Root-owned removals still apply.
-        if (query.rows.kind === 'values' && event.type !== 'removed') continue
-        if (classification === 'server-window' && event.type !== 'created') {
-          const result = applyMergeEventToQuery(context, queryId, event)
-          if (result === 'reconcile') {
-            serverMaintainedQueriesToRefetch.add(queryId)
-            onEffect?.(queryId, 'reconcile')
-          } else if (result === 'applied') {
-            onEffect?.(queryId, 'merged')
-          }
-        } else if (
-          applyVisibleEventEffect(
-            context,
-            queryId,
-            event,
-            event.type === 'removed' ? 'remove' : 'replace',
-          )
-        ) {
-          onEffect?.(queryId, 'merged')
-        }
-        continue
+        const hidden = service.queries.get(queryId)!
+        commitQuery(service, { ...hidden, hiddenRows: (hidden.hiddenRows ?? 0) + 1 })
       }
-      const result = applyMergeEventToQuery(context, queryId, event)
-      if (result === 'reconcile') {
-        serverMaintainedQueriesToRefetch.add(queryId)
-        onEffect?.(queryId, 'reconcile')
-      } else if (result === 'applied') {
-        onEffect?.(queryId, 'merged')
-      }
+      return 'reconcile'
+    case 'update': {
+      if (query.state.status !== 'success') return 'ignored'
+      const { metaOp, data } = decision
+      const meta =
+        metaOp === 'added'
+          ? itemAdded(query.state.meta)
+          : metaOp === 'removed'
+            ? itemRemoved(query.state.meta)
+            : query.state.meta
+      commitQuery(service, { ...query, state: { ...query.state, meta, data } })
+      touch(queryId)
+      return metaOp === 'added' && isUnprovenJoin(event, query.maintenance.matches)
+        ? 'reconcile'
+        : 'applied'
     }
+  }
+}
+
+export function updateQueriesFromEvent<TMeta>(
+  context: QueryEventContext<TMeta>,
+  event: ProcessedCacheEvent,
+  excludeQueryId: string | undefined,
+  record: (queryId: string, effect: 'merged' | 'reconcile') => void,
+): void {
+  for (const [queryId, query] of context.service.queries) {
+    if (queryId === excludeQueryId || !queryPolicy(query.maintenance).mergeEvents) continue
+    const result = applyMergeEventToQuery(context, query, event)
+    if (result !== 'ignored') record(queryId, result === 'applied' ? 'merged' : 'reconcile')
   }
 }
 
@@ -611,7 +451,7 @@ export function reapplyQueryFromEntities<TMeta>({
 }): QueryReapplyResult {
   const query = service.queries.get(queryId)
   if (!query || !queryPolicy(query.maintenance).mergeEvents) return 'ignored'
-  if (isServerMaintained(maintenanceClass(query))) return 'reconcile'
+  if (query.serverDecided || isServerMaintained(maintenanceClass(query))) return 'reconcile'
   if (query.desc.method !== 'find' || query.state.status !== 'success') return 'ignored'
   if (!Array.isArray(query.state.data)) return 'ignored'
 
@@ -707,7 +547,7 @@ export function replayFetchedQueryFromEvents<TMeta>({
     const { mergeEvents, replayVisibleEvents } = queryPolicy(query.maintenance)
     const shouldReplayVisible = replayVisibleEvents || isServerMaintained(maintenanceClass(query))
     if (mergeEvents) {
-      const result = applyMergeEventToQuery(context, queryId, event)
+      const result = applyMergeEventToQuery(context, query, event)
       if (result === 'applied' || !shouldReplayVisible) continue
     }
     applyVisibleEventEffect(

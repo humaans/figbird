@@ -1,13 +1,27 @@
 import type {
   EntityKey,
   ItemId,
+  MutationDescriptor,
+  ProcessedServerEvent,
   OptimisticOverlayEntry,
   ProcessedCacheEvent,
   QueuedEvent,
   ServiceState,
 } from './queryTypes.js'
 import { entityKey } from './queryTypes.js'
+import { datesToIso } from './wireDates.js'
 import { sameValue } from './valueEquality.js'
+
+interface OptimisticData {
+  data: unknown
+  /** An explicit optimistic item, which replaces the entity rather than patching it. */
+  explicit: boolean
+}
+
+interface PendingWrite {
+  optimistic: boolean
+  desc: MutationDescriptor
+}
 
 /**
  * Dual-layer entity store for one service.
@@ -20,16 +34,17 @@ import { sameValue } from './valueEquality.js'
  *   `rebase(#synced, #overlay)`.
  */
 export class EntityReplica {
+  readonly #wireForms = new WeakMap<MutationDescriptor, OptimisticData>()
   readonly #synced = new Map<EntityKey, unknown>()
   readonly #overlay = new Map<EntityKey, OptimisticOverlayEntry>()
   readonly #visible: Map<EntityKey, unknown>
   /** Counts confirmations and invalidations, so each can be ordered against the others. */
   #tick = 0
-  /** The tick at which the server last confirmed each row. */
-  readonly #confirmedAt = new Map<EntityKey, number>()
+  readonly #confirmations = new Map<
+    EntityKey,
+    { at: number; fromFetch: boolean; current: boolean }
+  >()
   #invalidatedAt = 0
-  /** Rows last confirmed by a response whose request predates the last invalidation. */
-  readonly #sentBeforeGap = new Set<EntityKey>()
 
   constructor(visible: Map<EntityKey, unknown> = new Map()) {
     this.#visible = visible
@@ -75,7 +90,7 @@ export class EntityReplica {
 
   /** Whether the server confirmed the row after `tick`. */
   confirmedSince(key: EntityKey, tick: number): boolean {
-    return (this.#confirmedAt.get(key) ?? 0) > tick
+    return (this.#confirmations.get(key)?.at ?? 0) > tick
   }
 
   /**
@@ -84,12 +99,12 @@ export class EntityReplica {
    */
   invalidate(): void {
     this.#invalidatedAt = ++this.#tick
-    this.#sentBeforeGap.clear()
   }
 
   /** Whether the row is cached and was confirmed since the service last may have missed changes. */
   isCurrent(key: EntityKey): boolean {
-    return this.confirmedSince(key, this.#invalidatedAt) && !this.#sentBeforeGap.has(key)
+    const confirmation = this.#confirmations.get(key)
+    return !!confirmation?.current && confirmation.at > this.#invalidatedAt
   }
 
   /** Write a confirmed server row and refresh the visible view. */
@@ -121,27 +136,81 @@ export class EntityReplica {
     this.#syncVisible(key)
   }
 
+  /** Rebuild the visible row from one confirmed value and the lane's ordered intents. */
+  project(
+    key: EntityKey,
+    writes: readonly PendingWrite[],
+    getId: (item: unknown) => ItemId | undefined,
+  ): unknown {
+    let next = this.#synced.get(key)
+    let pending = false
+    for (const write of writes) {
+      if (!write.optimistic) continue
+      pending = true
+      next = this.#applyIntent(next, write.desc, getId)
+    }
+    this.setOverlay(
+      key,
+      !pending ? null : next === undefined ? { kind: 'delete' } : { kind: 'upsert', item: next },
+    )
+    return next
+  }
+
+  /** Projections hold Dates in wire form, so they match like the rows the server sends. */
+  #applyIntent(
+    current: unknown,
+    desc: MutationDescriptor,
+    getId: (item: unknown) => ItemId | undefined,
+  ): unknown {
+    if (desc.method === 'remove') return undefined
+    const { data, explicit } = this.#optimisticData(desc)
+    if (desc.method === 'create' || explicit) return data
+
+    const currentRecord =
+      current && typeof current === 'object' ? (current as Record<string, unknown>) : null
+    const patch = data as Record<string, unknown>
+    if (!currentRecord && getId(patch) === undefined) return current
+    return { ...(currentRecord ?? {}), ...patch }
+  }
+
   /**
-   * Apply queued server and optimistic events atomically to the dual-layer store.
-   *
-   * - Server events compare staleness against `#synced` (never against an optimistic
-   *   projection) and write only to `#synced`, refreshing `#visible`.
-   * - Optimistic events write only to `#overlay` (plus an optional confirmed
-   *   `syncedUpdate` committed in the same batch on mutation settlement or lane
-   *   rebase) and refresh `#visible`.
+   * The data a write projects — an explicit optimistic item, else its payload (or
+   * `optimisticPatch`) — in the form server rows carry (Dates as ISO strings). A
+   * write's data is re-projected on every lane transition; converting it once per
+   * write keeps the projected item's identity stable across those passes. Keyed by
+   * the descriptor (one per call), not the app's data object, which an app may reuse
+   * and mutate between writes.
    */
+  #optimisticData(desc: Exclude<MutationDescriptor, { method: 'remove' }>): OptimisticData {
+    let wire = this.#wireForms.get(desc)
+    if (!wire) {
+      const explicit = desc.optimistic != null && typeof desc.optimistic !== 'boolean'
+      const value = explicit
+        ? desc.optimistic
+        : desc.method === 'create'
+          ? desc.data
+          : (desc.optimisticPatch ?? desc.data)
+      wire = { data: datesToIso(value), explicit }
+      this.#wireForms.set(desc, wire)
+    }
+    return wire
+  }
+
+  /** Rebase a pending write before the next change in the same batch observes this row. */
   applyEvents({
     serviceName,
     events,
     getId,
     isItemStale,
     processedEvents,
+    rebase,
   }: {
     serviceName: string
     events: readonly QueuedEvent[]
     getId: (item: unknown) => ItemId | undefined
     isItemStale: (curr: unknown, next: unknown) => boolean
     processedEvents: ProcessedCacheEvent[]
+    rebase?: (event: ProcessedServerEvent, previousVisible: unknown) => ProcessedServerEvent | null
   }): void {
     for (const queued of events) {
       const id = getId(queued.item)
@@ -151,35 +220,14 @@ export class EntityReplica {
       // A copy nobody has confirmed since the service may have missed changes does
       // not say what the row was on the server before this event.
       const previousUnconfirmed = this.#synced.has(itemId) && !this.isCurrent(itemId)
-      const unconfirmed = previousUnconfirmed ? { previousUnconfirmed: true as const } : {}
-
-      if (queued.mode === 'optimistic') {
-        const previousItem = this.#visible.get(itemId) ?? null
-        const confirmedItem = queued.syncedUpdate ? undefined : this.#synced.get(itemId)
-        if (queued.syncedUpdate) {
-          if (queued.syncedUpdate.type === 'removed') this.#forget(itemId)
-          else this.#confirm(itemId, queued.syncedUpdate.item)
-        }
-        if (queued.hasOptimistic) {
-          this.setOverlay(
-            itemId,
-            queued.type === 'removed' ? { kind: 'delete' } : { kind: 'upsert', item: queued.item },
-          )
-        } else {
-          this.setOverlay(itemId, null)
-        }
-        processedEvents.push({
-          ...queued,
-          serviceName,
-          previousItem,
-          itemId,
-          ...unconfirmed,
-          ...(confirmedItem === undefined ? {} : { confirmedItem }),
-        })
-        continue
-      }
 
       const previousSynced = this.#synced.get(itemId) ?? null
+      // A fetch can beat the event it describes. The matching copy cannot
+      // establish earlier membership. A write followed by its own echo can.
+      const fetchEcho =
+        queued.source === 'realtime' &&
+        this.#confirmations.get(itemId)?.fromFetch &&
+        sameValue(previousSynced, queued.item)
       let event = queued
       if (previousSynced && event.type !== 'removed' && isItemStale(previousSynced, event.item)) {
         // An older created still tells queries the row exists; they get the newer
@@ -188,7 +236,12 @@ export class EntityReplica {
         event = { ...event, item: previousSynced, membershipOnly: true }
       }
       const sentAt = event.source === 'fetch' ? event.sentAt : undefined
-      if (event.source === 'fetch' && sameValue(previousSynced, event.item)) {
+      if (
+        !event.membershipOnly &&
+        event.source === 'fetch' &&
+        event.type !== 'removed' &&
+        sameValue(previousSynced, event.item)
+      ) {
         this.#confirm(itemId, previousSynced, sentAt)
         continue
       }
@@ -196,17 +249,19 @@ export class EntityReplica {
       const previousVisible = this.#visible.get(itemId) ?? null
       if (event.type === 'removed') {
         this.deleteSynced(itemId)
-      } else {
+      } else if (!event.membershipOnly) {
         this.#confirm(itemId, event.item, sentAt)
         this.#syncVisible(itemId)
       }
-      processedEvents.push({
+      const confirmed: ProcessedServerEvent = {
         ...event,
         serviceName,
-        previousItem: previousVisible,
+        previousItem: previousSynced,
         itemId,
-        ...unconfirmed,
-      })
+        ...(previousUnconfirmed || fetchEcho ? { previousUnconfirmed: true } : {}),
+      }
+      const change = rebase ? rebase(confirmed, previousVisible) : confirmed
+      if (change) processedEvents.push(change)
     }
   }
 
@@ -215,16 +270,14 @@ export class EntityReplica {
     // A response from before the gap never makes a row current, and never takes that
     // away from a row something newer has confirmed since.
     const sentBeforeGap = sentAt !== undefined && sentAt < this.#invalidatedAt
-    if (sentBeforeGap && !this.isCurrent(key)) this.#sentBeforeGap.add(key)
-    else if (!sentBeforeGap) this.#sentBeforeGap.delete(key)
+    const current = !sentBeforeGap || this.isCurrent(key)
     this.#synced.set(key, item)
-    this.#confirmedAt.set(key, ++this.#tick)
+    this.#confirmations.set(key, { at: ++this.#tick, fromFetch: sentAt !== undefined, current })
   }
 
   #forget(key: EntityKey): void {
     this.#synced.delete(key)
-    this.#confirmedAt.delete(key)
-    this.#sentBeforeGap.delete(key)
+    this.#confirmations.delete(key)
   }
 
   #syncVisible(key: EntityKey): void {

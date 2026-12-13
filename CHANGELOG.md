@@ -1,7 +1,20 @@
 # Figbird Changelog
 
+## 0.26.0
+
+- Narrower finds now fetch their own results even when an `.all()` list is loaded.
+- Enable `batchGets` on the Feathers adapter to combine simultaneous plain gets per service.
+
 ## 0.25.5
 
+- Unrelated lists no longer delay a `.get(id)` refresh.
+- Realtime changes and confirmed writes refresh queries while other writes are pending.
+- Changes outside a page's filter avoid unnecessary refreshes.
+- Pages no longer count a row twice when its event arrives after a refresh.
+- A failed lookup of rows missing from an `.all()` refresh no longer reports false deletions.
+- Reconnecting keeps snapshots frozen and refreshes server-computed results independently.
+- Filtered pages keep their totals current when unseen rows leave the filter.
+- Lists with server-defined filters keep refreshing after an empty result.
 - A failed optimistic write no longer rolls back over newer fields fetched from the server while it
   was in flight.
 

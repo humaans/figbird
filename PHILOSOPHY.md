@@ -69,7 +69,9 @@ truth for us, and Figbird is built around it.
    - On any page, a patch to a shown row that still matches and sorts in the same place updates
      in place.
    - On a full first page, a row new to the set that sorts inside the page is placed and the
-     last row dropped. One that sorts after the page only raises the total.
+     last row dropped. When a row sorts past the page and the total includes unseen rows,
+     the page checks with the server before counting it. A delayed event may describe a
+     change the last response already counted.
 
    Anything else refetches the page: a shown row removed, filtered out or re-sorted on a full
    page, a matching row removed that is not shown, any other change on a later page, a tie with
@@ -102,7 +104,12 @@ Two layers, the second derived from the first:
    holds the complete set for its filter, so events add, remove and re-sort its rows whenever
    the client can evaluate the filter and sort. A list the server contradicts (it returns a row
    the filter rejects) becomes server-decided: it keeps the server's rows and asks again when
-   they may have changed. A page follows principle 5.
+   they may have changed. A page follows principle 5. A fetch can update an existing row in
+   another live query. Discovering a row in a response provides no evidence that it just
+   joined another list. Snapshots and server-computed answers keep their own values.
+
+Mutation lanes order writes for each id. The replica applies those pending writes to its
+latest confirmed row after each change. There is only one confirmed copy to roll back to.
 
 Beside them a small sync ledger records one fact per query: whether its own last server answer
 is newer than the last reconnect, the last `figbird.refetch(service)` and the last reason it
@@ -143,13 +150,11 @@ Removed:
 - **Lists answering other reads.** An unfiltered `.all()` no longer stands in for the service,
   and a filtered one no longer answers narrower finds. The cost is one request for each such
   read. An `.all()` nobody subscribes to is no longer refetched in the background either.
-- **Reads waiting on the list that covers them.** Replaced by a rule about rows, with no
-  list matching: a get that owes a refetch needs no request once any other query's answer has
-  brought its row back since. After a reconnect or `figbird.refetch(service)` finds go first,
-  and a get waits only while a find on its service has a request out. If that find fails or
-  comes back without the row, the get asks for itself. Narrower finds get no such help: each
-  refetches itself.
-- **Re-asking the holders of a row a list refetch dropped.** Each query relies on its own
+- **Reads waiting on the list that covers them.** After a reconnect or
+  `figbird.refetch(service)`, finds go first. A live get waits only for a pending find that
+  already holds its row. If the find returns that row, the get is fresh. If the find fails
+  or drops it, the get asks for itself. Narrower finds each refetch themselves.
+- **Re-asking the holders of a row a filtered list dropped.** Each query relies on its own
   refetch. The cost: when a write emits no event, another query still showing the row stays
   stale. It heals on that query's own next fetch (a remount past `staleTime`, a reconnect, a
   `refetch`), not at once.

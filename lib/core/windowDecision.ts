@@ -9,13 +9,15 @@ export interface WindowState {
   hasFilter?: boolean
   /** Rows hidden from the page since the server last filled it. */
   hidden?: number
+  /** Absent when the server did not report a total. */
+  total?: number | undefined
 }
 
 export interface WindowChange {
   type: EventType
   item: unknown
   previousItem: unknown | null
-  /** `previousItem` is a cached copy that may predate changes the client missed. */
+  /** The cached copy cannot establish membership before this change. */
   previousUnconfirmed?: boolean
   itemId: string
   hasItem: boolean
@@ -111,19 +113,18 @@ export function maintainWindow(
 
   const wasInSet = wasInSetBefore(change, match, hasFilter)
   if (!matches) {
-    // A row never seen before was on no page the client loaded. If it was in the set,
-    // a first page's total stays one too high until its next fetch.
-    if (wasInSet === false || (wasInSet === 'unknown' && skip === 0)) return { type: 'noop' }
+    // A patch outside page one can still change a reported total.
+    if (wasInSet === false || (wasInSet === 'unknown' && skip === 0 && state.total === undefined))
+      return { type: 'noop' }
     return { type: 'refetch' }
   }
   // Every row before the end of a first page is known, so a row can be placed in it
   // as long as an earlier copy says whether the total already counts it.
   if (skip > 0 || wasInSet === 'unknown') return { type: 'refetch' }
   const metaOp = wasInSet ? null : ('added' as const)
-  // A page that shows no rows (`$limit: 0`) only counts.
-  if (limit === 0) return metaOp ? { type: 'update', data: rows, metaOp } : { type: 'noop' }
-  if (!cmp) return { type: 'refetch' }
-  const at = findInsertIndex(rows, item, cmp)
+  // A count-only query has no positions to compare.
+  if (limit !== 0 && !cmp) return { type: 'refetch' }
+  const at = cmp ? findInsertIndex(rows, item, cmp) : rows.length
   if (at < rows.length) {
     return {
       type: 'update',
@@ -132,8 +133,12 @@ export function maintainWindow(
     }
   }
   // It sorts after the page, unless it ties with the last row shown.
-  if (rows.length > 0 && cmp(item, rows[rows.length - 1]!) === 0) return { type: 'refetch' }
-  return metaOp ? { type: 'update', data: rows, metaOp } : { type: 'noop' }
+  if (rows.length > 0 && cmp?.(item, rows[rows.length - 1]!) === 0) return { type: 'refetch' }
+  if (!metaOp) return { type: 'noop' }
+  // The page may have been fetched after the change but before its event.
+  // Beyond the last visible row we cannot tell which ids its total counted.
+  if (state.total !== undefined && state.total > rows.length) return { type: 'refetch' }
+  return { type: 'update', data: rows, metaOp }
 }
 
 /** Whether the row was in the set before this event, when an earlier copy can say. */
@@ -148,5 +153,6 @@ function wasInSetBefore(
   // nothing about whether this page's total counts the row.
   if (change.type === 'created') return previousItem == null ? false : 'unknown'
   if (previousItem == null) return hasFilter ? 'unknown' : true
-  return change.previousUnconfirmed ? 'unknown' : match(previousItem)
+  if (change.previousUnconfirmed) return 'unknown'
+  return match(previousItem)
 }
