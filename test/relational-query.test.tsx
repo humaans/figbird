@@ -23,6 +23,7 @@ import {
 import { compileRelations } from '../lib/core/relationPlan.js'
 import { REACT_19, dom, it } from './dom.js'
 import { createTestApp, mockFeathers, waitFor } from './helpers'
+import { deferred } from './mutation-test-helpers.js'
 
 // Tagged-union variant of useQuery — the shape the deleted useRelationalQuery had.
 function useStatusQuery<
@@ -2871,6 +2872,41 @@ it('realtime: a new issue cannot be filtered by an invalidated cached assignee',
     [10],
   )
 })
+
+for (const tie of ['base', 'echo', 'reply']) {
+  it(`a late patch cannot vouch for a disputed assignee (tie with ${tie})`, async t => {
+    const { figbird, feathers } = createNestedFilterApp({ issues: {} })
+    t.teardown(() => figbird.dispose())
+    const users = feathers.service('users')
+    users.data[2] = { ...users.data[2], updatedAt: tie === 'base' ? 2 : 1 }
+    const close = figbird.query(figbird.q.users.all()).subscribe(() => {})
+    await flushTasks()
+    close()
+    const ref = figbird.query(figbird.q.issues.where({ 'assignee.name': 'Alice' }))
+    t.teardown(ref.subscribe(() => {}))
+    await flushTasks()
+
+    // Alice wins on the server. Only the order and the cached timestamp vary.
+    const mine = { ...users.data[2], name: tie === 'reply' ? 'Alice' : 'Bob', updatedAt: 2 }
+    const peer = { ...mine, name: tie === 'reply' ? 'Bob' : 'Alice' }
+    const reply = deferred<typeof mine>()
+    users.patch = () => reply.promise
+    const write = figbird.m.users.confirmed.patch(2, { name: mine.name })
+    await flushTasks()
+    if (tie === 'echo') users.emit('patched', mine)
+    users.data[2] = peer
+    users.emit('patched', peer)
+    await flushTasks()
+    if (tie === 'reply') users.data[2] = mine
+    reply.resolve(mine)
+    await write
+    await flushTasks()
+
+    await feathers.service('issues').create({ id: 10, assigneeId: 2 })
+    await flushTasks()
+    t.deepEqual(snapshotIds(ref), [10])
+  })
+}
 
 it('realtime: a self-referential relation filter reconciles when the related row changes', async t => {
   const { figbird, feathers } = createNestedFilterApp()

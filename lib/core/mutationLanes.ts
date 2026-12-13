@@ -28,7 +28,7 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
   entries: TEntry[]
   running: boolean
   /** Confirmed row at dispatch. Null while waiting for transport, including transaction peers. */
-  inFlight: { base: unknown } | null
+  inFlight: { base: unknown; sentAt: number } | null
   /** The running entry during which realtime reported the row removed. */
   removedDuring: TEntry | undefined
   hiddenMembers: NonNullable<ProcessedProjectionEvent['hiddenMembers']>
@@ -164,7 +164,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   markInFlight(lane: MutationLane, entry: TEntry): void {
     const state = this.#lanes.get(lane.key)
     if (state === lane && state.entries[0] === entry && state.running) {
-      state.inFlight = { base: this.#replica(state.serviceName).getSynced(entityKey(state.id)) }
+      const replica = this.#replica(state.serviceName)
+      state.inFlight = { base: replica.getSynced(entityKey(state.id)), sentAt: replica.stamp() }
     }
   }
 
@@ -211,17 +212,19 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const reply = outcome.ok ? outcome.item : null
     const comparable = previousItem !== null && reply != null
     const older = comparable && this.#isItemStale(previousItem, reply)
-    // A different version arrived after dispatch. If neither value is newer,
-    // preserve the confirmation and ask the server which write won.
+    // A conflicting event can change the row or just invalidate it. Even
+    // a reply matching our own echo cannot settle a later invalidation.
     const ambiguous =
       comparable &&
       !older &&
       !removedDuring &&
       entry.desc.method !== 'remove' &&
       inFlight !== null &&
-      !sameValue(inFlight.base, previousItem) &&
-      !this.#isItemStale(reply, previousItem) &&
-      !sameValue(previousItem, reply)
+      (replica.pendingInvalidation(key) > inFlight.sentAt ||
+        (!sameValue(inFlight.base, previousItem) &&
+          !this.#isItemStale(reply, previousItem) &&
+          !sameValue(previousItem, reply)))
+    if (ambiguous) replica.invalidateRow(key)
     const replaced = previousItem !== null && (removedDuring || older || recreation != null)
     let cancelled: TEntry[] = []
     if (!outcome.ok && entry.desc.method === 'create') {

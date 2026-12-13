@@ -102,6 +102,18 @@ export class EntityReplica {
     this.#invalidatedAt = ++this.#tick
   }
 
+  /** Keep a disputed row visible without letting it decide related queries. */
+  invalidateRow(key: EntityKey): void {
+    const confirmation = this.#confirmations.get(key)
+    if (confirmation) confirmation.invalidatedAt = ++this.#tick
+  }
+
+  /** A request sent before this gap cannot make the cached row current. */
+  pendingInvalidation(key: EntityKey): number {
+    if (this.isCurrent(key)) return 0
+    return Math.max(this.#invalidatedAt, this.#confirmations.get(key)?.invalidatedAt ?? 0)
+  }
+
   /** Whether the row is cached and was confirmed since the service last may have missed changes. */
   isCurrent(key: EntityKey): boolean {
     return this.sourceOf(key) !== 'stale'
@@ -229,10 +241,7 @@ export class EntityReplica {
 
       const previousSynced = this.#synced.get(itemId) ?? null
       if (isInvalidation?.(queued, itemId, previousSynced)) {
-        // A cached query can still display the row. It no longer establishes
-        // which fields changed, even if nothing is actively fetching it.
-        const confirmation = this.#confirmations.get(itemId)
-        if (confirmation) confirmation.invalidatedAt = ++this.#tick
+        this.invalidateRow(itemId)
         continue
       }
       let event = queued
@@ -281,8 +290,8 @@ export class EntityReplica {
     if (sentAt !== undefined) {
       const prior = this.sourceOf(key)
       // A read sent before a row or service invalidation cannot repair it.
-      const gap = Math.max(this.#invalidatedAt, this.#confirmations.get(key)?.invalidatedAt ?? 0)
-      if (sentAt < gap && prior === 'stale') invalidatedAt = gap
+      const gap = this.pendingInvalidation(key)
+      if (sentAt < gap) invalidatedAt = gap
       // Equal responses preserve when the current version first appeared.
       source = prior !== 'stale' && this.#synced.get(key) === item ? prior : { fetchTick: at }
     }
