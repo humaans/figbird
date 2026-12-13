@@ -7,6 +7,7 @@
 
 ## 0.25.5
 
+- Filtered pages keep accurate totals when a detail refresh and a write beat a realtime update.
 - Unrelated lists no longer delay a `.get(id)` refresh.
 - Realtime changes and confirmed writes refresh queries while other writes are pending.
 - Changes outside a page's filter avoid unnecessary refreshes.

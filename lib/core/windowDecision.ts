@@ -111,6 +111,10 @@ export function maintainWindow(
     }
   }
 
+  // When every counted row is visible, an absent row that still doesn't
+  // match cannot affect the first page, even if its history is unknown.
+  if (!matches && skip === 0 && !hidden && state.total === rows.length) return { type: 'noop' }
+
   const wasInSet = wasInSetBefore(change, match, hasFilter)
   if (!matches) {
     // A patch outside page one can still change a reported total.
