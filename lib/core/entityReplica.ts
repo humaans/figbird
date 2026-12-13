@@ -41,7 +41,10 @@ export class EntityReplica {
   readonly #visible: Map<EntityKey, unknown>
   /** Counts confirmations and invalidations, so each can be ordered against the others. */
   #tick = 0
-  readonly #confirmations = new Map<EntityKey, { at: number; source: RowSource }>()
+  readonly #confirmations = new Map<
+    EntityKey,
+    { at: number; source: RowSource; invalidatedAt: number | undefined }
+  >()
   #invalidatedAt = 0
 
   constructor(visible: Map<EntityKey, unknown> = new Map()) {
@@ -99,6 +102,18 @@ export class EntityReplica {
     this.#invalidatedAt = ++this.#tick
   }
 
+  /** Keep a disputed row visible without letting it decide related queries. */
+  invalidateRow(key: EntityKey): void {
+    const confirmation = this.#confirmations.get(key)
+    if (confirmation) confirmation.invalidatedAt = ++this.#tick
+  }
+
+  /** A request sent before this gap cannot make the cached row current. */
+  pendingInvalidation(key: EntityKey): number {
+    if (this.isCurrent(key)) return 0
+    return Math.max(this.#invalidatedAt, this.#confirmations.get(key)?.invalidatedAt ?? 0)
+  }
+
   /** Whether the row is cached and was confirmed since the service last may have missed changes. */
   isCurrent(key: EntityKey): boolean {
     return this.sourceOf(key) !== 'stale'
@@ -107,7 +122,9 @@ export class EntityReplica {
   /** Where queries learned the current version, before applying the next change. */
   sourceOf(key: EntityKey): RowSource {
     const confirmation = this.#confirmations.get(key)
-    return confirmation && confirmation.at > this.#invalidatedAt ? confirmation.source : 'stale'
+    if (!confirmation || confirmation.invalidatedAt || confirmation.at <= this.#invalidatedAt)
+      return 'stale'
+    return confirmation.source
   }
 
   /** Write a confirmed server row and refresh the visible view. */
@@ -205,6 +222,7 @@ export class EntityReplica {
     events,
     getId,
     isItemStale,
+    isInvalidation,
     processedEvents,
     rebase,
   }: {
@@ -212,6 +230,7 @@ export class EntityReplica {
     events: readonly QueuedEvent[]
     getId: (item: unknown) => ItemId | undefined
     isItemStale: (curr: unknown, next: unknown) => boolean
+    isInvalidation?: (event: QueuedEvent, id: EntityKey, current: unknown) => boolean
     processedEvents: ProcessedCacheEvent[]
     rebase?: (event: ProcessedServerEvent, previousVisible: unknown) => ProcessedServerEvent | null
   }): void {
@@ -221,6 +240,10 @@ export class EntityReplica {
       const itemId = entityKey(id)
 
       const previousSynced = this.#synced.get(itemId) ?? null
+      if (isInvalidation?.(queued, itemId, previousSynced)) {
+        this.invalidateRow(itemId)
+        continue
+      }
       let event = queued
       if (previousSynced && event.type !== 'removed' && isItemStale(previousSynced, event.item)) {
         // An older created still tells queries the row exists; they get the newer
@@ -263,16 +286,17 @@ export class EntityReplica {
   #confirm(key: EntityKey, item: unknown, sentAt?: number): void {
     const at = ++this.#tick
     let source: RowSource = 'live'
+    let invalidatedAt: number | undefined
     if (sentAt !== undefined) {
       const prior = this.sourceOf(key)
-      // Requests sent before a gap cannot establish freshness. Equal responses
-      // refresh a current row without changing when this version first appeared.
-      if (sentAt < this.#invalidatedAt && prior === 'stale') source = 'stale'
-      else if (prior !== 'stale' && this.#synced.get(key) === item) source = prior
-      else source = { fetchTick: at }
+      // A read sent before a row or service invalidation cannot repair it.
+      const gap = this.pendingInvalidation(key)
+      if (sentAt < gap) invalidatedAt = gap
+      // Equal responses preserve when the current version first appeared.
+      source = prior !== 'stale' && this.#synced.get(key) === item ? prior : { fetchTick: at }
     }
     this.#synced.set(key, item)
-    this.#confirmations.set(key, { at, source })
+    this.#confirmations.set(key, { at, source, invalidatedAt })
   }
 
   #forget(key: EntityKey): void {

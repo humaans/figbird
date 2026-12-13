@@ -23,6 +23,7 @@ import {
 import { compileRelations } from '../lib/core/relationPlan.js'
 import { REACT_19, dom, it } from './dom.js'
 import { createTestApp, mockFeathers, waitFor } from './helpers'
+import { deferred } from './mutation-test-helpers.js'
 
 // Tagged-union variant of useQuery — the shape the deleted useRelationalQuery had.
 function useStatusQuery<
@@ -2247,7 +2248,7 @@ it('realtime: relation-path filters match root events through cached relations',
 
   const findCountAfterRootEvents = feathers.service('documents').counts.find
 
-  await feathers.service('people').patch(1, { name: 'Ari Renamed' })
+  await feathers.service('people').patch(1, { name: 'Ari Renamed', updatedAt: 1 })
   await flush()
 
   t.is(
@@ -2256,7 +2257,7 @@ it('realtime: relation-path filters match root events through cached relations',
     'unrelated middle-row field changes should not refetch relation-filtered roots',
   )
 
-  await feathers.service('people').patch(1, { orgUnitId: 2 })
+  await feathers.service('people').patch(1, { orgUnitId: 2, updatedAt: 2 })
   await flush()
 
   t.is(
@@ -2799,21 +2800,113 @@ it('realtime: author changes reconcile only the refined comments, even from an e
   const leafFinds = comments.counts.find
   t.deepEqual(ids(), [])
 
-  await users.patch(2, { name: 'Alice' })
+  await users.patch(2, { name: 'Alice', updatedAt: 1 })
   await flushTasks()
   t.deepEqual(ids(), [10])
   t.is(comments.counts.find, leafFinds + 1)
 
-  await users.patch(2, { status: 'inactive' })
+  await users.patch(2, { status: 'inactive', updatedAt: 2 })
   await flushTasks()
   t.is(comments.counts.find, leafFinds + 1)
 
-  await users.patch(2, { name: 'Bob' })
+  await users.patch(2, { name: 'Bob', updatedAt: 3 })
   await flushTasks()
   t.deepEqual(ids(), [])
   t.is(comments.counts.find, leafFinds + 2)
+
+  // Only comments are loaded. When a refresh learns the author is Alice,
+  // the old author value cannot prove that a later patch to Bob changed nothing.
+  const verifyReturnToBob = async (updatedAt: number) => {
+    await flushTasks()
+    t.deepEqual(ids(), [10])
+    await users.patch(2, { name: 'Bob', updatedAt })
+    await flushTasks()
+    t.deepEqual(ids(), [])
+  }
+
+  await users.patch(2, { name: 'Alice', updatedAt: 3 })
+  await verifyReturnToBob(4)
+
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  users.emit('patched', { id: 2 })
+  await verifyReturnToBob(5)
   t.is(feathers.service('issues').counts.find, rootFinds)
+
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  figbird.refetch()
+  await verifyReturnToBob(6)
+
+  // A previously opened user list holds the author, but no longer refreshes.
+  const list = figbird.query(figbird.q.users.all())
+  const closeList = list.subscribe(() => {})
+  await flushTasks()
+  closeList()
+  t.true(figbird.getState().get('users')!.itemQueryIndex.has('2'))
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  users.emit('patched', { id: 2 })
+  await verifyReturnToBob(7)
+
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  figbird.refetch()
+  await verifyReturnToBob(8)
 })
+
+it('realtime: a new issue cannot be filtered by an invalidated cached assignee', async t => {
+  const { figbird, feathers } = createNestedFilterApp({ issues: {} })
+  const users = feathers.service('users')
+  const issues = feathers.service('issues')
+  const list = figbird.query(figbird.q.users.all())
+  const close = list.subscribe(() => {})
+  await flushTasks()
+  close()
+  const ref = figbird.query(figbird.q.issues.where({ 'assignee.name': 'Alice' }))
+  t.teardown(ref.subscribe(() => {}))
+  await flushTasks()
+  users.data[2] = { ...users.data[2], name: 'Alice' }
+  users.emit('patched', { id: 2 })
+  await flushTasks()
+  await issues.create({ id: 10, assigneeId: 2 })
+  await flushTasks()
+  t.deepEqual(
+    ref.getSnapshot().data?.map(row => row.id),
+    [10],
+  )
+})
+
+for (const tie of ['base', 'echo', 'reply']) {
+  it(`a late patch cannot vouch for a disputed assignee (tie with ${tie})`, async t => {
+    const { figbird, feathers } = createNestedFilterApp({ issues: {} })
+    t.teardown(() => figbird.dispose())
+    const users = feathers.service('users')
+    users.data[2] = { ...users.data[2], updatedAt: tie === 'base' ? 2 : 1 }
+    const close = figbird.query(figbird.q.users.all()).subscribe(() => {})
+    await flushTasks()
+    close()
+    const ref = figbird.query(figbird.q.issues.where({ 'assignee.name': 'Alice' }))
+    t.teardown(ref.subscribe(() => {}))
+    await flushTasks()
+
+    // Alice wins on the server. Only the order and the cached timestamp vary.
+    const mine = { ...users.data[2], name: tie === 'reply' ? 'Alice' : 'Bob', updatedAt: 2 }
+    const peer = { ...mine, name: tie === 'reply' ? 'Bob' : 'Alice' }
+    const reply = deferred<typeof mine>()
+    users.patch = () => reply.promise
+    const write = figbird.m.users.confirmed.patch(2, { name: mine.name })
+    await flushTasks()
+    if (tie === 'echo') users.emit('patched', mine)
+    users.data[2] = peer
+    users.emit('patched', peer)
+    await flushTasks()
+    if (tie === 'reply') users.data[2] = mine
+    reply.resolve(mine)
+    await write
+    await flushTasks()
+
+    await feathers.service('issues').create({ id: 10, assigneeId: 2 })
+    await flushTasks()
+    t.deepEqual(snapshotIds(ref), [10])
+  })
+}
 
 it('realtime: a self-referential relation filter reconciles when the related row changes', async t => {
   const { figbird, feathers } = createNestedFilterApp()

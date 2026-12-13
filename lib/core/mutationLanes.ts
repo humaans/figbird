@@ -7,6 +7,7 @@ import {
   type ProcessedServerEvent,
   type TraceCause,
 } from './queryTypes.js'
+import { sameValue } from './valueEquality.js'
 import type { EntityReplica } from './entityReplica.js'
 
 export interface MutationLaneEntry {
@@ -26,8 +27,8 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
   lastPresent: unknown | null
   entries: TEntry[]
   running: boolean
-  /** True once the head entry's transport has actually started (not merely waiting on peer transaction lanes). */
-  inFlight: boolean
+  /** Confirmed row at dispatch. Null while waiting for transport, including transaction peers. */
+  inFlight: { base: unknown; sentAt: number } | null
   /** The running entry during which realtime reported the row removed. */
   removedDuring: TEntry | undefined
   hiddenMembers: NonNullable<ProcessedProjectionEvent['hiddenMembers']>
@@ -39,6 +40,7 @@ export type MutationOutcome = { ok: true; item: unknown } | { ok: false; error: 
 
 export interface LaneSettlement<TEntry extends MutationLaneEntry> {
   visibleEvent: ProcessedServerEvent | ProcessedProjectionEvent | null
+  recheck?: { serviceName: string; itemId: ReturnType<typeof entityKey> }
   cancelled: TEntry[]
   authoritativeEvent: ProcessedServerEvent | null
 }
@@ -54,6 +56,9 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   readonly #getId: (item: unknown) => ItemId | undefined
   readonly #isItemStale: (current: unknown, next: unknown) => boolean
   readonly #replica: (serviceName: string) => EntityReplica
+  // A create during a delete always requires a read. Only a distinct, still
+  // present replacement can keep subsequent edits alive across that delete.
+  readonly #recreations = new WeakMap<TEntry, { prior: Set<TEntry>; item: unknown } | null>()
   readonly #projectedEntries = new WeakSet<TEntry>()
 
   constructor(
@@ -96,7 +101,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       lastPresent: cached ?? null,
       entries: [],
       running: false,
-      inFlight: false,
+      inFlight: null,
       hiddenMembers: new WeakMap(),
       deferredQueryIds: new Set(),
       deferredProjection: null,
@@ -159,7 +164,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   markInFlight(lane: MutationLane, entry: TEntry): void {
     const state = this.#lanes.get(lane.key)
     if (state === lane && state.entries[0] === entry && state.running) {
-      state.inFlight = true
+      const replica = this.#replica(state.serviceName)
+      state.inFlight = { base: replica.getSynced(entityKey(state.id)), sentAt: replica.stamp() }
     }
   }
 
@@ -190,12 +196,36 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // Cancelled dependants reject their gates after the lane has forgotten them.
     if (index === -1) return null
 
+    const inFlight = index === 0 ? state.inFlight : null
     state.entries.splice(index, 1)
     if (index === 0) {
       state.running = false
-      state.inFlight = false
+      state.inFlight = null
     }
 
+    const recreation = this.#recreations.get(entry)
+    const replica = this.#replica(state.serviceName)
+    const key = entityKey(state.id)
+    const previousItem = replica.getSynced(key) ?? null
+    const removedDuring = state.removedDuring === entry
+    if (removedDuring) state.removedDuring = undefined
+    const reply = outcome.ok ? outcome.item : null
+    const comparable = previousItem !== null && reply != null
+    const older = comparable && this.#isItemStale(previousItem, reply)
+    // A conflicting event can change the row or just invalidate it. Even
+    // a reply matching our own echo cannot settle a later invalidation.
+    const ambiguous =
+      comparable &&
+      !older &&
+      !removedDuring &&
+      entry.desc.method !== 'remove' &&
+      inFlight !== null &&
+      (replica.pendingInvalidation(key) > inFlight.sentAt ||
+        (!sameValue(inFlight.base, previousItem) &&
+          !this.#isItemStale(reply, previousItem) &&
+          !sameValue(previousItem, reply)))
+    if (ambiguous) replica.invalidateRow(key)
+    const replaced = previousItem !== null && (removedDuring || older || recreation != null)
     let cancelled: TEntry[] = []
     if (!outcome.ok && entry.desc.method === 'create') {
       cancelled = state.entries.splice(index)
@@ -205,28 +235,27 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       )
       if (nextCreate !== -1) cancelled = state.entries.splice(nextCreate)
     } else if (outcome.ok && entry.desc.method === 'remove') {
-      const nextCreate = state.entries.findIndex(
-        (queued, queuedIndex) => queuedIndex >= index && queued.desc.method === 'create',
+      const nextLifetime = state.entries.findIndex(
+        (queued, queuedIndex) =>
+          queuedIndex >= index &&
+          (queued.desc.method === 'create' ||
+            (recreation != null && !recreation.prior.has(queued))),
       )
-      const end = nextCreate === -1 ? state.entries.length : nextCreate
+      const end = nextLifetime === -1 ? state.entries.length : nextLifetime
       cancelled = state.entries.splice(index, end - index)
     }
     let authoritativeEvent: ProcessedServerEvent | null = null
 
-    const replica = this.#replica(state.serviceName)
-    const key = entityKey(state.id)
     const hadOverlay = replica.hasOverlay(key)
     const previous = replica.getVisible(key)
-    const previousItem = replica.getSynced(key) ?? null
     const previousSource = replica.sourceOf(key)
-    const removedDuring = state.removedDuring === entry
-    if (removedDuring) state.removedDuring = undefined
-    // Realtime can overtake the response: a newer patch or a later removal of the
-    // row is already the base, and the older acknowledgement must not replace it.
     const superseded =
-      outcome.ok &&
-      entry.desc.method !== 'remove' &&
-      (removedDuring || (previousItem !== null && this.#isItemStale(previousItem, outcome.item)))
+      entry.desc.method === 'remove' ? replaced : removedDuring || older || ambiguous
+    // A create might also be an old echo, and clocks can restart with an ID.
+    // Confirm membership from the server after settling the delete.
+    const recheck =
+      ambiguous ||
+      (outcome.ok && entry.desc.method === 'remove' && (recreation !== undefined || replaced))
 
     if (outcome.ok && !superseded) {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
@@ -269,7 +298,12 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
         visibleEvent = authoritativeEvent
       }
     }
-    return { visibleEvent, cancelled, authoritativeEvent }
+    return {
+      visibleEvent,
+      cancelled,
+      authoritativeEvent,
+      ...(recheck ? { recheck: { serviceName: state.serviceName, itemId: key } } : {}),
+    }
   }
 
   /** A server change retains its origin even when pending edits mask some of its fields. */
@@ -280,6 +314,18 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     // Patches and updates target an existing row even when it was never cached.
     // During a create, a removal with no confirmed row can echo the prior lifetime.
     const head = state.entries[0]
+    if (head?.desc.method === 'remove' && state.inFlight && event.source === 'realtime') {
+      const present = this.#recreations.get(head)
+      if (event.type === 'removed' && present) this.#recreations.set(head, null)
+      if (event.type === 'created') {
+        // A late duplicate is evidence for verification, never a new queue boundary.
+        if (event.membershipOnly || sameValue(event.item, present?.item ?? event.previousItem)) {
+          if (present === undefined) this.#recreations.set(head, null)
+        } else {
+          this.#recreations.set(head, { prior: new Set(state.entries), item: event.item })
+        }
+      }
+    }
     if (
       event.type === 'removed' &&
       state.inFlight &&

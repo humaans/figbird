@@ -277,7 +277,12 @@ export class QueryStore<
         replica: serviceName => replicaOf(this.#ensureService(serviceName)),
         ingest: (serviceName, event, cause) => this.#ingest(serviceName, event, 'mutation', cause),
         project: (change, immediate, cause) => this.#applyProjection(change, immediate, cause),
-        settle: ({ authoritativeEvent, visibleEvent }, cause) => {
+        settle: ({ authoritativeEvent, visibleEvent, recheck }, cause) => {
+          if (recheck)
+            this.#eventsFor(recheck.serviceName).invalidations.push({
+              mode: 'invalidation',
+              ...recheck,
+            })
           // Acknowledgements protect in-flight fetches even when an overlay hides them.
           if (authoritativeEvent) this.#fetchEventJournal.record([authoritativeEvent])
           if (visibleEvent?.mode === 'server')
@@ -1015,7 +1020,9 @@ export class QueryStore<
       sentAt,
       ...(cause === undefined ? {} : { cause }),
     })
+    const peers = execution.overlappingReads?.recheck
     delete execution.overlappingReads
+    if (peers?.size) this.#requestAll(new Map([...peers].map(id => [id, undefined])))
     if (plan === 'stale') {
       return this.#fetchFailed({
         queryId,
@@ -1220,30 +1227,13 @@ export class QueryStore<
     for (const item of Array.isArray(event.item) ? event.item : [event.item]) {
       const cause =
         source === 'realtime' ? this.#emitRealtime(serviceName, type, item) : mutationCause
-      const trace = cause ? { cause } : {}
-      if (source === 'realtime' && type !== 'removed') {
-        const id = this.#getIdWarn(serviceName, item)
-        if (
-          id !== undefined &&
-          (isIdOnlyPayload(item) ||
-            this.#adapter.isInvalidationEvent?.({ serviceName, type, item }) === true)
-        ) {
-          this.#eventsFor(serviceName).invalidations.push({
-            mode: 'invalidation',
-            serviceName,
-            itemId: entityKey(id),
-            ...trace,
-          })
-          continue
-        }
-      }
       this.#eventsFor(serviceName).incoming.push({
         mode: 'server',
         source,
         serviceName,
         type,
         item,
-        ...trace,
+        ...(cause ? { cause } : {}),
       })
     }
 
@@ -1262,11 +1252,28 @@ export class QueryStore<
     service: ServiceState<TMeta>,
     serviceName: string,
     events: QueuedEvent[],
+    invalidations?: RealtimeInvalidation[],
   ): ProcessedCacheEvent[] {
     const processedEvents: ProcessedCacheEvent[] = []
     replicaOf(service).applyEvents({
       serviceName,
       events,
+      isInvalidation: (event, itemId, current) => {
+        if (!invalidations || event.source !== 'realtime' || event.type === 'removed') return false
+        const { type, item, cause } = event
+        if (
+          !isIdOnlyPayload(item) &&
+          !this.#adapter.isInvalidationEvent?.({ serviceName, type, item }, current)
+        )
+          return false
+        invalidations.push({
+          mode: 'invalidation',
+          serviceName,
+          itemId,
+          ...(cause ? { cause } : {}),
+        })
+        return true
+      },
       getId: this.#getIdReader(serviceName),
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       rebase: (confirmed, previous) => {
@@ -1407,7 +1414,7 @@ export class QueryStore<
     const touched = new Set<string>()
     const changes = Array.from(batch, ([serviceName, { incoming, applied, invalidations }]) => {
       const service = this.#ensureService(serviceName)
-      const events = this.#applyEntityEvents(service, serviceName, incoming)
+      const events = this.#applyEntityEvents(service, serviceName, incoming, invalidations)
       // A removal carries the old row's timestamp. Apply it, but verify
       // whether a newer copy belongs to a subsequent lifetime of that ID.
       for (const event of events) {
@@ -1817,7 +1824,6 @@ export class QueryStore<
     this.#sync.invalidateService(serviceName)
     const replica = replicaOf(service)
     replica.invalidate()
-    if (this.#dependencyOwners.has(serviceName)) return
     const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
     for (const key of replica.synced.keys()) {
       if (this.#isUnreferenced(service, serviceName, key) && !journaled.has(key)) {

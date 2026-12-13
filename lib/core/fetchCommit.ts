@@ -55,6 +55,7 @@ function pageCriteria<TMeta>(query: Query<unknown, TMeta>) {
  */
 export class OverlappingReads {
   readonly #ids = new Map<EntityKey, 'position' | 'membership'>()
+  readonly recheck = new Set<string>()
   readonly #pages = new Set<string>()
 
   observe<TMeta>(
@@ -110,6 +111,7 @@ export class OverlappingReads {
     service: ServiceState<TMeta>,
     rows: unknown[],
     meta: TMeta,
+    sentAt: number,
   ): boolean {
     if (!this.#ids.size && !this.#pages.size) return false
     if (this.#ids.size > MAX_FETCH_JOURNAL_EVENTS || this.#pages.size > MAX_FETCH_JOURNAL_EVENTS)
@@ -129,14 +131,20 @@ export class OverlappingReads {
       const page = service.queries.get(id)
       if (page?.state.status !== 'success') continue
       const otherTotal = reportedTotal(page.state.meta)
-      if (total !== undefined && otherTotal !== undefined && total !== otherTotal) return true
-      if (!compare) continue
-      for (const [i, key] of page.rows.ids.entries()) {
-        const index = page.maintenance.skip + i
-        const here = returned.get(key)
-        if (here !== undefined ? here !== index : index >= skip && index < skip + rows.length)
-          return true
-      }
+      const differs =
+        (total !== undefined && otherTotal !== undefined && total !== otherTotal) ||
+        (compare &&
+          page.rows.ids.some((key, i) => {
+            const index = page.maintenance.skip + i
+            const here = returned.get(key)
+            return here !== undefined ? here !== index : index >= skip && index < skip + rows.length
+          }))
+      if (!differs) continue
+      // The first completion may itself be the older read. Retrying only
+      // the incoming request would leave that page permanently out of date.
+      if (page.membershipSentAt !== undefined && page.membershipSentAt < sentAt)
+        this.recheck.add(id)
+      else return true
     }
     for (const [key, reason] of this.#ids) {
       if (returned.has(key)) continue
@@ -257,7 +265,11 @@ export function buildFetchCommit<TMeta>({
 
   const entityList =
     policy.rowSource === 'entities' && query.desc.method === 'find' && !serverDecided
-  if (entityList && sentAt !== undefined && overlappingReads?.conflicts(query, service, rows, meta))
+  if (
+    entityList &&
+    sentAt !== undefined &&
+    overlappingReads?.conflicts(query, service, rows, meta, sentAt)
+  )
     return null
 
   const entityEvents: QueuedEvent[] = []

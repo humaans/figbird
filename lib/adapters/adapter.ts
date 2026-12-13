@@ -165,9 +165,10 @@ export interface Adapter<
   /**
    * Return true for application-specific notification payloads that invalidate an
    * entity without containing its complete value. ID-only create/update/patch
-   * payloads are invalidations automatically and do not need to be classified here.
+   * payloads are invalidations automatically. The optional current value is the
+   * last confirmed row, including earlier events in the same batch.
    */
-  isInvalidationEvent?(event: RealtimeEventContext): boolean
+  isInvalidationEvent?(event: RealtimeEventContext, current?: unknown): boolean
 
   // Optional reconnect support. Adapters should call the handler when the transport
   // reconnects after a period where realtime events may have been missed.

@@ -720,6 +720,19 @@ const adapter = new FeathersAdapter(feathers, {
 
 Custom operators and `defaultSort` are correctness contracts: they must reproduce the server's filtering and ordering exactly, or realtime events merge rows into the wrong results until the next fetch. If an operator does more than filter (picks one row, orders, dedupes), leave it unregistered so refetching stays authoritative. Beware operators whose meaning shifts with time: "current as of today" changes at midnight with no event to trigger an update.
 
+### How Figbird compares versions of a row
+
+The Feathers adapter reads `updatedAt` or `updated_at` by default. It compares dates and
+date strings at millisecond precision. If a realtime patch or update has the same timestamp
+as the cached row but different values, Figbird asks the server. An identical echo needs no
+extra read to settle the tie.
+
+For a given ID, timestamps must never go backwards. Figbird can discard a row with an older
+timestamp even on a refetch. If your service already returns an increasing numeric version
+on reads, writes and events, you can use `updatedAtField: 'rowVersion'` instead. The value
+must be a JavaScript number within the safe integer range. This orders changes to one row.
+The server still decides which rows belong on a page.
+
 ### Invalidation-only realtime events
 
 An event containing only `{ id }` (for `created`/`updated`/`patched`) is automatically treated as an invalidation rather than overwriting the cached entity. For custom marker payloads, pass `isInvalidationEvent`:

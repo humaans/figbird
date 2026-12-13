@@ -1,4 +1,5 @@
 import test from 'ava'
+import { compareScreens } from './replicationScenarios.js'
 import { interleave, ReferenceScreen } from './replicationModel.js'
 
 test('every legal schedule appears once, preserving dependencies', t => {
@@ -35,4 +36,10 @@ test('a delete reply only drops the intent even when the ID has been reused', t 
   t.is(model.revision, 2)
   t.is(model.visible.find(r => r.id === 1)?.updatedAt, 2)
   t.is(model.page().total, 4)
+})
+
+test('live queries converge to the reference screen across every schedule', async t => {
+  const { cases, failures } = await compareScreens()
+  t.is(cases, 204)
+  t.deepEqual(failures, {})
 })

@@ -1,3 +1,4 @@
+import { sameValue } from '../core/valueEquality.js'
 import type {
   Adapter,
   AdapterConnectionEvent,
@@ -473,6 +474,7 @@ export interface FeathersAdapterOptions {
    * rows up by id. A string `idField` names itself; the default reads `id` or `_id`.
    */
   idFieldName?: string
+  /** Per-row ordering field. Dates compare in milliseconds, numbers compare directly. */
   updatedAtField?: UpdatedAtFieldType
   defaultPageSize?: number
   defaultPageSizeWhenFetchingAll?: number
@@ -628,8 +630,18 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     }
   }
 
-  isInvalidationEvent(event: RealtimeEventContext): boolean {
-    return this.#isInvalidationEvent?.(event) ?? false
+  isInvalidationEvent(event: RealtimeEventContext, current?: unknown): boolean {
+    if (this.#isInvalidationEvent?.(event)) return true
+    // Identical echoes can be merged. A timestamp tie between different values
+    // gives no ordering, even for two patches delivered in the same batch.
+    if (!current || !event.item || (event.type !== 'patched' && event.type !== 'updated'))
+      return false
+    const before = toEpochMs(this.#getUpdatedAt(current))
+    return (
+      before !== null &&
+      before === toEpochMs(this.#getUpdatedAt(event.item)) &&
+      !sameValue(current, event.item)
+    )
   }
 
   #paginationFor(serviceName: string): FeathersPagination | undefined {
