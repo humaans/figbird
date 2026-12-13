@@ -187,6 +187,22 @@ export function cursorPagination({
 
 const OFFSET_PAGINATION: FeathersOffsetPagination = { kind: 'offset' }
 
+interface PendingGet {
+  promise: Promise<unknown>
+  resolve(row: unknown): void
+  reject(error: unknown): void
+}
+
+/** A get with no query and no other params: the only kind a find by ids can stand in for. */
+function isPlainGet(params: FeathersParams<unknown> | undefined): boolean {
+  if (params === undefined) return true
+  return Object.entries(params).every(([key, value]) =>
+    key === 'query'
+      ? value == null || Object.keys(value as object).length === 0
+      : value === undefined,
+  )
+}
+
 /** Upper bound on ids per `findByIds` request, keeping REST URLs under length limits. */
 const FIND_BY_IDS_CHUNK_SIZE = 100
 
@@ -493,6 +509,14 @@ export interface FeathersAdapterOptions {
    * Useful when HTTP reads run separately from an authenticated notification socket.
    */
   connectionEvents?: ConnectionEventsSubscriber
+  /**
+   * Send plain gets of one service that start in the same tick as one find by ids.
+   * Off by default: the server answers them through `find`, which is only right for
+   * a service whose `find` returns the same rows as its `get` to the same caller.
+   * A function chooses per service, to leave out one that has no `find` or whose
+   * `get` does work of its own.
+   */
+  batchGets?: boolean | ((serviceName: string) => boolean)
 }
 
 /**
@@ -515,6 +539,8 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   feathers: FeathersClient
   #idField: IdFieldType
   #idFieldNames: ReadonlySet<string>
+  #batchGets: (serviceName: string) => boolean
+  readonly #getBatches = new Map<string, Map<string | number, PendingGet>>()
   #updatedAtField: UpdatedAtFieldType
   #defaultPageSize: number | undefined
   #defaultPageSizeWhenFetchingAll: number | undefined
@@ -573,6 +599,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       transactions,
       isInvalidationEvent,
       connectionEvents,
+      batchGets = false,
     }: FeathersAdapterOptions = {},
   ) {
     this.feathers = feathers as unknown as FeathersClient
@@ -589,6 +616,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     this.#pagination = pagination
     this.#isInvalidationEvent = isInvalidationEvent
     this.#connectionEvents = connectionEvents
+    this.#batchGets = typeof batchGets === 'function' ? batchGets : () => batchGets
     if (transactions) {
       this.transaction = operations => transactions(this.feathers, operations)
     }
@@ -626,9 +654,61 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (typeof service.get !== 'function') {
       throw new Error(`Method get not found on service ${serviceName}`)
     }
-    const res = await service.get(resourceId, params as FeathersParams)
+    const res = await (this.findByIds && isPlainGet(params) && this.#batchGets(serviceName)
+      ? this.#batchedGet(serviceName, resourceId)
+      : service.get(resourceId, params as FeathersParams))
     // Feathers does not provide useful meta for get; return only the item
     return { data: res }
+  }
+
+  /**
+   * Gets of one service asked for in the same tick go out as one find by ids. A lone
+   * get, and any row the find does not return, is asked for with a real `get`, so a
+   * missing or forbidden row still gets the server's own error.
+   */
+  #batchedGet(serviceName: string, resourceId: string | number): Promise<unknown> {
+    let batch = this.#getBatches.get(serviceName)
+    if (!batch) {
+      const opened = new Map<string | number, PendingGet>()
+      this.#getBatches.set(serviceName, (batch = opened))
+      queueMicrotask(() => {
+        this.#getBatches.delete(serviceName)
+        void this.#sendGetBatch(serviceName, opened)
+      })
+    }
+    let waiting = batch.get(resourceId)
+    if (!waiting) {
+      let resolve!: (row: unknown) => void
+      let reject!: (error: unknown) => void
+      const promise = new Promise<unknown>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      batch.set(resourceId, (waiting = { promise, resolve, reject }))
+    }
+    return waiting.promise
+  }
+
+  async #sendGetBatch(
+    serviceName: string,
+    batch: ReadonlyMap<string | number, PendingGet>,
+  ): Promise<void> {
+    const service = this.#service(serviceName)
+    const found = new Map<string, unknown>()
+    if (batch.size > 1) {
+      try {
+        for (const row of await this.findByIds!(serviceName, [...batch.keys()])) {
+          const id = this.getId(row)
+          if (id !== undefined) found.set(String(id), row)
+        }
+      } catch {
+        // Each get asks for itself below and reports its own error.
+      }
+    }
+    for (const [id, waiting] of batch) {
+      if (found.has(String(id))) waiting.resolve(found.get(String(id)))
+      else service.get!(id).then(waiting.resolve, waiting.reject)
+    }
   }
 
   async #_find(
