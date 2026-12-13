@@ -391,15 +391,9 @@ export class QueryBuilder<
    * and the query classifies local-exact (realtime events merge into the complete
    * set instead of triggering refetches).
    *
-   * Unfiltered, it doubles as the reference-data preload (locations, currencies,
-   * roles, policies): on success the service is marked *fully materialized*, and
-   * any later matcher-decidable find against it — including sorted/limited
-   * windows — is answered locally from the cache with no network roundtrip.
-   *
-   * Filtered (`.where(...).all()`), it fetches the complete slice. Completeness
-   * holds for *this exact query* only — it does not materialize the service, and
-   * narrower reads (a subset of the filter) are separate queries that fetch on
-   * their own.
+   * The list is complete for *this exact query* only. A read of some of the same
+   * rows (a narrower filter, a page) is a separate query that fetches on its own;
+   * a `get` of a row the list holds starts from the cached row.
    *
    * Windowing contradicts "all": `.limit()`/`.skip()` cannot be combined with it
    * (use `.paginate()` for incremental loading). `.orderBy()` is fine — order

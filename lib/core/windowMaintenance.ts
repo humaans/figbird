@@ -6,8 +6,8 @@ import { commitQuery } from './queryRows.js'
 
 import { queryPolicy } from './queryMaintenance.js'
 import {
-  isServerMaintained,
   SERVER_WINDOW_QUERY_FILTERS,
+  isServerMaintained,
   type ClassificationReason,
   type StoredQueryClass,
 } from './queryClassification.js'
@@ -82,14 +82,6 @@ export function isWholeRowAllQuery<TMeta>(query: Query<unknown, TMeta, unknown>)
     queryPolicy(query.maintenance).mergeEvents &&
     !query.config.matcher
   )
-}
-
-/**
- * Whether an unfiltered `.all()` query is realtime-maintained and may become the
- * service's materialized source of truth for local derived reads.
- */
-export function canMaterializeService<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
-  return isCompleteSetQuery(query) && isLocallyMaintainedAllQuery(query)
 }
 
 /**
@@ -254,10 +246,7 @@ export function diffCompleteSet<TMeta>({
  * taken the row out and is now being undone. The client can't tell which, so the list
  * shows the row and asks the server.
  */
-export function isUnprovenJoin(
-  event: ProcessedCacheEvent,
-  matches: (item: unknown) => unknown,
-): boolean {
+function isUnprovenJoin(event: ProcessedCacheEvent, matches: (item: unknown) => unknown): boolean {
   return (
     event.mode === 'optimistic' &&
     event.confirmedItem !== undefined &&
@@ -378,14 +367,14 @@ export function applyVisibleEventToQuery<TMeta>({
   )
 }
 
-function sortQueryRows<TMeta>(rows: unknown[], query: Query<unknown, TMeta, unknown>): unknown[] {
-  return query.maintenance.compare ? rows.sort(query.maintenance.compare) : rows
-}
-
 function windowHasFilter<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
   if ('matcher' in query.config && query.config.matcher !== undefined) return true
   const q = queryOfParams(query.desc.params)
   return q !== undefined && Object.keys(q).some(key => !SERVER_WINDOW_QUERY_FILTERS.has(key))
+}
+
+function sortQueryRows<TMeta>(rows: unknown[], query: Query<unknown, TMeta, unknown>): unknown[] {
+  return query.maintenance.compare ? rows.sort(query.maintenance.compare) : rows
 }
 
 function applyMergeEventToQuery<TMeta>(
@@ -415,7 +404,7 @@ function applyMergeEventToQuery<TMeta>(
         skip: query.maintenance.skip,
         limit: windowLimit(query),
         hasFilter: windowHasFilter(query),
-        tracksTotal: itemAdded(query.state.meta) !== query.state.meta,
+        hidden: query.hiddenRows ?? 0,
       },
       {
         type,
@@ -435,7 +424,19 @@ function applyMergeEventToQuery<TMeta>(
       },
     )
     if (result.type === 'refetch') {
-      if (result.replaceVisible) applyVisibleEventEffect(context, queryId, event, 'replace')
+      if (result.replaceVisible) {
+        applyVisibleEventEffect(context, queryId, event, 'replace')
+      } else if (
+        event.mode === 'optimistic' &&
+        (type === 'removed' || query.maintenance.matches(item) === false)
+      ) {
+        // The user's own write took the row away: hide it now, one row short, and
+        // not when the server answers. A change from elsewhere keeps the page whole.
+        if (applyVisibleEventEffect(context, queryId, event, 'remove')) {
+          const hidden = service.queries.get(queryId)!
+          commitQuery(service, { ...hidden, hiddenRows: (hidden.hiddenRows ?? 0) + 1 })
+        }
+      }
       return 'reconcile'
     }
     if (result.type === 'noop') {
@@ -460,7 +461,9 @@ function applyMergeEventToQuery<TMeta>(
       },
     })
     touch(queryId)
-    return 'applied'
+    return result.metaOp === 'added' && isUnprovenJoin(event, query.maintenance.matches)
+      ? 'reconcile'
+      : 'applied'
   }
 
   // When the server has returned a row the filter rejects, the filter cannot say
@@ -551,15 +554,6 @@ export function updateQueriesFromEvents<TMeta>({
         event.mode === 'server' &&
         event.source === 'fetch'
       ) {
-        if (
-          classification === 'server-window' &&
-          service.materialized &&
-          service.materialized?.queryId === excludeQueryId
-        ) {
-          serverMaintainedQueriesToRefetch.add(queryId)
-          onEffect?.(queryId, 'reconcile')
-          continue
-        }
         // New fetch rows may already be counted in another server page's total.
         // Only reconcile known membership when a previously visible row changes.
         if (!visible || query.maintenance.isProjection) continue

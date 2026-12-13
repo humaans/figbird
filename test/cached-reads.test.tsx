@@ -6,12 +6,11 @@
  * query.
  */
 import test from 'ava'
-import { EventEmitter } from 'node:events'
 import { Suspense } from 'react'
-import { createHooks, createSchema, FeathersAdapter, Figbird, service } from '../lib'
+import { createHooks, createSchema, service } from '../lib'
 import { TestClock, flushTasks } from './clock.js'
 import { dom, it } from './dom.js'
-import { createTestApp, mockFeathers, waitFor, type TestItem } from './helpers'
+import { createTestApp, waitFor, type TestItem } from './helpers'
 import { deferred } from './mutation-test-helpers'
 
 interface Person extends TestItem {
@@ -174,18 +173,6 @@ test('a cache-first read skips the request only for a row a query vouches for', 
   t.is(people.counts.get, 1)
 })
 
-test('get(id) on a materialized service starts from the cache', async t => {
-  const { figbird, people } = createApp()
-  await load(t, figbird.query(q.people.all()))
-
-  const detail = figbird.query(q.people.get(3))
-  t.teardown(detail.subscribe(() => {}, { staleTime: 0 }))
-  t.like(detail.getSnapshot(), { status: 'success', data: alan })
-
-  await waitFor(() => !detail.getSnapshot().isFetching, 'the local revalidation')
-  t.is(people.counts.get, 0, 'the complete local set answers the revalidation too')
-})
-
 test('a conditional get starts from the cache only when the cached row matches', async t => {
   const { figbird, people } = createApp()
   await load(t, figbird.query(q.people.limit(2)))
@@ -296,54 +283,6 @@ test('cache-seeded reads end on the row a successful mutation returns', async t 
   t.is(people.counts.get, 0)
 })
 
-test('paged reads of a materialized service start from the local answer', async t => {
-  const { figbird, people } = createApp()
-  await load(t, figbird.query(q.people.all()))
-  const names = (rows: Iterable<Person | undefined> | null | undefined) =>
-    [...(rows ?? [])].map(person => person?.name)
-
-  const paged = figbird.query(q.people.orderBy('name').paginate({ pageSize: 2 }))
-  t.teardown(paged.subscribe(() => {}))
-  t.is(paged.getSnapshot().status, 'success')
-  t.deepEqual(names(paged.getSnapshot().data), ['Ada', 'Alan'])
-  paged.loadMore()
-  t.deepEqual(names(paged.getSnapshot().data), ['Ada', 'Alan', 'Grace'])
-
-  const windowed = figbird.window(q.people.orderBy('name'), {
-    pageSize: 2,
-    preloadPages: 0,
-    maxPages: 4,
-  })
-  const range = { start: 0, end: 3 }
-  t.teardown(windowed.subscribe(() => {}, { range }))
-  const visible = () => {
-    const snapshot = windowed.getSnapshot(range)
-    return [0, 1, 2].map(index => snapshot.data.get(index)?.name)
-  }
-  t.is(windowed.getSnapshot(range).status, 'success')
-  t.deepEqual(visible(), ['Ada', 'Alan', 'Grace'])
-
-  // Realtime keeps moving rows through pages that never had a request of their own.
-  await people.create({ id: 4, name: 'Aaron', status: 'active', teamId: 1, managerId: null })
-  await people.remove(3)
-  await flushTasks()
-  t.deepEqual(names(paged.getSnapshot().data), ['Aaron', 'Ada', 'Grace'])
-  t.deepEqual(visible(), ['Aaron', 'Ada', 'Grace'])
-  t.is(people.counts.find, 1, 'only the .all() itself was fetched')
-})
-
-test('a find on a materialized service starts from the local answer', async t => {
-  const { figbird, teams } = createApp()
-  await load(t, figbird.query(q.teams.all()))
-
-  const named = figbird.query(q.teams.where({ name: 'Compilers' }).orderBy('name'))
-  t.teardown(named.subscribe(() => {}))
-  t.like(named.getSnapshot(), { status: 'success', isFetching: false, data: [compilers] })
-
-  await flushTasks()
-  t.is(teams.counts.find, 1, 'only the .all() itself was fetched')
-})
-
 test('a relation to rows other queries loaded needs no request', async t => {
   const { figbird, people, teams } = createApp()
   await load(t, figbird.query(q.people.limit(2)))
@@ -394,73 +333,6 @@ test('a many relation still asks the server which rows belong', async t => {
   t.is(people.counts.find, finds + 1)
 })
 
-test('get(id) of a row a filtered .all() holds needs no request, however old', async t => {
-  const clock = new TestClock()
-  const { figbird, people } = createApp(clock)
-  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-
-  // Realtime keeps every row of a complete list current, so age is no reason to ask.
-  await clock.advance(10 * 60_000)
-  const detail = figbird.query(q.people.get(3))
-  t.teardown(detail.subscribe(() => {}))
-  t.like(detail.getSnapshot(), { status: 'success', data: alan })
-  await flushTasks()
-  t.like(detail.getSnapshot(), { isFetching: false, data: alan })
-  t.is(people.counts.get, 0)
-
-  // A row outside the list's filter is not vouched for.
-  const outside = figbird.query(q.people.get(2))
-  t.teardown(outside.subscribe(() => {}))
-  await waitFor(() => outside.getSnapshot().status === 'success', 'the row outside the list')
-  t.is(people.counts.get, 1)
-})
-
-test('a find that narrows a filtered .all() is answered from it', async t => {
-  const { figbird, people } = createApp()
-  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-  const finds = people.counts.find
-
-  const team = figbird.query(q.people.where({ status: 'active', teamId: 2 }).orderBy('id').all())
-  t.teardown(team.subscribe(() => {}))
-  t.like(team.getSnapshot(), { status: 'success', isFetching: false, data: [alan] })
-  const page = figbird.query(q.people.where({ status: 'active' }).orderBy('name', 'desc').limit(1))
-  t.teardown(page.subscribe(() => {}))
-  t.like(page.getSnapshot(), { status: 'success', isFetching: false, data: [alan] })
-  await flushTasks()
-  t.is(people.counts.find, finds)
-
-  // Realtime changes reach the narrower find through the list, with no request.
-  const edsger: Person = { id: 4, name: 'Edsger', status: 'active', teamId: 2, managerId: 1 }
-  await people.create(edsger)
-  await people.patch(3, { status: 'archived' })
-  await waitFor(() => team.getSnapshot().data?.[0]?.id === 4, 'the realtime changes')
-  t.like(team.getSnapshot().data, [edsger])
-  t.is(people.counts.find, finds)
-})
-
-test("a find that keeps some of a filtered .all() list's values is answered from it", async t => {
-  const { figbird, people } = createApp()
-  await load(t, figbird.query(q.people.where({ status: { $in: ['active', 'archived'] } }).all()))
-  const finds = people.counts.find
-
-  for (const [filter, expected] of [
-    [{ status: 'archived' }, [grace]],
-    [{ status: { $in: ['active'] } }, [ada, alan]],
-    [{ status: { $in: ['archived', 'active'] }, teamId: 2 }, [alan]],
-  ] as const) {
-    const ref = figbird.query(q.people.where(filter).all())
-    t.teardown(ref.subscribe(() => {}))
-    t.like(ref.getSnapshot(), { status: 'success', data: expected }, JSON.stringify(filter))
-  }
-
-  // A value outside the list's is not narrower, so the server is asked.
-  const wider = figbird.query(q.people.where({ status: { $in: ['active', 'invited'] } }).all())
-  t.teardown(wider.subscribe(() => {}))
-  t.is(wider.getSnapshot().status, 'loading')
-  await flushTasks()
-  t.is(people.counts.find, finds + 1)
-})
-
 test('a find that drops or changes a condition of a filtered .all() still fetches', async t => {
   const { figbird, people } = createApp()
   await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
@@ -474,33 +346,6 @@ test('a find that drops or changes a condition of a filtered .all() still fetche
     t.teardown(ref.subscribe(() => {}))
   }
   await flushTasks()
-  t.is(people.counts.find, finds + 2)
-})
-
-test('a find answered from a filtered .all() follows it when it refetches', async t => {
-  const { figbird, people } = createApp()
-  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-  const team = await load(
-    t,
-    figbird.query(q.people.where({ status: 'active', teamId: 1 }).orderBy('id').all()),
-  )
-  t.deepEqual(team.getSnapshot().data, [ada])
-  const finds = people.counts.find
-
-  // A change no event announced, such as one made while disconnected.
-  people.data[3] = { ...alan, teamId: 1 }
-  figbird.refetch('people')
-  await waitFor(() => team.getSnapshot().data?.length === 2, 'the refetched list')
-  t.deepEqual(team.getSnapshot().data, [ada, { ...alan, teamId: 1 }])
-  await flushTasks()
-  t.is(people.counts.find, finds + 1, 'the narrower list waits for the list it narrows')
-
-  // A row deleted with no event is simply missing from the list's response, so only
-  // recomputing from the list's new rows drops it when the list alone refetches.
-  delete people.data[3]
-  active.refetch()
-  await waitFor(() => team.getSnapshot().data?.length === 1, 'the deleted row to go')
-  t.deepEqual(team.getSnapshot().data, [ada])
   t.is(people.counts.find, finds + 2)
 })
 
@@ -541,55 +386,6 @@ test('a get created before its filtered .all() also asks the server for a droppe
   t.is(people.counts.get, gets + 1)
 })
 
-test('a row a filtered .all() dropped is not served from another list holding it', async t => {
-  const { figbird, people } = createApp()
-  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-  const team = await load(t, figbird.query(q.people.where({ teamId: 2 }).all()))
-  const detail = await load(t, figbird.query(q.people.get(3)))
-  t.is(people.counts.get, 0)
-
-  // Alan is archived with no event: still in his team's list, gone from the active one.
-  people.data[3] = { ...alan, status: 'archived' }
-  active.refetch()
-  await waitFor(
-    () =>
-      detail.getSnapshot().data?.status === 'archived' &&
-      !team.getSnapshot().isFetching &&
-      !detail.getSnapshot().isFetching,
-    'the get to follow the server',
-  )
-  t.like(team.getSnapshot().data, [{ id: 3, status: 'archived' }])
-})
-
-test('a $select response does not make a dropped row trusted again', async t => {
-  const { figbird, people } = createApp()
-  const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-  await load(t, figbird.query(q.people.where({ teamId: 2 }).all()))
-
-  // Hold the team list's own refetch, so only the projection reaches the server.
-  const release = deferred<void>()
-  const find = people.find.bind(people)
-  people.find = async (params: { query?: Record<string, unknown> }) => {
-    if (params?.query?.teamId === 2 && !params.query.$select) await release.promise
-    return find(params)
-  }
-  t.teardown(() => release.resolve())
-
-  people.data[3] = { ...alan, status: 'archived' }
-  active.refetch()
-  await waitFor(() => !active.getSnapshot().isFetching, 'the list refetch')
-  await load(t, figbird.query(q.people.get(3).where({ $select: ['id', 'name'] })))
-
-  // The get waits for the team list, which still holds the row, to answer it.
-  const detail = await load(t, figbird.query(q.people.get(3)))
-  release.resolve()
-  await waitFor(
-    () => (detail.getSnapshot().data as { status?: string } | null)?.status === 'archived',
-    'the get to follow the server',
-  )
-  t.pass()
-})
-
 test('a snapshot is not refetched when a list it could be answered from refetches', async t => {
   const { figbird, people } = createApp()
   const active = await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
@@ -606,54 +402,6 @@ test('a snapshot is not refetched when a list it could be answered from refetche
   await flushTasks()
   t.is(people.counts.find, finds + 1, 'only the list itself was refetched')
   t.is(frozen.getSnapshot().data, before)
-})
-
-test('reads answered from a filtered .all() ask the server when its reconnect refetch fails', async t => {
-  const feathers = mockFeathers(
-    { people: { data: { 1: ada, 2: grace, 3: alan } } },
-    { queryAwareFind: true },
-  )
-  const io = new EventEmitter()
-  ;(feathers as unknown as { io: EventEmitter }).io = io
-  const figbird = new Figbird({
-    schema,
-    adapter: new FeathersAdapter(feathers),
-    eventBatchInterval: 0,
-    reconcileCooldown: 0,
-    reconnectJitter: 0,
-    retry: false,
-  })
-  t.teardown(() => figbird.dispose())
-  const people = feathers.service('people')
-  await load(t, figbird.query(q.people.where({ status: 'active' }).all()))
-  const team = await load(
-    t,
-    figbird.query(q.people.where({ status: 'active', teamId: 2 }).orderBy('id').all()),
-  )
-  const detail = await load(t, figbird.query(q.people.get(3)))
-  t.is(people.counts.get, 0)
-
-  // Missed while disconnected; then the list's own refetch fails.
-  people.data[3] = { ...alan, name: 'Alan T.' }
-  const find = people.find.bind(people)
-  let failed = false
-  people.find = async (params: { query?: Record<string, unknown> }) => {
-    const query = params?.query ?? {}
-    if (!failed && query.status === 'active' && query.teamId === undefined) {
-      failed = true
-      throw new Error('offline')
-    }
-    return find(params)
-  }
-  io.emit('reconnect')
-  await waitFor(
-    () =>
-      detail.getSnapshot().data?.name === 'Alan T.' &&
-      team.getSnapshot().data?.[0]?.name === 'Alan T.',
-    'the reads to follow the server',
-  )
-  // The get waited for the narrower list's own refetch rather than asking too.
-  t.is(people.counts.get, 0)
 })
 
 test('a find pinned to ids is as fresh as its oldest row', async t => {
@@ -778,20 +526,12 @@ test('cache-seeded finds follow a failed optimistic mutation back', async t => {
     pinned.getSnapshot().data?.map(team => team.name),
     ['Optimistic', 'Doomed'],
   )
-  const firstByName = figbird.query(q.teams.orderBy('name').limit(1))
-  t.teardown(firstByName.subscribe(() => {}))
-  t.deepEqual(
-    firstByName.getSnapshot().data?.map(team => team.name),
-    ['Compilers'],
-  )
-
   patchGate.reject(new Error('rejected'))
   createGate.reject(new Error('rejected'))
   await t.throwsAsync(patch, { message: 'rejected' })
   await t.throwsAsync(create, { message: 'rejected' })
   await flushTasks()
   t.deepEqual(pinned.getSnapshot().data, [engines])
-  t.deepEqual(firstByName.getSnapshot().data, [compilers])
 })
 
 it('useQuery(get(id)) renders rows a list loaded without suspending', async t => {

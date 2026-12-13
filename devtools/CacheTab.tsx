@@ -50,7 +50,7 @@ const CACHE_ROW_HEIGHT = 29
 const CACHE_HEADER_HEIGHT = 30
 const CACHE_ROW_OVERSCAN = 16
 const CACHE_SERVICE_SIDEBAR_WIDTH = 280
-const CACHE_SERVICE_GRID = 'minmax(0, 1fr) 32px 50px 14px'
+const CACHE_SERVICE_GRID = 'minmax(0, 1fr) 32px 50px'
 
 export interface DevtoolsCacheEditor {
   update(
@@ -228,7 +228,6 @@ export function CacheTab({
           <span>service</span>
           <span style={{ textAlign: 'right' }}>items</span>
           <span style={{ textAlign: 'right' }}>size</span>
-          <span />
         </div>
         <button
           type='button'
@@ -246,7 +245,6 @@ export function CacheTab({
           >
             {formatBytes(totalSize)}
           </span>
-          <span />
         </button>
         {orderedServices.map(item => {
           const selectedService = item.serviceName === serviceName
@@ -278,28 +276,6 @@ export function CacheTab({
                 style={{ color: colors.faint, textAlign: 'right', whiteSpace: 'nowrap' }}
               >
                 {formatBytes(serviceSizes.get(item.serviceName) ?? 0)}
-              </span>
-              <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                {item.materialized ? (
-                  <svg
-                    aria-label='Complete cached set'
-                    role='img'
-                    viewBox='0 0 12 12'
-                    width='12'
-                    height='12'
-                    style={{ color: colors.green, flex: '0 0 auto' }}
-                  >
-                    <circle cx='6' cy='6' r='5' fill='currentColor' />
-                    <path
-                      d='m3.6 6 1.5 1.5 3.3-3.3'
-                      fill='none'
-                      stroke={colors.bg}
-                      strokeLinecap='round'
-                      strokeLinejoin='round'
-                      strokeWidth='1.3'
-                    />
-                  </svg>
-                ) : null}
               </span>
             </button>
           )

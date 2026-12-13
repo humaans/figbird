@@ -798,8 +798,7 @@ export class RelationalQueryRef<
     const config: QueryConfig<unknown, unknown> & QueryLifecycleConfig = {
       realtime: this.#realtimeMode,
       fetchPolicy: 'swr',
-      // .all() fetches every page (rootAllPages — shared with explain()); when
-      // unfiltered, success marks the service fully materialized.
+      // .all() fetches every page (rootAllPages — shared with explain()).
       ...(rootAllPages(this.#ast.kind) ? { allPages: true } : {}),
       ...(this.#ast.kind !== 'get' ? matcherConfig : {}),
       ...(server ? { server: true } : {}),

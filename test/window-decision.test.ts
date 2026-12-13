@@ -41,6 +41,18 @@ const cases: {
   expected: WindowDecision
 }[] = [
   {
+    name: 'asks the server about a created row another fetch already cached',
+    state: firstPage,
+    change: { type: 'created', item: later, previousItem: later, itemId: '4', hasItem: false },
+    expected: { type: 'refetch' },
+  },
+  {
+    name: 'treats a page with a hidden row as full, not as the whole set',
+    state: { rows: Object.freeze([one]), skip: 0, limit: 2, hidden: 1 },
+    change: { type: 'removed', item: four, previousItem: four, itemId: '4', hasItem: false },
+    expected: { type: 'refetch' },
+  },
+  {
     name: 'patches a visible row in place when sort keys stay unchanged',
     state: firstPage,
     change: { type: 'patched', item: patched, previousItem: one, itemId: '1', hasItem: true },

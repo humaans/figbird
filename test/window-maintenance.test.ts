@@ -127,19 +127,6 @@ test('in-place patch of a visible row merges without a refetch', async t => {
   unsub()
 })
 
-test('patch moving a visible row within the window re-places it locally', async t => {
-  const { figbird, notes } = createApp()
-  const { texts, unsub } = await watch(figbird, { $sort: { rank: 1 }, $limit: 3 })
-  const finds = notes.counts.find
-
-  serverPatch(notes, { id: 1, text: 'a2', rank: 2.5, tag: 'x', updatedAt: 2 })
-  await settle()
-
-  t.is(notes.counts.find, finds)
-  t.deepEqual(texts(), ['b', 'a2', 'c'])
-  unsub()
-})
-
 test('patch moving a visible row past a full window refetches', async t => {
   for (const limit of [1, 3]) {
     const { figbird, notes } = createApp()
@@ -375,17 +362,75 @@ test('removal of a visible row from a full window refetches', async t => {
   unsub()
 })
 
-test('removal of an invisible matching row adjusts total only', async t => {
+test('a full page keeps its rows until the refetch a removal or filter-out caused lands', async t => {
+  for (const change of ['remove', 'filter out'] as const) {
+    const { figbird, notes } = createApp()
+    const { texts, total, unsub } = await watch(figbird, {
+      tag: 'x',
+      $sort: { rank: 1 },
+      $limit: 3,
+    })
+    const find = notes.find.bind(notes)
+    let release = (): void => {}
+    const held = new Promise<void>(resolve => (release = resolve))
+    notes.find = (async (params?: Parameters<typeof find>[0]) => {
+      await held
+      return find(params)
+    }) as typeof notes.find
+
+    if (change === 'remove') serverRemove(notes, 2)
+    else serverPatch(notes, { id: 2, text: 'b', rank: 2, tag: 'y', updatedAt: 2 })
+    await settle()
+    t.deepEqual(texts(), ['a', 'b', 'c'], `${change}: the page is unchanged while it asks`)
+    t.is(total(), 4)
+
+    release()
+    await settle()
+    t.deepEqual(texts(), ['a', 'c', 'd'], `${change}: the new page replaces it whole`)
+    t.is(total(), 3)
+    unsub()
+  }
+})
+
+test("a full page hides a row the user's own write removed, before the server answers", async t => {
+  for (const change of ['remove', 'filter out'] as const) {
+    const { figbird, notes } = createApp()
+    const { texts, unsub } = await watch(figbird, { tag: 'x', $sort: { rank: 1 }, $limit: 3 })
+    let release = (): void => {}
+    const held = new Promise<void>(resolve => (release = resolve))
+    const remove = notes.remove.bind(notes)
+    const patch = notes.patch.bind(notes)
+    notes.remove = (async (...args: Parameters<typeof remove>) => {
+      await held
+      return remove(...args)
+    }) as typeof notes.remove
+    notes.patch = (async (...args: Parameters<typeof patch>) => {
+      await held
+      return patch(...args)
+    }) as typeof notes.patch
+
+    const write =
+      change === 'remove' ? figbird.m.notes.remove(2) : figbird.m.notes.patch(2, { tag: 'y' })
+    await settle()
+    t.deepEqual(texts(), ['a', 'c'], `${change}: hidden while the write is pending`)
+
+    release()
+    await write
+    await settle()
+    t.deepEqual(texts(), ['a', 'c', 'd'], `${change}: the server fills the page`)
+    unsub()
+  }
+})
+
+test('removal of a matching row after a full first page asks the server', async t => {
   const { figbird, notes } = createApp()
   const { texts, total, unsub } = await watch(figbird, { $sort: { rank: 1 }, $limit: 3 })
   const finds = notes.counts.find
 
-  // Row 4 lives beyond the window and was never cached — the removed event
-  // carries the full record, which proves it matched and sorted past the window.
   serverRemove(notes, 4)
   await settle()
 
-  t.is(notes.counts.find, finds)
+  t.is(notes.counts.find, finds + 1)
   t.deepEqual(texts(), ['a', 'b', 'c'])
   t.is(total(), 3)
   unsub()
@@ -578,32 +623,6 @@ test('an observed default cap survives a complete refetch and bounds subsequent 
   t.is(inspected.realtimeStrategy, 'refetch')
 })
 
-test('a find served from a complete local collection keeps its observed default cap', async t => {
-  const { figbird, notes } = createApp({ defaultLimit: 2, defaultSort: { rank: 1 } })
-  const { texts, total, unsub, refetch } = await watch(figbird, { tag: 'x' })
-  t.teardown(unsub)
-  const all = figbird.query(figbird.q.notes.all())
-  t.teardown(all.subscribe(() => {}))
-  await settle()
-  const finds = notes.counts.find
-
-  refetch()
-  await settle()
-  t.deepEqual(texts(), ['a', 'b'])
-  t.is(total(), 4)
-  t.is(notes.counts.find, finds)
-  t.deepEqual(figbird.inspect().find(row => row.query?.tag === 'x')?.classificationReasons, [
-    { code: 'window-filter', detail: 'observed server page cap: 2' },
-  ])
-
-  // Realtime events on the materialized service must also respect the observed page cap.
-  serverCreate(notes, { id: 5, text: 'e', rank: 5, tag: 'x', updatedAt: 1 })
-  await settle()
-  t.deepEqual(texts(), ['a', 'b'])
-  t.is(total(), 5)
-  t.is(notes.counts.find, finds)
-})
-
 test('server page cap: an in-place patch still merges without a refetch', async t => {
   for (const query of [{ $sort: { rank: 1 } }, { tag: 'x' }]) {
     const { figbird, notes } = createApp({ defaultLimit: 2 })
@@ -631,21 +650,6 @@ test('server page cap: a $skip page without $limit is capped past its offset', a
 
   t.is(notes.counts.find, finds + 1)
   t.deepEqual(texts(), ['c', 'd'])
-  unsub()
-})
-
-test('server page cap: a $skip page reaching the end of the result is complete', async t => {
-  const { figbird, notes } = createApp({ defaultLimit: 2 })
-  const { texts, unsub } = await watch(figbird, { $sort: { rank: 1 }, $skip: 2 })
-  t.deepEqual(texts(), ['c', 'd'])
-  const finds = notes.counts.find
-
-  // total (4) = $skip (2) + rows (2): nothing lies past the page.
-  serverRemove(notes, 4)
-  await settle()
-
-  t.is(notes.counts.find, finds)
-  t.deepEqual(texts(), ['c'])
   unsub()
 })
 
@@ -918,39 +922,6 @@ test('inactive realtime: refetch query marks pending on events and refetches on 
   t.teardown(unsub2)
   await settle()
   t.is(notes.counts.find, 2)
-})
-
-test('local materialized read does not double-count meta.total during an in-flight optimistic create', async t => {
-  const { figbird, notes } = createApp()
-  t.teardown(() => figbird.dispose())
-
-  // Materialize `notes` via .all() (4 seeded rows).
-  const allRef = figbird.query(figbird.q.notes.all())
-  const unsubAll = allRef.subscribe(() => {})
-  t.teardown(unsubAll)
-  await settle()
-  t.is(allRef.getSnapshot().data?.length, 4)
-
-  // Hold an optimistic off-page create in flight so service.entities has 5 rows.
-  const gate = deferred<Note>()
-  notes.create = (() => gate.promise) as never
-  const pendingCreate = figbird.m.notes.create({
-    id: 5,
-    text: 'e',
-    rank: 5,
-    tag: 'x',
-    updatedAt: 2,
-  })
-
-  const findsBefore = notes.counts.find
-  const { texts, total, unsub } = await watch(figbird, { $sort: { rank: 1 }, $limit: 2 })
-  t.teardown(unsub)
-  t.is(notes.counts.find, findsBefore, 'answered locally from the materialized service')
-  t.deepEqual(texts(), ['a', 'b'])
-  t.is(total(), 5, 'optimistic off-page create must not be double-counted in meta.total')
-
-  gate.resolve({ id: 5, text: 'e', rank: 5, tag: 'x', updatedAt: 2 })
-  await pendingCreate
 })
 
 test('uncached patch refetches filtered full/$limit: 0 windows but not unfiltered ones', async t => {
