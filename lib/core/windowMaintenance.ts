@@ -5,7 +5,6 @@ import { commitQuery } from './queryRows.js'
 
 import { queryPolicy } from './queryMaintenance.js'
 import {
-  SERVER_WINDOW_QUERY_FILTERS,
   isServerMaintained,
   type ClassificationReason,
   type StoredQueryClass,
@@ -14,7 +13,6 @@ import { ItemRemovedError } from './errors.js'
 import {
   entityKey,
   isFetchedValue,
-  isIdOnlyPayload,
   type EntityKey,
   type ItemId,
   queryOfParams,
@@ -261,12 +259,6 @@ export function reportedTotal(meta: unknown): number | undefined {
   return typeof meta.total === 'number' && meta.total >= 0 ? meta.total : undefined
 }
 
-function windowHasFilter<TMeta>(query: Query<unknown, TMeta, unknown>): boolean {
-  if ('matcher' in query.config && query.config.matcher !== undefined) return true
-  const q = queryOfParams(query.desc.params)
-  return q !== undefined && Object.keys(q).some(key => !SERVER_WINDOW_QUERY_FILTERS.has(key))
-}
-
 function sortQueryRows<TMeta>(rows: unknown[], query: Query<unknown, TMeta, unknown>): unknown[] {
   return query.maintenance.compare ? rows.sort(query.maintenance.compare) : rows
 }
@@ -278,19 +270,28 @@ type QueryDecision =
   | (Extract<WindowDecision, { type: 'update' }> & { fillGap?: boolean })
 
 /** What can establish whether a window counted this row before the change? */
-function windowHistory(event: ProcessedCacheEvent, hasFilter: boolean, sentAt = 0) {
+function windowHistory(
+  event: ProcessedCacheEvent,
+  filterKeys: readonly string[] | null,
+  sentAt = 0,
+) {
   if (event.type === 'removed') {
-    // A verified omission proves absence now. Its payload is an old cached
-    // copy, unlike a full removal event carrying the row the server deleted.
+    // A verified omission carries an old cached copy.
     if (event.mode === 'server' && event.source === 'fetch') return { previousItem: null }
-    if (!isIdOnlyPayload(event.item)) return { previousItem: event.item }
+    // Removal notifications can include metadata but omit the fields we filter on.
+    // Only use the payload when it can answer this particular filter.
+    const { item } = event
+    if (item != null && filterKeys?.every(key => Object.hasOwn(item, key)))
+      return { previousItem: item }
   }
   const { previousItem, previousSource } = event
   return {
     previousItem,
     previousUnconfirmed:
       previousSource === 'stale' ||
-      (hasFilter && typeof previousSource === 'object' && previousSource.fetchTick > sentAt),
+      (filterKeys?.length !== 0 &&
+        typeof previousSource === 'object' &&
+        previousSource.fetchTick > sentAt),
   }
 }
 
@@ -356,20 +357,20 @@ function decideQueryChange<TMeta>(
         (compare && query.rows.data.length && compare(previousItem, query.rows.data.at(-1)) < 0))
     )
       return { type: 'reconcile' }
-    const hasFilter = windowHasFilter(query)
+    const { filterKeys } = queryPolicy(query.maintenance)
     const result = maintainWindow(
       {
         rows: query.rows.data,
         skip: query.maintenance.skip,
         limit: windowLimit(query),
-        hasFilter,
+        hasFilter: filterKeys?.length !== 0,
         hidden: query.hiddenRows ?? 0,
         total: reportedTotal(query.state.meta),
       },
       {
         type,
         item,
-        ...windowHistory(event, hasFilter, query.membershipSentAt),
+        ...windowHistory(event, filterKeys, query.membershipSentAt),
         itemId,
         hasItem,
       },

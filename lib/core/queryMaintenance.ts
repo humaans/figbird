@@ -29,6 +29,8 @@ export interface QueryMaintenance {
 /** Immutable execution rules kept out of subscriber-visible query state. */
 interface QueryPolicy {
   classificationReasons: readonly Readonly<ClassificationReason>[]
+  /** Top-level filter keys, or null when a custom matcher decides which fields matter. */
+  filterKeys: readonly string[] | null
   responseMode: FetchResponseMode
   /** Preferred row ownership; missing IDs still force a query to retain its own values. */
   rowSource: 'entities' | 'values'
@@ -127,6 +129,8 @@ export function compileQueryMaintenance({
     isProjection,
   }
   policies.set(maintenance, {
+    filterKeys:
+      'matcher' in config && config.matcher !== undefined ? null : Object.keys(filters ?? {}),
     classificationReasons: Object.freeze(
       (classification !== 'get' ? explanation.reasons : []).map(reason => Object.freeze(reason)),
     ),

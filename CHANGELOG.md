@@ -1,5 +1,9 @@
 # Figbird Changelog
 
+## 0.26.1
+
+- Filtered counts and page totals now refresh when a removal event omits filter fields.
+
 ## 0.26.0
 
 ### Upgrading
