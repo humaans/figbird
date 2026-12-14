@@ -80,6 +80,9 @@ test('compiled policies preserve the original rules in all 1,024 combinations', 
               t.deepEqual(
                 queryPolicy(maintenance),
                 {
+                  filterKeys: Object.keys(query).filter(
+                    key => !['$limit', '$skip', '$sort'].includes(key),
+                  ),
                   classificationReasons:
                     classification !== 'get'
                       ? explainQueryNode(query, {
