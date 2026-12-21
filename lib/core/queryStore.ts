@@ -92,7 +92,7 @@ interface ServiceBatch {
   // Lane changes already advanced the replica. Only their query effects remain.
   applied: ProcessedCacheEvent[]
   confirmed: ProcessedServerEvent[]
-  invalidations: QueryInvalidation[]
+  invalidations: RealtimeInvalidation[]
 }
 
 /** A transaction projects all its writes before any filter runs. Save the
@@ -303,7 +303,7 @@ export class QueryStore<
             }
           } else {
             replica.invalidate()
-            invalidations.push({ mode: 'service', serviceName })
+            invalidations.push({ mode: 'invalidation', serviceName, ...(cause ? { cause } : {}) })
           }
           this.#flushEvents()
         },
@@ -719,7 +719,7 @@ export class QueryStore<
     return subscribe(this.#invalidationListeners, fn)
   }
 
-  /** Subscribe to realtime notifications that deliberately bypassed the entity cache. */
+  /** Automatic refreshes only. Manual service refreshes already fetch cursor pages. */
   subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void {
     return this.subscribeToInvalidations(event => {
       if (event.mode === 'invalidation') fn(event)
@@ -1532,7 +1532,7 @@ export class QueryStore<
 
   #planInvalidations(
     serviceName: string,
-    invalidations: readonly QueryInvalidation[],
+    invalidations: readonly RealtimeInvalidation[],
     requests: RefreshPlan,
   ): void {
     if (!invalidations.length) return
@@ -1542,16 +1542,12 @@ export class QueryStore<
       if (queryPolicy(query.maintenance).realtimeStrategy === 'manual') continue
       for (const event of invalidations) {
         if (
-          event.mode === 'invalidation' &&
+          event.itemId !== undefined &&
           query.desc.method === 'get' &&
           entityKey(query.desc.resourceId) !== event.itemId
         )
           continue
-        this.#planRefresh(
-          requests,
-          query.queryId,
-          event.mode === 'invalidation' ? event.cause : undefined,
-        )
+        this.#planRefresh(requests, query.queryId, event.cause)
       }
     }
   }

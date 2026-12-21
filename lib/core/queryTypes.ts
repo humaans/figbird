@@ -143,11 +143,12 @@ export function isFetchedValue(event: ProcessedCacheEvent): boolean {
   return event.mode === 'server' && event.source === 'fetch' && event.type !== 'removed'
 }
 
-/** A realtime notification that carries identity but no cacheable entity value. */
+/** A write or realtime notification without a cacheable entity value.
+ * An unknown ID affects every live read, including managed cursor pages. */
 export interface RealtimeInvalidation {
   mode: 'invalidation'
   serviceName: string
-  itemId: EntityKey
+  itemId?: EntityKey
   cause?: TraceCause
 }
 

@@ -438,7 +438,7 @@ export class MutationExecutor {
       hooks: {
         // Apply the cache update before ending the tracker entry, so by the time a
         // `useMutating` subscriber sees "not busy" the data is already in the cache.
-        onSuccess: (item, { cause }) => this.#publishReply(desc, item, cause),
+        onSuccess: (item, { cause }) => this.#publishReply(desc, item, cause, optimisticItem),
         onError: (_error, { mutationId, cause }) => {
           if (!optimistic) return
           rollback(cause)
@@ -478,14 +478,29 @@ export class MutationExecutor {
 
   /** Direct and bulk writes use the same reply contract as record lanes.
    * With no ID in the answer a server-assigned ID may be unknown to us. */
-  #publishReply(desc: MutationDescriptor, item: unknown, cause?: TraceCause): void {
+  #publishReply(
+    desc: MutationDescriptor,
+    item: unknown,
+    cause?: TraceCause,
+    drafts?: unknown,
+  ): void {
     const items = Array.isArray(item) ? item : [item]
-    if (items.some(row => needsMutationRead(desc, row, this.#peekId))) {
+    if (!items.length || items.some(row => needsMutationRead(desc, row, this.#peekId))) {
+      // Batch creates have no per-ID lane to retire the drafts. Drop only
+      // those exact objects so a realtime confirmation always wins.
+      if (Array.isArray(drafts)) {
+        const replica = this.#cache.replica(desc.serviceName)
+        for (const draft of drafts) {
+          const id = this.#peekId(draft)
+          if (id !== undefined && replica.getSynced(entityKey(id)) === draft)
+            replica.deleteSynced(entityKey(id))
+        }
+      }
       const ids = items.map(this.#peekId)
       const known = ids.filter(id => id !== undefined)
       this.#cache.invalidate(
         desc.serviceName,
-        known.length === ids.length ? known : undefined,
+        known.length && known.length === ids.length ? known : undefined,
         cause,
       )
       return

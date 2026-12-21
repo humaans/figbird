@@ -307,6 +307,16 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       if (current !== undefined) state.lastPresent = current
     } else {
       visibleEvent = this.#reproject(state, previous, authoritativeEvent, entry)
+      // Retiring a draft after a successful write is not a deletion. Existing
+      // readers keep their last snapshot while the full row is on its way.
+      if (
+        outcome.ok &&
+        recheck &&
+        !superseded &&
+        !authoritativeEvent &&
+        visibleEvent?.type === 'removed'
+      )
+        visibleEvent = null
       // A patch without a cached base can have no visible optimistic value.
       // Its first visible row is still a patch, never proof of a new member.
       if (

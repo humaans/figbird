@@ -208,6 +208,34 @@ test('a sibling fetch keeps the values a server get owns', async t => {
   })
 })
 
+test('a confirmed removal rechecks an ID-less list and a parameterised get even when the optimistic row is already gone', async t => {
+  const { figbird, people } = createApp()
+  t.teardown(() => figbird.dispose())
+  const plain = figbird.query(figbird.q.people.get(1))
+  const detail = figbird.query(figbird.q.people.get(1).where(serverParams))
+  const list = figbird.query(figbird.q.people.where({ $select: ['name'] }))
+  let finds = 0
+  people.find = async () => {
+    if (++finds > 1) throw new Error('offline')
+    return { data: [{ name: 'Ada' }], total: 1, limit: 10, skip: 0 }
+  }
+  for (const ref of [plain, detail, list]) t.teardown(ref.subscribe(() => {}))
+  await flushTasks()
+  people.get = async () => {
+    throw new Error('gone')
+  }
+  people.remove = async () => person
+  await figbird.m.people.remove(1)
+  await flushTasks()
+  t.is(detail.getSnapshot().error?.message, 'gone')
+  t.is(list.getSnapshot().error?.message, 'offline')
+  t.is(finds, 2)
+  people.find = async () => ({ data: [], total: 0, limit: 10, skip: 0 })
+  list.refetch()
+  await flushTasks()
+  t.deepEqual(list.getSnapshot().data, [])
+})
+
 test('a server get reports an error once its row is removed', async t => {
   const { figbird, people } = createApp()
   const query = figbird.query(figbird.q.people.get(1).where(serverParams))

@@ -379,6 +379,27 @@ it('cursor paginate: realtime rebuilds the loaded prefix with a fresh cursor cha
   unmount()
 })
 
+test('an ID-less create refreshes an ordered cursor once, as does a manual service refresh', async t => {
+  const { figbird, feathers, calls, replaceRows } = createCursorApp(makeRows(1))
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  Object.assign(feathers.service('items'), {
+    create: async () => {
+      replaceRows(makeRows(2))
+      return { rank: 2 }
+    },
+  })
+  await figbird.m.items.confirmed.create({ rank: 2 }, { params: { query: { $select: ['rank'] } } })
+  await settle()
+  t.deepEqual(ref.getSnapshot().data, makeRows(2))
+  t.is(calls.length, 2)
+  figbird.refetch('items')
+  await settle()
+  t.is(calls.length, 3)
+})
+
 it('cursor paginate: stable visible updates merge locally; ordering changes rebuild', async t => {
   const { render, unmount, flush, $ } = dom()
   const initialRows = makeRows(7).map(row => ({ ...row, title: `Item ${row.id}` }))

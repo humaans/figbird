@@ -277,6 +277,8 @@ export class EntityReplica {
         !event.membershipOnly &&
         event.source === 'fetch' &&
         event.type !== 'removed' &&
+        // Equal fields do not give a draft the authority of a fetched row.
+        !this.isDraft(previousSynced) &&
         sameValue(previousSynced, event.item)
       ) {
         this.#confirm(itemId, previousSynced, sentAt)

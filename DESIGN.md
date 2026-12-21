@@ -637,6 +637,11 @@ query can select fields or request computed values. Its reply goes to the caller
 and live reads recheck membership and values. Empty, ID-only and ID-less replies
 require the same recheck. A keyed removal confirms deletion even without a body.
 If a direct write has no identifiable result, recheck the service's live reads.
+After a successful create with a partial reply, retire the draft from the
+shared cache. Existing readers keep their last snapshot during verification.
+An absent confirmation cannot establish a deletion. A failed background
+refresh retains the snapshot and surfaces the error, including for a get
+or a list without enough IDs to repair its membership.
 
 A row's pending writes can change the visible value of a fetch or realtime event. The event
 keeps its source, and the journal records the server change once. Confirmed writes publish each

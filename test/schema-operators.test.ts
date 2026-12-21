@@ -111,6 +111,103 @@ for (const kind of ['schema', 'network-only'] as const) {
   }
 }
 
+for (const batch of [false, true]) {
+  test(`a successful ${batch ? 'bulk' : 'single'} create with a projected reply does not announce a deletion or seed another get`, async t => {
+    const { figbird, people } = fixture()
+    t.teardown(() => figbird.dispose())
+    const list = figbird.query(figbird.q.people.all())
+    t.teardown(list.subscribe(() => {}))
+    await list.suspensePromise()
+    const created = deferred<void>()
+    const read = deferred<void>()
+    const draft = { id: 1, name: 'Ada' }
+    Object.assign(people, {
+      create: async () => {
+        await created.promise
+        people.data[1] = person
+        return batch ? [{ id: 1 }] : { id: 1 }
+      },
+    })
+    const get = people.get.bind(people)
+    people.get = async (id, params) => {
+      await read.promise
+      return get(id, params)
+    }
+    const find = people.find.bind(people)
+    people.find = async params => {
+      await read.promise
+      return find(params)
+    }
+    const options = { params: { query: { $select: ['id'] } } }
+    const write = batch
+      ? figbird.m.people.create([draft], options)
+      : figbird.m.people.create(draft, options)
+    await flushTasks()
+    const errors: string[] = []
+    const detail = figbird.query(figbird.q.people.get(1))
+    t.teardown(
+      detail.subscribe(state => {
+        if (state.error) errors.push(state.error.name)
+      }),
+    )
+    await flushTasks()
+    t.deepEqual(list.getSnapshot().data, [draft])
+    t.deepEqual(detail.getSnapshot().data, draft)
+    created.resolve()
+    await write
+    await flushTasks()
+    t.deepEqual(errors, [])
+    t.deepEqual(list.getSnapshot().data, [draft])
+    t.is(list.rootMetadata().total, 1)
+    t.false(figbird.getState().get('api/people')?.entities.has('1'))
+    read.resolve()
+    await flushTasks()
+    t.deepEqual(list.getSnapshot().data, [person])
+    t.deepEqual(detail.getSnapshot().data, person)
+  })
+}
+
+test('a full fetch equal to a batch draft enables immediate filtering of the next edit', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  const all = figbird.query(figbird.q.people.all())
+  const startsWithA = figbird.query(figbird.q.people.where({ $startsWith: 'A' }).all())
+  t.teardown(all.subscribe(() => {}))
+  t.teardown(startsWithA.subscribe(() => {}))
+  await flushTasks()
+  const gate = deferred<void>()
+  Object.assign(people, {
+    create: async () => {
+      await gate.promise
+      return [{ id: 1 }]
+    },
+  })
+  const create = figbird.m.people.create([person], { params: { query: { $select: ['id'] } } })
+  people.data[1] = { ...person }
+  all.refetch()
+  await flushTasks()
+  const fetch = people.find.bind(people)
+  const retry = deferred<void>()
+  people.find = async params => {
+    await retry.promise
+    return fetch(params)
+  }
+  gate.resolve()
+  await create
+  await flushTasks()
+  t.deepEqual(figbird.getState().get('api/people')?.entities.get('1'), person)
+  retry.resolve()
+  await flushTasks()
+  t.deepEqual(startsWithA.getSnapshot().data, [person])
+  const patch = deferred<Person>()
+  people.patch = () => patch.promise
+  const write = figbird.m.people.patch(1, { name: 'Bea' })
+  const during = startsWithA.getSnapshot().data
+  patch.resolve({ ...person, name: 'Bea' })
+  await write
+  t.deepEqual(during, [])
+})
+
 test('a batch create with projected replies refreshes complete rows for predicates', async t => {
   const { figbird, people } = fixture()
   t.teardown(() => figbird.dispose())
