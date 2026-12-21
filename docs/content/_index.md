@@ -210,14 +210,14 @@ q.issues.where({ priority: { $gte: 50 } })      // comparison operators
 q.issues.orderBy('updatedAt', 'desc').limit(30) // sorted + windowed
 q.issues.get(id)                                // one record by id, GET /issues/:id when cold
 q.issues.related('comments')                    // with relations
-q.issues.where({ id }).snapshot()               // ignore live events, keep normal freshness rules
+q.issues.get(id).snapshot()                     // ignore live events, keep normal freshness rules
 q.issues.where({ visibleTo: userId }).server()  // always refetch on realtime events
 q.locations.all()                               // drain all pages, kept current by events
 ```
 
 - **Build inline in render:** builders are immutable and keyed by a content hash, so `useQuery(q.issues.where({ status }))` needs no `useMemo` or dependency arrays.
 - **Chaining `.where()`:** multiple `.where()` calls AND together (same-field conditions combine with `$and`). Fields autocomplete from `item`, while dotted paths (`'creator.teamId'`) and server operators (`$regex`) are also allowed. Scalar values match array fields too (Feathers/Mongo semantics).
-- **`.get(id)` vs `.limit(1)`:** `.get(id)` expects the record to exist — a missing record errors, and realtime deletion transitions to `ItemRemovedError` (check with `isItemRemovedError(err)`). Its data is typed `Item | null`, so narrow it before use. Use `.where(...).limit(1)` if "zero or one match" is normal. Chaining `.where()` or `.server()` works on `.get(id)` too.
+- **`.get(id)` vs `.limit(1)`:** `.get(id)` expects the record to exist — a missing record errors, and realtime deletion transitions to `ItemRemovedError` (check with `isItemRemovedError(err)`). Its data is typed `Item | null`, so narrow it before use. Use `.where(...).limit(1)` if "zero or one match" is normal. Chain `.where()`, `.server()` or `.snapshot()` after `.get(id)`.
 
 ## Relations
 

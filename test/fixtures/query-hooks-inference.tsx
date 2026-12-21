@@ -2,6 +2,7 @@ import {
   createHooks,
   createSchema,
   defineQuery,
+  type QueryBuilderKind,
   service,
   useQueries,
   useQuery,
@@ -45,6 +46,9 @@ export function QueryHooksInferenceFixture({ enabled }: { enabled: boolean }) {
   const get: (Issue & { creator: User | null }) | null = hooks.useQuery(
     hooks.q.issues.get(1).related('creator'),
   )
+  const snapshot = hooks.q.issues.get(1).related('creator').snapshot()
+  const snapshotKind: QueryBuilderKind<typeof snapshot> = 'get'
+  const snapshotData: typeof get = hooks.useQuery(snapshot)
   const all: Issue[] = hooks.useQuery(allIssues)
   const paginated: Issue[] = hooks.useQuery(hooks.q.issues.paginate({ pageSize: 25 }))
 
@@ -65,6 +69,7 @@ export function QueryHooksInferenceFixture({ enabled }: { enabled: boolean }) {
     hooks.q.issues.paginate({ pageSize: 25, includeTotal: true }),
   )
   paginationResult.loadMore()
+  hooks.useQueryResult(hooks.q.issues.paginate({ pageSize: 25 }).snapshot()).loadMore()
   const total: number | undefined = paginationResult.total
 
   const [parallelIssues, parallelUser]: [Issue[], User | null] = useQueries([
@@ -87,6 +92,8 @@ export function QueryHooksInferenceFixture({ enabled }: { enabled: boolean }) {
   void rootFind
   void boundFind
   void get
+  void snapshotKind
+  void snapshotData
   void all
   void requestData
   void nullableData
