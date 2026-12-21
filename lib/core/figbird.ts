@@ -5,14 +5,13 @@ import { RENDER_READ_LEASE_MS } from './renderReadLease.js'
 import { RefRegistry } from './refRegistry.js'
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { explainQuery } from './relationPlan.js'
-import {
-  locallySupportedOperators,
-  type Adapter,
-  type AdapterFindMeta,
-  type AdapterParams,
-  type AdapterQuery,
-  type PageInfo,
-  type PageRequest,
+import type {
+  Adapter,
+  AdapterFindMeta,
+  AdapterParams,
+  AdapterQuery,
+  PageInfo,
+  PageRequest,
 } from '../adapters/adapter.js'
 import { registerDevtoolsInstance } from './devtoolsBridge.js'
 import { hashObject } from './hash.js'
@@ -1153,8 +1152,7 @@ export class Figbird<
     const nodes = explainQuery(
       builder.toAST(),
       this.schema ?? { services: {} },
-      serviceName =>
-        locallySupportedOperators(this.adapter, resolveServicePath(this.schema, serviceName)),
+      this.queryStore.localOperators,
       serviceName =>
         this.adapter.pageSource?.(resolveServicePath(this.schema, serviceName)) !== undefined,
     )

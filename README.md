@@ -118,6 +118,8 @@ const issues = service<{ item: Issue }>().operators({
 
 Use `service<ReportService>().server()` when every read depends on server logic.
 The same rules apply when a service appears in a relation.
+Keep predicates shared by all services on the adapter. In 0.27, move each
+`byService` entry to the corresponding service's `.operators()` declaration.
 
 Ordinary rows are shared by ID. A parameterised get, a `$select` projection, or
 a query with server-only inputs keeps its response to itself. For example, a

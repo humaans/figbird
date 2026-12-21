@@ -13,7 +13,6 @@ import {
   useFind,
   useQueryResult,
   type Adapter,
-  type CustomOperatorRegistration,
   type FeathersFindMeta,
   type FeathersParams,
 } from '../lib/index.js'
@@ -204,8 +203,16 @@ interface ScopedItem {
 const scopedSchema = createSchema({
   services: {
     people: service<{ item: ScopedItem }>().at('api/people'),
-    jobRoles: service<{ item: ScopedItem }>().at('api/job-roles'),
-    compensations: service<{ item: ScopedItem }>().at('api/compensations'),
+    jobRoles: service<{ item: ScopedItem }>()
+      .at('api/job-roles')
+      .operators({
+        $asOf: state => row => row.roleState === state,
+      }),
+    compensations: service<{ item: ScopedItem }>()
+      .at('api/compensations')
+      .operators({
+        $asOf: state => row => row.compensationState === state,
+      }),
   },
   relationships: {
     people: ({ many }) => ({
@@ -235,37 +242,31 @@ const scopedServices = (includePastRole = true) => ({
   },
 })
 
-function serviceScopedOperators(
-  contexts: string[] = [],
-): Record<string, CustomOperatorRegistration> {
-  return {
-    // One-argument registrations remain assignable and global.
-    $tenant: tenant => item => (item as { ownerId?: unknown }).ownerId === tenant,
-    $asOf: {
-      byService: {
-        'api/job-roles': (state, context) => {
-          contexts.push(context.serviceName)
-          return item => (item as ScopedItem).roleState === state
+test('adapter rejects the old per-service form with a migration hint', t => {
+  t.throws(
+    () =>
+      new FeathersAdapter(mockFeathers({}), {
+        operators: {
+          // @ts-expect-error Per-service predicates belong in the schema.
+          $asOf: { byService: { 'api/job-roles': () => () => true } },
         },
-        'api/compensations': (state, context) => {
-          contexts.push(context.serviceName)
-          return item => (item as ScopedItem).compensationState === state
-        },
+      }),
+    { message: /service\(\)\.operators/ },
+  )
+})
+
+test('schema operators are scoped and adapter functions remain global', async t => {
+  const contexts: string[] = []
+  const { adapter, figbird, feathers } = createTestApp(scopedSchema, scopedServices(false), {
+    operators: {
+      $tenant: (tenant, context) => {
+        contexts.push(context.serviceName)
+        return item => (item as ScopedItem).ownerId === tenant
       },
     },
-  }
-}
-
-test('service-scoped registration classifies and matches only the current service', t => {
-  const contexts: string[] = []
-  const { adapter, figbird } = createTestApp(scopedSchema, scopedServices(), {
-    operators: serviceScopedOperators(contexts),
   })
-
+  t.teardown(() => figbird.dispose())
   t.deepEqual(adapter.customOperators, ['$tenant'])
-  t.deepEqual([...adapter.customOperatorsFor('api/job-roles')].sort(), ['$asOf', '$tenant'])
-  t.deepEqual(adapter.customOperatorsFor('api/people'), ['$tenant'])
-
   const roles = figbird.explain(figbird.q.jobRoles.where({ $asOf: 'current' })).nodes[0]!
   const compensations = figbird.explain(figbird.q.compensations.where({ $asOf: 'effective' }))
     .nodes[0]!
@@ -285,27 +286,27 @@ test('service-scoped registration classifies and matches only the current servic
   t.is(globalOnCompensations.class, 'local-exact')
   t.is(nested.class, 'server-authoritative')
 
-  t.true(adapter.matcher({ $tenant: 1 })({ ownerId: 1 }))
-  const roleMatch = adapter.matcher({ $asOf: 'current' }, undefined, {
-    serviceName: 'api/job-roles',
-  })
-  const compensationMatch = adapter.matcher({ $asOf: 'effective' }, undefined, {
-    serviceName: 'api/compensations',
-  })
-  t.true(roleMatch({ roleState: 'current', compensationState: 'expired' }))
-  t.false(roleMatch({ roleState: 'past', compensationState: 'effective' }))
-  t.true(compensationMatch({ roleState: 'past', compensationState: 'effective' }))
-  t.false(compensationMatch({ roleState: 'current', compensationState: 'expired' }))
-  t.deepEqual(contexts, ['api/job-roles', 'api/compensations'])
-
-  const error = t.throws(() => adapter.matcher({ $asOf: 'current' }))
-  t.regex(error.message, /service-scoped.*without a serviceName context/)
+  const roleRef = figbird.query(figbird.q.jobRoles.where({ $asOf: 'current', $tenant: 1 }))
+  const compensationRef = figbird.query(figbird.q.compensations.where({ $asOf: 'effective' }))
+  t.teardown(roleRef.subscribe(() => {}))
+  t.teardown(compensationRef.subscribe(() => {}))
+  await Promise.all([roleRef.suspensePromise(), compensationRef.suspensePromise()])
+  const other = { id: 2, ownerId: 1, roleState: 'past', compensationState: 'effective' }
+  feathers.service('api/job-roles').emit('created', other)
+  feathers.service('api/compensations').emit('created', other)
+  t.deepEqual(
+    roleRef.getSnapshot().data?.map(item => item.id),
+    [1],
+  )
+  t.deepEqual(
+    compensationRef.getSnapshot().data?.map(item => item.id),
+    [1, 2],
+  )
+  t.true(contexts.includes('api/job-roles'))
 })
 
 it('legacy useFind and builder useQuery share scoped matching and classification', async t => {
-  const { App, figbird, feathers } = createTestApp(scopedSchema, scopedServices(false), {
-    operators: serviceScopedOperators(),
-  })
+  const { App, figbird, feathers } = createTestApp(scopedSchema, scopedServices(false))
   const { render, flush, unmount } = dom()
   let legacyIds: number[] = []
   let builderIds: number[] = []
@@ -357,33 +358,25 @@ it('legacy useFind and builder useQuery share scoped matching and classification
 })
 
 it('an unsupported service reconciles from the server instead of merging', async t => {
-  const { App, figbird, feathers } = createTestApp(scopedSchema, scopedServices(false), {
-    operators: {
-      $asOf: {
-        byService: {
-          'api/job-roles': state => item => (item as ScopedItem).roleState === state,
-        },
-      },
-    },
-  })
+  const { App, figbird, feathers } = createTestApp(scopedSchema, scopedServices(false))
   const { render, flush, unmount } = dom()
   render(<App />)
 
-  const ref = figbird.query(figbird.q.compensations.where({ $asOf: 'effective' }))
+  const ref = figbird.query(figbird.q.people.where({ $asOf: 'effective' }))
   const unsub = ref.subscribe(() => {})
   await ref.suspensePromise()
   await flush()
 
-  const compensations = feathers.service('api/compensations')
-  const findsAfterLoad = compensations.counts.find
-  compensations.emit('created', { id: 2, compensationState: 'effective' })
+  const people = feathers.service('api/people')
+  const findsAfterLoad = people.counts.find
+  people.emit('created', { id: 2, compensationState: 'effective' })
   await flush()
 
   t.is(
-    figbird.inspect().find(row => row.serviceName === 'api/compensations')!.classification,
+    figbird.inspect().find(row => row.serviceName === 'api/people')!.classification,
     'server-authoritative',
   )
-  t.is(compensations.counts.find, findsAfterLoad + 1)
+  t.is(people.counts.find, findsAfterLoad + 1)
   t.deepEqual(
     (ref.getSnapshot().data as ScopedItem[]).map(item => item.id),
     [1],
@@ -395,7 +388,6 @@ it('an unsupported service reconciles from the server instead of merging', async
 
 it('relations use the destination service registration at runtime and in explain', async t => {
   const { App, figbird, feathers } = createTestApp(scopedSchema, scopedServices(false), {
-    operators: serviceScopedOperators(),
     queryAwareFind: true,
   })
   const report = figbird.explain(
@@ -429,7 +421,11 @@ test('explain classifies junction and destination services independently', t => 
   const junctionSchema = createSchema({
     services: {
       roles: service<{ item: ScopedItem }>().at('api/roles'),
-      memberships: service<{ item: ScopedItem }>().at('api/memberships'),
+      memberships: service<{ item: ScopedItem }>()
+        .at('api/memberships')
+        .operators({
+          $asOf: () => () => true,
+        }),
       users: service<{ item: ScopedItem }>().at('api/users'),
     },
     relationships: {
@@ -450,23 +446,11 @@ test('explain classifies junction and destination services independently', t => 
       }),
     },
   })
-  const { figbird } = createTestApp(
-    junctionSchema,
-    {
-      'api/roles': { data: {} },
-      'api/memberships': { data: {} },
-      'api/users': { data: {} },
-    },
-    {
-      operators: {
-        $asOf: {
-          byService: {
-            'api/memberships': () => () => true,
-          },
-        },
-      },
-    },
-  )
+  const { figbird } = createTestApp(junctionSchema, {
+    'api/roles': { data: {} },
+    'api/memberships': { data: {} },
+    'api/users': { data: {} },
+  })
 
   const nodes = figbird.explain(figbird.q.roles.related('members')).nodes
   const junction = nodes.find(node => node.role === 'junction')!
@@ -477,7 +461,7 @@ test('explain classifies junction and destination services independently', t => 
   t.is(destination.class, 'local-exact')
 })
 
-test('adapters with only the legacy customOperators property remain compatible', t => {
+test('custom adapters can declare global operators with customOperators', t => {
   const feathers = mockFeathers(scopedServices())
   const base = new FeathersAdapter(feathers, {
     operators: {

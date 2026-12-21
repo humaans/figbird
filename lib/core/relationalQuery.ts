@@ -8,12 +8,7 @@ import {
   type RelationalFilterInvalidationStore,
 } from './relationalFilterInvalidation.js'
 import { hashObject } from './hash.js'
-import {
-  locallySupportedOperators,
-  type Adapter,
-  type MatcherContext,
-  type PageSource,
-} from '../adapters/adapter.js'
+import type { MatcherContext, PageSource } from '../adapters/adapter.js'
 import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMaintenance.js'
 import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
@@ -57,7 +52,7 @@ export type { ColdReadGroup } from './relationalQueryLifetime.js'
  * dependency and states exactly what the engine relies on.
  */
 export interface RelationalQueryHost<TParams, TMeta extends Record<string, unknown>, TQuery> {
-  adapter: Pick<Adapter, 'customOperators' | 'customOperatorsFor'> & {
+  adapter: {
     getId(item: unknown): string | number | undefined
     isIdField?(serviceName: string, field: string): boolean
     matcher(
@@ -72,6 +67,7 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
     isObservabilityActive(): boolean
     getFetchedRevision(queryId: string): number
     readonly fetchRevision: number
+    readonly localOperators: ReadonlySet<string>
     readonly boundaryFailures: BoundaryFailures
     /** The instance's value comparator, shared with every store-side sort. */
     readonly compare: ValueComparator
@@ -225,8 +221,6 @@ export class RelationalQueryRef<
   #singleRootRef: QueryRef<unknown[], unknown, TMeta> | null = null
   #relationPlans: RelationPlan[]
   #filters: ReturnType<typeof planRelationalFilters>
-  #localOperatorsFor = (service: string) =>
-    locallySupportedOperators(this.#host.adapter, resolveServicePath(this.#schema, service))
 
   constructor(
     host: RelationalQueryHost<TParams, TMeta, TQuery>,
@@ -239,7 +233,12 @@ export class RelationalQueryRef<
     this.#ast = ast
     this.#schema = schema
     this.#relationPlans = compileRelations(ast, schema, ast.snapshot ? 'disabled' : 'merge')
-    this.#filters = planRelationalFilters(schema, ast, this.#relationPlans, this.#localOperatorsFor)
+    this.#filters = planRelationalFilters(
+      schema,
+      ast,
+      this.#relationPlans,
+      host.queryStore.localOperators,
+    )
     this.#queryId = `rq/${hashObject(options?.root ? { ast, root: options.root } : ast)}`
     this.#onIdle = options?.onIdle ?? null
     this.#onLeaseExpired = options?.onLeaseExpired ?? null
@@ -662,7 +661,7 @@ export class RelationalQueryRef<
     if (this.#ast.kind === 'paginate') {
       const { serviceName, matcherConfig, rootReasons } = this.#rootQueryContext()
       const operators = this.#schema.services[this.#ast.service]?.queryOperators
-      const localOperators = locallySupportedOperators(this.#host.adapter, serviceName)
+      const { localOperators } = this.#host.queryStore
       const server =
         rootReasons.length > 0 ||
         explainQueryNode(this.#ast.query, { operators, localOperators }).class ===
@@ -819,7 +818,7 @@ export class RelationalQueryRef<
       ast: this.#ast,
       relationPlans: this.#relationPlans,
       rootDependencies: this.#filters.dependencies,
-      localOperatorsFor: this.#localOperatorsFor,
+      localOperators: this.#host.queryStore.localOperators,
       store: this.#host.queryStore,
       isOwned: () => this.#lifetime.owned,
       reconcileRoot: () => this.#root?.reconcile(),

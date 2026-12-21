@@ -344,12 +344,6 @@ export type TypedFeathersClient<S extends Schema> = {
   >
 }
 
-export type CustomOperatorRegistration =
-  | CustomOperator
-  | {
-      byService: Record<string, CustomOperator>
-    }
-
 /** Feathers-specific transport for an adapter-backed atomic transaction. */
 export type FeathersTransaction = (
   feathers: FeathersClient,
@@ -455,26 +449,8 @@ export interface FeathersAdapterOptions {
   updatedAtField?: UpdatedAtFieldType
   defaultPageSize?: number
   defaultPageSizeWhenFetchingAll?: number
-  /**
-   * Register predicates shared by all services here. For service-specific rules,
-   * use service().operators() in the schema or supply a byService map here.
-   * The schema takes precedence for the same service and key.
-   *
-   * This is a correctness contract: the predicate must reproduce the server's
-   * membership semantics for the operator exactly — figbird will trust it to decide
-   * which realtime events belong in which query results.
-   *
-   * @example
-   * operators: {
-   *   $asOf: asOf => item => isEffectiveOn(item, asOf),
-   *   $visibleAt: {
-   *     byService: {
-   *       'api/posts': visibleAt => item => isVisibleAt(item, visibleAt),
-   *     },
-   *   },
-   * }
-   */
-  operators?: Record<string, CustomOperatorRegistration>
+  /** Global predicates. A service's schema declaration takes precedence for the same key. */
+  operators?: Record<string, CustomOperator>
   /** Pagination used when a service has no entry in `pagination`. Defaults to offset. */
   defaultPagination?: FeathersPagination
   /** Pagination overrides selected by Feathers service path. */
@@ -524,30 +500,14 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   #updatedAtField: UpdatedAtFieldType
   #defaultPageSize: number | undefined
   #defaultPageSizeWhenFetchingAll: number | undefined
-  #operators: Record<string, CustomOperatorRegistration>
+  readonly #operators: Record<string, CustomOperator>
+  readonly customOperators: readonly string[]
   #defaultPagination: FeathersPagination | undefined
   #pagination: Record<string, FeathersPagination>
   #isInvalidationEvent: ((event: RealtimeEventContext) => boolean) | undefined
   #connectionEvents: ConnectionEventsSubscriber | undefined
   transaction?: Adapter['transaction']
   findByIds?: Adapter['findByIds']
-
-  /** Names of custom operators registered for every service. */
-  get customOperators(): readonly string[] {
-    return Object.entries(this.#operators)
-      .filter(([, registration]) => typeof registration === 'function')
-      .map(([name]) => name)
-  }
-
-  /** Names of global and service-scoped custom operators available on a service. */
-  customOperatorsFor(serviceName: string): readonly string[] {
-    return Object.entries(this.#operators)
-      .filter(
-        ([, registration]) =>
-          typeof registration === 'function' || registration.byService[serviceName] !== undefined,
-      )
-      .map(([name]) => name)
-  }
 
   /**
    * Helper to merge query parameters while maintaining type safety
@@ -591,7 +551,14 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     this.#updatedAtField = updatedAtField
     this.#defaultPageSize = defaultPageSize
     this.#defaultPageSizeWhenFetchingAll = defaultPageSizeWhenFetchingAll
-    this.#operators = operators
+    for (const [key, operator] of Object.entries(operators)) {
+      if (typeof operator !== 'function')
+        throw new TypeError(
+          `figbird: adapter operator "${key}" must be a global function. Move per-service entries to service().operators() in the schema.`,
+        )
+    }
+    this.#operators = { ...operators }
+    this.customOperators = Object.keys(this.#operators)
     this.#defaultPagination = defaultPagination
     this.#pagination = pagination
     this.#isInvalidationEvent = isInvalidationEvent
@@ -1216,20 +1183,6 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     return nextMs < currMs
   }
 
-  #operatorFor(name: string, context: MatcherContext | undefined): CustomOperator | undefined {
-    if (!Object.hasOwn(this.#operators, name)) return undefined
-
-    const registration = this.#operators[name]!
-    if (typeof registration === 'function') return registration
-    if (!context) {
-      throw new Error(
-        `figbird: custom operator "${name}" is service-scoped, but matcher() was called ` +
-          'without a serviceName context.',
-      )
-    }
-    return registration.byService[context.serviceName]
-  }
-
   matcher(
     query: TQuery | undefined,
     options?: PrepareQueryOptions,
@@ -1238,7 +1191,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     return matchOperators(
       query as Record<string, unknown> | undefined,
       context?.serviceName ?? '',
-      name => this.#operatorFor(name, context),
+      this.#operators,
       rest => matcher(rest as Query | undefined, options),
     )
   }

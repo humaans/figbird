@@ -1,5 +1,6 @@
 import test from 'ava'
 import { createSchema, FeathersAdapter, Figbird, service } from '../lib'
+import { deferred } from './mutation-test-helpers.js'
 import { flushTasks } from './clock.js'
 import { createTestApp, mockFeathers } from './helpers.js'
 
@@ -44,6 +45,101 @@ function fixture() {
   )
   return { figbird, people: feathers.service('api/people'), teams: feathers.service('api/teams') }
 }
+
+for (const method of ['create', 'patch'] as const) {
+  test(`a partial optimistic ${method} reaches the server without passing a draft to a typed predicate`, async t => {
+    const seen: Person[] = []
+    const { figbird, feathers } = createTestApp(
+      createSchema({
+        services: {
+          people: service<{ item: Person }>().operators({
+            $prefix: prefix => row => {
+              seen.push(row)
+              return row.name.startsWith(String(prefix))
+            },
+          }),
+        },
+      }),
+      { people: { data: {} } },
+    )
+    t.teardown(() => figbird.dispose())
+    const people = feathers.service('people')
+    const ref = figbird.query(figbird.q.people.where({ $prefix: 'A' }).all())
+    t.teardown(ref.subscribe(() => {}))
+    await ref.suspensePromise()
+    const gate = deferred<Person>()
+    let calls = 0
+    Object.assign(people, {
+      [method]: () => {
+        calls++
+        return gate.promise
+      },
+    })
+    const input = { id: 1, status: 'active' } as const
+    const write =
+      method === 'create' ? figbird.m.people.create(input) : figbird.m.people.patch(1, input)
+    await flushTasks()
+    t.is(calls, 1)
+    t.deepEqual(seen, [])
+    t.deepEqual(ref.getSnapshot().data, [])
+    people.data[1] = person
+    gate.resolve(person)
+    await write
+    await flushTasks()
+    t.deepEqual(figbird.mutating.getSnapshot(), [])
+    t.deepEqual(ref.getSnapshot().data, [person])
+    t.true(seen.length > 0)
+    t.true(seen.every(item => item.name === 'Ada'))
+  })
+}
+
+test('a queued patch keeps a create draft partial until the server supplies its missing fields', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.people.where({ $startsWith: 'A' }).all())
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  const create = deferred<Person>()
+  const patch = deferred<Person>()
+  Object.assign(people, { create: () => create.promise, patch: () => patch.promise })
+  const first = figbird.m.people.create({ id: 1 })
+  const second = figbird.m.people.patch(1, { status: 'offboarded' })
+  await flushTasks()
+  t.deepEqual(ref.getSnapshot().data, [])
+  people.data[1] = person
+  create.resolve(person)
+  await first
+  await flushTasks()
+  t.deepEqual(ref.getSnapshot().data, [{ ...person, status: 'offboarded' }])
+  patch.reject(new Error('rejected'))
+  await t.throwsAsync(second, { message: 'rejected' })
+  await flushTasks()
+  t.deepEqual(ref.getSnapshot().data, [person])
+  t.deepEqual(figbird.mutating.getSnapshot(), [])
+})
+
+test('a complete optimistic item and patches on a known row still match locally', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.people.where({ $startsWith: 'A' }).all())
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  const gate = deferred<Person>()
+  Object.assign(people, { create: () => gate.promise })
+  const write = figbird.m.people.create({ id: 1 }, { optimisticItem: person })
+  t.deepEqual(ref.getSnapshot().data, [person])
+  people.data[1] = person
+  gate.resolve(person)
+  await write
+  await flushTasks()
+  const patch = deferred<Person>()
+  people.patch = () => patch.promise
+  const rename = figbird.m.people.patch(1, { name: 'Bea' })
+  t.deepEqual(ref.getSnapshot().data, [])
+  delete people.data[1]
+  patch.resolve({ ...person, name: 'Bea' })
+  await rename
+})
 
 test('a declared server operator protects empty lists, pages and counts from the first event', async t => {
   const { figbird, people } = fixture()

@@ -35,15 +35,15 @@ type Matcher<R> = (item: unknown, before?: PreviousRows) => R
 export function matchOperators<R extends MatchResult>(
   query: Record<string, unknown> | undefined,
   serviceName: string,
-  lookup: (key: string) => CustomOperator | undefined,
+  operators: ServiceOperators,
   compile: (rest: Record<string, unknown> | undefined) => Matcher<R>,
 ): Matcher<R | false> {
   const predicates: Array<(item: unknown) => boolean> = []
   let rest: Record<string, unknown> | undefined
   for (const [key, operand] of Object.entries(query ?? {})) {
-    if (operand === undefined) continue
-    const operator = lookup(key)
-    if (!operator) continue
+    if (operand === undefined || !Object.hasOwn(operators, key)) continue
+    const operator = operators[key]
+    if (typeof operator !== 'function') continue
     predicates.push(operator(operand, { serviceName }))
     rest ??= { ...query }
     delete rest[key]

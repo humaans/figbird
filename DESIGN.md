@@ -92,9 +92,18 @@ Pagination and local predicates constrain membership or ordering. Server-only in
 can also change the returned fields, so Figbird treats these reads as projections.
 They cannot confirm or delete shared rows. A pending edit can overlay changed fields
 already present in the response while the query waits for its next server answer.
-A live get drains pending events for its service before reading the journal, so
-a removal already received can invalidate the response. A dotted filter can
-follow a plain foreign key locally. When a related query computes fields or
+Live reads drain pending events for their service before reading the journal.
+The server owns a projection's fields, but a confirmed deletion still rules
+out its ID. A list can drop that ID and recheck its page. A get or a projection
+without enough IDs must recheck before showing the response.
+
+Custom predicates require a complete row. A create input or a patch without
+a base can omit fields the server supplies. The replica tracks these drafts
+by object identity so queued edits, previous values and journal replay retain
+the distinction. A patch over a complete record or an explicit `optimisticItem`
+can be matched immediately. A draft yields unknown membership until settlement.
+
+A dotted filter can follow a plain foreign key locally. When a related query computes fields or
 filters the joined rows, the server decides parent membership even if the
 child query can apply its own predicate locally.
 

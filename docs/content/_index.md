@@ -764,6 +764,11 @@ the server. Built-in keys such as `$select` and `$limit` keep their usual meanin
 Snapshots still ignore events. Computed results need an event on their service when
 upstream data changes.
 
+A custom predicate may read any field. Figbird waits for a complete row before
+calling it on an optimistic create or a patch without a cached base. Supply a
+complete `optimisticItem` to evaluate the predicate immediately. Patches over
+an existing complete row still update locally.
+
 #### Upgrading to 0.27
 
 You can remove `.server()` from gets that always send parameters
@@ -771,17 +776,20 @@ and `server: true` from equivalent legacy `useGet` calls. Keep it if the query c
 empty and even the plain get requires the server. A parameterised get now needs its
 own request even when the cached row happens to match.
 
-Keep operators shared by all services on `FeathersAdapter`. Its `byService` option
-also remains supported. You can move service-specific predicates into the schema
-one service at a time, reusing the same functions.
+Move each `FeathersAdapter` operator's `byService` entries to the schema. For example,
+reuse the function from `operators.$asOf.byService['api/job-roles']` like this.
 
 ```ts
 const apiService = service.from<ApiSchemaTypes>()
 const jobRoles = apiService('api/job-roles').operators({ $asOf: jobRoleAsOf })
 ```
 
-The schema takes precedence for that service and key. You can now remove
-`operators.$asOf.byService['api/job-roles']` and leave the other entries in place.
+Keep global functions on the adapter, as in
+`new FeathersAdapter(feathers, { operators: { $tenant: tenantOperator } })`.
+The schema takes precedence for the same service and key. The adapter no longer
+accepts `byService`. Use `CustomOperator` for a function in place of
+`CustomOperatorRegistration`. Custom adapters expose global names through
+`customOperators` and can remove `customOperatorsFor`.
 
 ### How Figbird compares versions of a row
 
@@ -1169,7 +1177,7 @@ const adapter = new FeathersAdapter(feathersClient, {
   defaultPageSizeWhenFetchingAll?, // default $limit on .all()
   defaultPagination?,              // cursorPagination(...) or offsetPagination()
   pagination?,                     // per-service-path pagination overrides
-  operators?,                      // adapter fallback for local operators
+  operators?,                      // global operator functions
   isInvalidationEvent?,            // identify custom invalidation-only realtime payloads
   connectionEvents?,               // wrap or replace built-in socket connection detection
   transactions?,                   // feathersTransactions({ serviceName?, params? })

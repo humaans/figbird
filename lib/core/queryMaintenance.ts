@@ -5,7 +5,7 @@ import {
   usesFetchOwnedRows,
   type StoredQueryClass,
 } from './queryClassification.js'
-import { matchOperators, type ServicePolicy } from './queryOperators.js'
+import { isCustomOperator, matchOperators, type ServicePolicy } from './queryOperators.js'
 import { buildComparator, type ValueComparator } from './sort.js'
 import {
   isPlainGet,
@@ -87,6 +87,7 @@ export function compileQueryMaintenance({
   compare,
   localOperators,
   operators,
+  isDraft,
   isIdField,
   matcher: baseMatcher,
 }: {
@@ -95,6 +96,7 @@ export function compileQueryMaintenance({
   defaultSort: Record<string, number> | undefined
   compare: ValueComparator
   operators?: ServicePolicy | undefined
+  isDraft: (item: unknown) => boolean
   isIdField: (field: string) => boolean
   localOperators: ReadonlySet<string>
   matcher: (query: Record<string, unknown> | undefined) => QueryMaintenance['matches']
@@ -128,19 +130,16 @@ export function compileQueryMaintenance({
   const { filters, sort, limit, skip } = splitWindow(query)
   const effectiveSort = sort ?? defaultSort
   const keys = Object.keys(filters ?? {})
-  const custom =
-    operators && operators !== 'server' && keys.some(key => Object.hasOwn(operators, key))
-  const matcher = (input: Record<string, unknown> | undefined) => {
+  const custom = keys.some(key => isCustomOperator(key, operators, localOperators))
+  const matcher = (input: Record<string, unknown> | undefined): QueryMaintenance['matches'] => {
     if (!custom) return baseMatcher(input)
-    return matchOperators(
-      input,
-      desc.serviceName,
-      key => {
-        const entry = Object.hasOwn(operators, key) && operators[key]
-        return typeof entry === 'function' ? entry : undefined
-      },
-      baseMatcher,
-    )
+    const match =
+      operators && operators !== 'server'
+        ? matchOperators(input, desc.serviceName, operators, baseMatcher)
+        : baseMatcher(input)
+    // An arbitrary predicate may read any field. Missing fields on a draft
+    // cannot establish either membership or exclusion.
+    return (item, before) => (isDraft(item) ? 'unknown' : match(item, before))
   }
   // Local reads also serve queries with realtime disabled. Find matchers receive
   // only predicates here, while realtime matchers retain the original query input.

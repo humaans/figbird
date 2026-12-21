@@ -33,7 +33,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   ast,
   relationPlans,
   rootDependencies,
-  localOperatorsFor,
+  localOperators,
   store,
   isOwned,
   reconcileRoot,
@@ -44,7 +44,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   ast: QueryAST
   relationPlans: RelationPlan[]
   rootDependencies: RelationalFilterDependency[]
-  localOperatorsFor: (service: string) => ReadonlySet<string>
+  localOperators: ReadonlySet<string>
   store: RelationalFilterInvalidationStore
   isOwned: () => boolean
   reconcileRoot: () => void
@@ -84,7 +84,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
         schema,
         plan.destination,
         plan.children,
-        localOperatorsFor,
+        localOperators,
       )
       add(plan.destination.service, destination.dependencies, () => {
         for (const { queryRef, path, role } of leaves()) {
@@ -92,7 +92,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
         }
       })
       if (plan.kind === 'junction') {
-        const junction = planRelationalFilters(schema, plan.junction, [], localOperatorsFor)
+        const junction = planRelationalFilters(schema, plan.junction, [], localOperators)
         add(plan.junction.service, junction.dependencies, () => {
           for (const { queryRef, path, role } of leaves()) {
             if (path === plan.key && role === 'junction') queryRef.reconcile()

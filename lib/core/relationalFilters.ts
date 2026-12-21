@@ -256,7 +256,7 @@ export function planRelationalFilters(
   schema: Schema,
   ast: Pick<QueryAST, 'service' | 'query'>,
   relations: RelationPlan[],
-  localOperatorsFor: (service: string) => ReadonlySet<string>,
+  localOperators: ReadonlySet<string>,
 ) {
   const reasons: ClassificationReason[] = []
   const byService = new Map<string, RelationalFilterDependency>()
@@ -282,7 +282,6 @@ export function planRelationalFilters(
     // A filter can traverse a relation without requesting it for display.
     const query = plan?.query ?? { [destField]: { $in: [] }, ...hop.query }
     const operators = schema.services[destService]?.queryOperators
-    const localOperators = localOperatorsFor(destService)
     const { isProjection } = explainQueryNode(query, {
       server: plan?.config.server,
       operators,

@@ -6,7 +6,7 @@ import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
 import { commitQuery, deleteQuery } from './queryRows.js'
 import { QueryRetention } from './queryRetention.js'
-import { locallySupportedOperators, type Adapter } from '../adapters/adapter.js'
+import type { Adapter } from '../adapters/adapter.js'
 import { isEphemeralQuery } from './queryIdentity.js'
 import { type FigbirdEventEmitter, type TraceCause } from './events.js'
 import { QueryTelemetry } from './queryTelemetry.js'
@@ -157,6 +157,7 @@ export class QueryStore<
 > {
   #adapter: Adapter<TParams, TMeta, TQuery>
   readonly #operators = new Map<string, ServicePolicy>()
+  readonly localOperators: ReadonlySet<string>
   #telemetry: QueryTelemetry
   #mutationExecutor: MutationExecutor
 
@@ -260,6 +261,7 @@ export class QueryStore<
     /** @internal Deterministic policy time for tests. */
     clock?: Clock
   }) {
+    this.localOperators = new Set(adapter.customOperators)
     for (const { path, queryOperators } of Object.values(schema?.services ?? {})) {
       if (queryOperators) this.#operators.set(path, queryOperators)
     }
@@ -595,14 +597,16 @@ export class QueryStore<
       })
 
       const storedConfig = config as QueryConfig<unknown, unknown>
+      const replica = replicaOf(this.#ensureService(desc.serviceName))
       const maintenance = compileQueryMaintenance({
         desc,
         config: storedConfig,
         defaultSort: this.#defaultSort,
         compare: this.#compare,
         operators: this.#operators.get(desc.serviceName),
+        isDraft: item => replica.isDraft(item),
         isIdField: field => this.#adapter.isIdField?.(desc.serviceName, field) ?? false,
-        localOperators: locallySupportedOperators(this.#adapter, desc.serviceName),
+        localOperators: this.localOperators,
         matcher: filters => this.#resolveMatcher(desc.serviceName, storedConfig, filters),
       })
 

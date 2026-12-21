@@ -53,6 +53,7 @@ test('compiled policies agree across all 1,024 combinations', t => {
                 defaultSort: undefined,
                 compare: compareValues,
                 localOperators: new Set(),
+                isDraft: () => false,
                 isIdField: field => field === 'id',
                 matcher: () => () => true,
               })

@@ -32,7 +32,7 @@ If you're here to learn figbird, read in this order — each file teaches one id
 
 1. **`src/figbird.ts`** — the whole setup: domain types, the schema with all three
    relationship kinds (`one`, `many` incl. a two-hop junction, `embed`), `FeathersAdapter`
-   with `feathersTransactions()` and a custom `$priorityBand` operator, the `createHooks` kit
+   with `feathersTransactions()`, the issues service’s `$priorityBand` operator, the `createHooks` kit
    every component imports from, and `.all()` preloads for the reference services (users,
    teams, labels).
 2. **`src/App.tsx`** — layout and routing: keyed Suspense boundaries per issue,
@@ -118,8 +118,8 @@ the fetch timeline, events, writes, and the element inspector without any demo-o
   list — no comments are fetched for the list at all.
 - **Server-authoritative search vs custom operators** — the search box sends `title.$regex`,
   which is unregistered so figbird classifies it server-authoritative automatically. By
-  contrast, **high priority** sends `$priorityBand: 'high'`, registered in
-  `FeathersAdapter({ operators })`, so Figbird can evaluate the filter locally. Page boundaries can still require a refetch. Active filters stay combined with search.
+  contrast, **high priority** sends `$priorityBand: 'high'`, declared on
+  the issues service with `.operators()`, so Figbird can evaluate the filter locally. Page boundaries can still require a refetch. Active filters stay combined with search.
 - **Relational filters** — the team chips filter by `'assignee.teamId'`, a field on the
   _related_ user. The server resolves the dotted path with a join; the client matcher
   evaluates it against the entity cache for realtime freshness.

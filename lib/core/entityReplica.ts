@@ -36,6 +36,9 @@ interface PendingWrite {
  */
 export class EntityReplica {
   readonly #wireForms = new WeakMap<MutationDescriptor, OptimisticData>()
+  // Track the value itself. Journal replay can still reference a draft
+  // after a complete reply has replaced it under the same ID.
+  readonly #drafts = new WeakSet<object>()
   readonly #synced = new Map<EntityKey, unknown>()
   readonly #overlay = new Map<EntityKey, OptimisticOverlayEntry>()
   readonly #visible: Map<EntityKey, unknown>
@@ -77,6 +80,10 @@ export class EntityReplica {
 
   getVisible(key: EntityKey): unknown {
     return this.#visible.get(key)
+  }
+
+  isDraft(item: unknown): boolean {
+    return typeof item === 'object' && item !== null && this.#drafts.has(item)
   }
 
   /**
@@ -190,7 +197,9 @@ export class EntityReplica {
       current && typeof current === 'object' ? (current as Record<string, unknown>) : null
     const patch = data as Record<string, unknown>
     if (!currentRecord && getId(patch) === undefined) return current
-    return { ...(currentRecord ?? {}), ...patch }
+    const next = { ...currentRecord, ...patch }
+    if (!currentRecord || this.isDraft(currentRecord)) this.#drafts.add(next)
+    return next
   }
 
   /**
@@ -210,7 +219,15 @@ export class EntityReplica {
         : desc.method === 'create'
           ? desc.data
           : (desc.optimisticPatch ?? desc.data)
-      wire = { data: datesToIso(value), explicit }
+      let data = datesToIso(value)
+      // A create input need not contain server defaults. Own the draft so
+      // returning the input object as the server reply can still confirm it.
+      if (desc.method === 'create' && !explicit && data && typeof data === 'object') {
+        const draft = { ...data }
+        this.#drafts.add(draft)
+        data = draft
+      }
+      wire = { data, explicit }
       this.#wireForms.set(desc, wire)
     }
     return wire

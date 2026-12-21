@@ -206,14 +206,14 @@ export function compileRelations(
 export function explainQuery(
   ast: QueryAST,
   schema: Schema,
-  localOperatorsFor: (serviceName: string) => ReadonlySet<string>,
+  localOperators: ReadonlySet<string>,
   hasNativePagination: (serviceName: string) => boolean,
 ): ExplainNode[] {
   const snapshot = Boolean(ast.snapshot)
   const relations = compileRelations(ast, schema, snapshot ? 'disabled' : 'merge')
   const rootReasons = rootServerReasons(
     Boolean(ast.server),
-    planRelationalFilters(schema, ast, relations, localOperatorsFor).reasons,
+    planRelationalFilters(schema, ast, relations, localOperators).reasons,
   )
   const nativePage = ast.kind === 'paginate' && hasNativePagination(ast.service)
   const root = explainQueryNode(ast.query, {
@@ -222,7 +222,7 @@ export function explainQuery(
     operators: schema.services[ast.service]?.queryOperators,
     serverReasons: rootReasons,
     allPages: ast.kind === 'get' || rootAllPages(ast.kind),
-    localOperators: localOperatorsFor(ast.service),
+    localOperators,
     snapshot,
     nativePage,
     paginatedRoot: ast.kind === 'paginate' && !nativePage,
@@ -250,7 +250,7 @@ export function explainQuery(
       operators: schema.services[plan.service]?.queryOperators,
       serverReasons: plan.serverReasons,
       allPages: plan.config.allPages,
-      localOperators: localOperatorsFor(plan.service),
+      localOperators,
     })
   }
 

@@ -5,7 +5,7 @@ import {
   FeathersAdapter,
   Figbird,
   FigbirdProvider,
-  type CustomOperatorRegistration,
+  type CustomOperator,
   type Schema,
 } from '../lib/index.js'
 import {
@@ -98,7 +98,7 @@ export function createTestApp<S extends Schema>(
   }: {
     queryAwareFind?: boolean
     skipTotal?: boolean
-    operators?: Record<string, CustomOperatorRegistration>
+    operators?: Record<string, CustomOperator>
     eventBatchInterval?: number
     clock?: Clock
   } = {},

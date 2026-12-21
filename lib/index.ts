@@ -146,7 +146,6 @@ export {
 export type {
   ConnectionEventsSubscriber,
   CursorPaginationOptions,
-  CustomOperatorRegistration,
   FeathersAdapterOptions,
   FeathersCursorPagination,
   FeathersOffsetPagination,

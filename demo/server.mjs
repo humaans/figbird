@@ -724,8 +724,8 @@ app.service('issues').hooks({
       // Three query shapes the MemoryService can't evaluate natively:
       //   - `title.$regex` — unregistered server-only operator; figbird classifies
       //     it server-authoritative automatically.
-      //   - `$priorityBand` — custom operator also registered on FeathersAdapter
-      //     (`operators`), so figbird evaluates it locally and stays realtime-mergeable.
+      //   - `$priorityBand` — also declared on the issues service in the client
+      //     schema so Figbird can evaluate the same predicate locally.
       //   - `assignee.teamId` — a relational (dotted-path) filter; resolved with a
       //     join against users, which is exactly the server contract relational
       //     filters require (see DESIGN.md "Filtering By Related Fields").
