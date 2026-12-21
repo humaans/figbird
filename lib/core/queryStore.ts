@@ -1874,9 +1874,12 @@ export class QueryStore<
       const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
       const spared: EntityKey[] = []
       const replica = replicaOf(service)
-      for (const key of replica.bases.keys()) {
+      for (const [key, base] of replica.bases) {
         if (this.#isUnreferenced(service, serviceName, key)) {
-          if (journaled.has(key)) spared.push(key)
+          // A confirmed create can return a version before any list holds its ID.
+          // Keep that evidence in the bounded pool while reads can verify it.
+          if (journaled.has(key) || (service.queries.size > 0 && base.ordering !== undefined))
+            spared.push(key)
           else replica.forget(key)
         }
       }

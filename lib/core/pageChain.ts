@@ -51,12 +51,14 @@ export function reportedPageTotal({
   return total === undefined ? undefined : total + (removedSlots?.size ?? 0)
 }
 
-/** A server count covers deletions before the request. Deduct later
- * deletions once, even if several pages saw the same row. */
+/** Deduct a confirmed deletion once across the result. An overlapping
+ * request may already include that deletion in its count. Keep the corrected
+ * count until a request sent after the deletion can replace it. */
 export class PageTotal {
   #reported: number | undefined
   #sentAt = 0
-  #removed = new Map<string, number>()
+  #removed = new Set<string>()
+  #removedAt = 0
 
   get value(): number | undefined {
     return this.#reported === undefined
@@ -65,14 +67,16 @@ export class PageTotal {
   }
 
   report(total: number | undefined, sentAt = 0): void {
-    if (sentAt < this.#sentAt) return
+    if (sentAt < this.#sentAt || (this.#reported !== undefined && sentAt < this.#removedAt)) return
     this.#reported = total
     this.#sentAt = sentAt
-    for (const [id, at] of this.#removed) if (at <= sentAt) this.#removed.delete(id)
+    if (sentAt >= this.#removedAt) this.#removed.clear()
   }
 
   remove(id: string, at: number): void {
-    if (at > this.#sentAt && at > (this.#removed.get(id) ?? 0)) this.#removed.set(id, at)
+    if (at <= this.#sentAt) return
+    this.#removed.add(id)
+    this.#removedAt = Math.max(this.#removedAt, at)
   }
 
   replay(slots: RemovedSlots | undefined): void {

@@ -397,3 +397,106 @@ for (const cursor of [false, true])
       await flushTasks()
       t.is(ref.getSnapshot().pagination?.total, expected.length)
     })
+
+for (const delayed of [false, true])
+  test(`a projected cursor window settles at its corrected end after deletion (delayed=${delayed})`, async t => {
+    const feathers = mockFeathers({ items: { data: {} } })
+    const items = feathers.service('items')
+    const figbird = new Figbird({
+      schema,
+      adapter: new FeathersAdapter(feathers, { defaultPagination: cursorPagination({}) }),
+      eventBatchInterval: 0,
+      reconcileCooldown: 0,
+      retry: false,
+    })
+    t.teardown(() => figbird.dispose())
+    const gate = deferred<void>()
+    let reads = 0
+    items.find = async () => {
+      if (++reads > 1) throw new Error('offline')
+      if (delayed) await gate.promise
+      return {
+        data: [
+          { id: 1, name: 'One' },
+          { id: 2, name: 'Two' },
+        ],
+        total: 3,
+        limit: 2,
+        skip: 0,
+        hasNextPage: true,
+        endCursor: '2',
+      }
+    }
+    const ref = figbird.window(figbird.q.items.server(), {
+      pageSize: 2,
+      preloadPages: 0,
+      maxPages: 3,
+    })
+    const range = { start: 0, end: 3 }
+    t.teardown(ref.subscribe(() => {}, { range: delayed ? range : { start: 0, end: 2 } }))
+    await flushTasks()
+    items.emit('removed', { id: 1 })
+    await flushTasks()
+    gate.resolve()
+    await flushTasks()
+    if (!delayed) t.teardown(ref.subscribe(() => {}, { range, staleTime: Infinity }))
+    await flushTasks()
+    const state = ref.getSnapshot(range)
+    t.is(state.total, 2)
+    t.is(state.data.get(1)?.id, 2)
+    t.is(state.status, 'success')
+    t.false(state.isFetching)
+    t.is(state.error?.message, 'offline')
+  })
+
+for (const cursor of [false, true])
+  test(`a late projected window count may already exclude the deleted row (cursor=${cursor})`, async t => {
+    const feathers = mockFeathers({ items: { data: {} } })
+    const items = feathers.service('items')
+    const figbird = new Figbird({
+      schema,
+      adapter: new FeathersAdapter(
+        feathers,
+        cursor ? { defaultPagination: cursorPagination({}) } : {},
+      ),
+      eventBatchInterval: 0,
+      reconcileCooldown: 0,
+      retry: false,
+    })
+    t.teardown(() => figbird.dispose())
+    const gate = deferred<void>()
+    let reads = 0
+    items.find = async () => {
+      const read = ++reads
+      if (read > 2) throw new Error('offline')
+      if (read === 2) await gate.promise
+      return {
+        data: (read === 1 ? [1, 2] : [2, 3]).map(id => ({ id, name: String(id) })),
+        total: read === 1 ? 4 : 3,
+        limit: 2,
+        skip: 0,
+        hasNextPage: true,
+        endCursor: '2',
+      }
+    }
+    const ref = figbird.window(figbird.q.items.server(), {
+      pageSize: 2,
+      preloadPages: 0,
+      maxPages: 3,
+    })
+    const range = { start: 0, end: 2 }
+    t.teardown(ref.subscribe(() => {}, { range }))
+    await flushTasks()
+    t.is(ref.getSnapshot(range).total, 4)
+    ref.refetch()
+    await flushTasks()
+    t.is(reads, 2)
+    items.emit('removed', { id: 1 })
+    await flushTasks()
+    t.is(ref.getSnapshot(range).total, 3)
+    gate.resolve()
+    await flushTasks()
+    const state = ref.getSnapshot(range)
+    t.is(state.total, 3)
+    t.is(state.error?.message, 'offline')
+  })

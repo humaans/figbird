@@ -806,3 +806,66 @@ test('a rejected batch cannot seed another get from an edit that lost its base',
   t.false(cached)
   t.deepEqual(list.getSnapshot().data, [])
 })
+
+for (const [first, second] of [
+  [3, undefined],
+  [undefined, 3],
+  [3, 4],
+  [4, 3],
+] as const)
+  test(`partial acknowledgements keep the strongest version (${first} then ${second})`, async t => {
+    const original = { ...ada, updatedAt: 2 }
+    const { figbird, people } = app({ 1: original })
+    t.teardown(() => figbird.dispose())
+    const list = figbird.query(figbird.q.people.all())
+    t.teardown(list.subscribe(() => {}))
+    await flushTasks()
+    const rename = { name: 'Grace' }
+    const archive = { status: 'archived' }
+    const stale = { ...original, updatedAt: Math.max(first ?? 0, second ?? 0) - 1 }
+    for (const [data, version] of [
+      [rename, first],
+      [archive, second],
+    ] as const) {
+      const reply = { id: 1, ...data, ...(version === undefined ? {} : { updatedAt: version }) }
+      Object.assign(people, {
+        patch: async () => reply,
+        find:
+          data === rename ? offline : async () => ({ data: [stale], total: 1, limit: 10, skip: 0 }),
+      })
+      await figbird.m.people.patch(1, data, { params: { query: { $select: Object.keys(reply) } } })
+      await flushTasks()
+    }
+    t.deepEqual(list.getSnapshot().data, [{ ...original, ...rename, ...archive }])
+    t.regex(list.getSnapshot().error?.message ?? '', /older row/)
+  })
+
+for (const batch of [false, true])
+  test(`a confirmed selected reply guards reads without applying the edit (batch=${batch})`, async t => {
+    const original = { ...ada, updatedAt: 1 }
+    const { figbird, people } = app(batch ? {} : { 1: original })
+    t.teardown(() => figbird.dispose())
+    const list = figbird.query(figbird.q.people.all())
+    t.teardown(list.subscribe(() => {}))
+    await flushTasks()
+    const stale = { ...ada, name: 'Stale', updatedAt: 2 }
+    const saved = { ...ada, name: 'Grace', updatedAt: 3 }
+    const reply = { id: 1, name: 'computed', updatedAt: 3 }
+    let reads = 0
+    Object.assign(people, {
+      create: async () => [reply],
+      patch: async () => reply,
+      find: async () =>
+        ++reads <= 2 ? { data: [stale], total: 1, limit: 10, skip: 0 } : offline(),
+    })
+    const opts = { params: { query: { $select: ['id', 'name', 'updatedAt'] } } }
+    if (batch) await figbird.m.people.confirmed.create([{ ...ada, name: 'Grace' }], opts)
+    else await figbird.m.people.confirmed.patch(1, { name: 'Grace' }, opts)
+    await flushTasks()
+    t.deepEqual(list.getSnapshot().data, batch ? [] : [original])
+    t.is(reads, 2)
+    t.regex(list.getSnapshot().error?.message ?? '', /older row/)
+    people.emit(batch ? 'created' : 'patched', saved)
+    await flushTasks()
+    t.deepEqual(list.getSnapshot().data, [saved])
+  })

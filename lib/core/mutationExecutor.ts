@@ -519,15 +519,20 @@ export class MutationExecutor {
     // Only narrow the refresh to returned IDs if they account for the
     // whole batch. An omitted result can have a server-assigned ID.
     const batch = desc.method === 'create' && Array.isArray(desc.data) ? desc.data : undefined
-    const returned = new Map<string, unknown>()
+    const returned = new Set<string>()
     const complete: unknown[] = []
     const partial: ItemId[] = []
     for (const row of items) {
       const id = this.#peekId(row)
       if (id === undefined) continue
-      returned.set(entityKey(id), row)
-      if (needsMutationRead(desc, row, this.#peekId)) partial.push(id)
-      else complete.push(row)
+      const key = entityKey(id)
+      returned.add(key)
+      if (needsMutationRead(desc, row, this.#peekId)) {
+        partial.push(id)
+        this.#cache
+          .replica(desc.serviceName)
+          .rememberReply(key, row, (current, next) => this.#adapter.isItemStale(current, next))
+      } else complete.push(row)
     }
     if (complete.length) {
       this.#cache.ingest(
@@ -553,8 +558,7 @@ export class MutationExecutor {
       const replica = this.#cache.replica(desc.serviceName)
       for (const draft of drafts) {
         const id = this.#peekId(draft)
-        if (id !== undefined)
-          replica.settleBatchCreate(entityKey(id), draft, 'accepted', returned.get(entityKey(id)))
+        if (id !== undefined) replica.settleBatchCreate(entityKey(id), draft, 'accepted')
       }
     }
     this.#cache.invalidate(desc.serviceName, identified ? partial : undefined, cause)

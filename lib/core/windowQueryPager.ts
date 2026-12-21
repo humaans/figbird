@@ -402,8 +402,14 @@ export class CursorWindowPager implements WindowPager {
     return Array.from(view.pages(), page => page.start)
   }
 
+  // A deletion can shorten the live result before the cursor chain refills.
+  // Only wait for positions the planner can actually request.
+  #rangeEnd(end: number, view: PagerView): number {
+    return Math.min(end, this.#chain.terminalIndex ?? Infinity, view.total ?? Infinity)
+  }
+
   rangeReady(range: PagerRange, view: PagerView): boolean {
-    const knownEnd = Math.min(range.end, this.#chain.terminalIndex ?? view.total ?? range.end)
+    const knownEnd = this.#rangeEnd(range.end, view)
     let index = range.start
     while (index < knownEnd) {
       const page = this.#pageCovering(index, view)
@@ -420,12 +426,11 @@ export class CursorWindowPager implements WindowPager {
     const ensure = new Set<number>([0])
     const touch = new Set<number>()
     for (const target of targets) {
-      const lastIndex = Math.min(target + this.#config.pageSize - 1, (view.total ?? Infinity) - 1)
+      const lastIndex = this.#rangeEnd(target + this.#config.pageSize, view) - 1
       // Walk forward across the target block so evicted interior cursor pages are
       // refetched rather than skipped when only the trailing page is still cached.
       let index = target
       while (index <= lastIndex) {
-        if (this.#chain.terminalIndex !== undefined && index >= this.#chain.terminalIndex) break
         const covering = this.#pageCovering(index, view)
         if (covering) {
           touch.add(covering.start)
@@ -457,7 +462,7 @@ export class CursorWindowPager implements WindowPager {
           starts.add(page.start)
         }
       }
-      const lastIndex = Math.min(target + this.#config.pageSize - 1, (view.total ?? Infinity) - 1)
+      const lastIndex = this.#rangeEnd(target + this.#config.pageSize, view) - 1
       const nearest = this.#chain.nearestCheckpoint(lastIndex)
       if (view.page(nearest)) starts.add(nearest)
     }
@@ -527,7 +532,7 @@ export class CursorWindowPager implements WindowPager {
 
   #pagesForRange(range: PagerRange, view: PagerView): PagerPage[] {
     const pages = new Set<PagerPage>()
-    const knownEnd = Math.min(range.end, this.#chain.terminalIndex ?? view.total ?? range.end)
+    const knownEnd = this.#rangeEnd(range.end, view)
     let index = range.start
     while (index < knownEnd) {
       const covering = this.#pageCovering(index, view)

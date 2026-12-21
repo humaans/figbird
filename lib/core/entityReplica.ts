@@ -42,8 +42,9 @@ interface Confirmation extends StampedRow {
  * Batch drafts have no keyed mutation lane, so keep their pending event here. */
 interface RecordBase {
   confirmed?: Confirmation
-  /** A selected reply may prove ordering but cannot supply shared fields. */
-  accepted?: StampedRow & { reply?: unknown }
+  accepted?: StampedRow
+  /** A selected reply may prove ordering even without an optimistic edit. */
+  ordering?: unknown
   creation?: ProcessedProjectionEvent
 }
 
@@ -100,13 +101,33 @@ export class EntityReplica {
     return (this.#bases.get(key)?.accepted?.at ?? 0) > since
   }
 
+  /** Keep one private comparison value across projections which select
+   * different keys. No selected fields are used to build a visible row. */
+  rememberReply(
+    key: EntityKey,
+    reply: unknown,
+    isItemStale: (current: unknown, next: unknown) => boolean,
+  ): void {
+    if (
+      reply == null ||
+      isIdOnlyPayload(reply) ||
+      this.predatesAcceptedWrite(key, reply, isItemStale)
+    )
+      return
+    const base = this.#bases.get(key) ?? {}
+    const previous = base.ordering
+    base.ordering =
+      isPlainRecord(previous) && isPlainRecord(reply) ? { ...previous, ...reply } : reply
+    this.#bases.set(key, base)
+  }
+
   predatesAcceptedWrite(
     key: EntityKey,
     item: unknown,
     isItemStale: (current: unknown, next: unknown) => boolean,
   ): boolean {
-    const reply = this.#bases.get(key)?.accepted?.reply
-    return reply !== undefined && isItemStale(reply, item)
+    const ordering = this.#bases.get(key)?.ordering
+    return ordering !== undefined && isItemStale(ordering, item)
   }
 
   hasOverlay(key: EntityKey): boolean {
@@ -193,15 +214,10 @@ export class EntityReplica {
     return true
   }
 
-  settleBatchCreate(
-    key: EntityKey,
-    item: unknown,
-    outcome: 'accepted' | 'rejected',
-    reply?: unknown,
-  ): boolean {
+  settleBatchCreate(key: EntityKey, item: unknown, outcome: 'accepted' | 'rejected'): boolean {
     const base = this.#bases.get(key)
     if (!base?.creation || base.creation.item !== item) return false
-    if (outcome === 'accepted') this.#acknowledge(key, item, reply)
+    if (outcome === 'accepted') this.#acknowledge(key, item)
     else this.forget(key)
     return true
   }
@@ -212,7 +228,6 @@ export class EntityReplica {
     desc: MutationDescriptor,
     getId: (item: unknown) => ItemId | undefined,
     dispatched?: { base: unknown; sentAt: number } | null,
-    reply?: unknown,
   ): void {
     if (desc.method === 'create' && this.hasSynced(key)) return
     const current = this.getBase(key)
@@ -232,19 +247,14 @@ export class EntityReplica {
       next = { ...current, ...Object.fromEntries(unchanged) }
       if (sameValue(next, current)) return
     }
-    const id = reply == null ? undefined : getId(reply)
-    this.#acknowledge(key, next, id !== undefined && entityKey(id) === key ? reply : undefined)
+    this.#acknowledge(key, next)
   }
 
-  #acknowledge(key: EntityKey, item: unknown, reply: unknown): void {
+  #acknowledge(key: EntityKey, item: unknown): void {
     if (item == null) return
     const base = this.#bases.get(key) ?? {}
     delete base.creation
-    base.accepted = {
-      item,
-      at: ++this.#tick,
-      reply: reply == null || isIdOnlyPayload(reply) ? base.accepted?.reply : reply,
-    }
+    base.accepted = { item, at: ++this.#tick }
     this.#bases.set(key, base)
     this.#syncVisible(key)
   }

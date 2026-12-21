@@ -109,8 +109,10 @@ The page owns its positions. It records the slot, ID and local order of each rem
 including events replayed over a late response. Lists read the remaining
 rows in order. Windows skip the removed slots and keep the original cursor
 span. Windows and paginated lists deduct each deleted ID once from the
-server total. The replica orders requests and deletions so a late page can
-prove a deletion without deducting it again from a newer total. Only the first cursor page
+server total. A late page can prove a deletion. Its count may already reflect
+that deletion, so keep the corrected total until a request sent afterwards
+supplies a replacement. The cursor planner and the reader both stop at the
+earlier of the live total and the end of the cursor chain. Only the first cursor page
 drives refreshes. All live projected pages observe deletions. A fresh
 position supersedes the same ID on an older page. Relations stay live
 while the window waits for the root rows.
@@ -666,11 +668,14 @@ For each ID the replica keeps three facts separate.
 2. A successful optimistic write with a partial reply advances the rollback
    point for existing readers. The replica folds accepted changes into one
    private value per ID. This value cannot seed a new reader or prove membership.
-   A matching reply can establish a version through the adapter's stale check
-   without supplying any shared fields.
 3. Pending intents apply in order over that value. A rejected edit or removal
    restores the previous value for the readers that showed it, including gets.
    Rejecting a batch create also rebases pending edits on the remaining records.
+
+A matching reply can establish a version through the adapter's stale check
+without supplying shared fields. This holds for optimistic and confirmed
+writes, including batches. Selecting different fields on the next write
+does not erase a previously returned version.
 
 For example, if the server accepts a rename and then rejects a second rename,
 the list and detail view both show the first edit while verification is offline.
