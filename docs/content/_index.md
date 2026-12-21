@@ -790,28 +790,6 @@ calling it on an optimistic create or a patch without a cached base. Supply a
 complete `optimisticItem` to evaluate the predicate immediately. Patches over
 an existing complete row still update locally.
 
-#### Upgrading to 0.27
-
-You can remove `.server()` from gets that always send parameters
-and `server: true` from equivalent legacy `useGet` calls. Keep it if the query can be
-empty and even the plain get requires the server. A parameterised get now needs its
-own request even when the cached row happens to match.
-
-Move each `FeathersAdapter` operator's `byService` entries to the schema. For example,
-reuse the function from `operators.$asOf.byService['api/job-roles']` like this.
-
-```ts
-const apiService = service.from<ApiSchemaTypes>()
-const jobRoles = apiService('api/job-roles').operators({ $asOf: jobRoleAsOf })
-```
-
-Keep global functions on the adapter, as in
-`new FeathersAdapter(feathers, { operators: { $tenant: tenantOperator } })`.
-The schema takes precedence for the same service and key. The adapter no longer
-accepts `byService`. Use `CustomOperator` for a function in place of
-`CustomOperatorRegistration`. Custom adapters expose global names through
-`customOperators` and can remove `customOperatorsFor`.
-
 ### How Figbird compares versions of a row
 
 The Feathers adapter reads `updatedAt` or `updated_at` by default. It compares dates and
