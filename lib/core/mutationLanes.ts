@@ -239,17 +239,23 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const previousItem = replica.getSynced(key) ?? null
     const removedDuring = state.removedDuring === entry
     if (removedDuring) state.removedDuring = undefined
-    const reply =
-      outcome.ok && !needsMutationRead(entry.desc, outcome.item, this.#getId) ? outcome.item : null
-    const comparable = previousItem !== null && reply != null
+    // A selected reply can order the write against a full row without
+    // supplying any of that row's fields.
+    const reply = outcome.ok ? outcome.item : null
+    const partial = outcome.ok && needsMutationRead(entry.desc, reply, this.#getId)
+    const replyId = partial && reply != null ? this.#getId(reply) : undefined
+    const selected = replyId !== undefined && entityKey(replyId) === key && !isIdOnlyPayload(reply)
+    const comparable = previousItem !== null && reply != null && (!partial || selected)
     const older =
       (comparable && this.#isItemStale(previousItem, reply)) ||
-      (reply != null &&
+      (!partial &&
+        reply != null &&
         entry.desc.method !== 'remove' &&
         replica.predatesAcceptedWrite(key, reply, this.#isItemStale))
     // A conflicting event can change the row or just invalidate it. Even
     // a reply matching our own echo cannot settle a later invalidation.
     const ambiguous =
+      !partial &&
       comparable &&
       !older &&
       !removedDuring &&
@@ -288,21 +294,24 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       entry.desc.method === 'remove' ? replaced : removedDuring || older || ambiguous
     // A create might also be an old echo, and clocks can restart with an ID.
     // Confirm membership from the server after settling the delete.
-    let recheck =
+    const recheck =
+      (partial && !removedDuring) ||
       ambiguous ||
       (outcome.ok && entry.desc.method === 'remove' && (recreation !== undefined || replaced))
 
     if (outcome.ok && !superseded) {
-      const type = MUTATION_EVENT_TYPE[entry.desc.method]
-      const eventItem = entry.desc.method === 'remove' ? (reply ?? state.lastPresent) : reply
-      if (entry.desc.method !== 'remove' && eventItem == null) {
-        const id = outcome.item == null ? undefined : this.#getId(outcome.item)
-        if (id !== undefined && entityKey(id) === key)
-          replica.rememberReply(key, outcome.item, this.#isItemStale)
-        if (entry.optimistic) replica.acknowledgeWrite(key, entry.desc, this.#getId, inFlight)
+      if (partial) {
+        if (selected) replica.rememberReply(key, reply, this.#isItemStale)
+        if (entry.optimistic) {
+          // Only fall back to comparing overlapping fields when the
+          // confirmed row could be an echo of this write.
+          const newer = comparable && this.#isItemStale(reply, previousItem)
+          replica.acknowledgeWrite(key, entry.desc, this.#getId, newer ? null : inFlight)
+        }
         replica.invalidateRow(key)
-        recheck = true
       } else {
+        const type = MUTATION_EVENT_TYPE[entry.desc.method]
+        const eventItem = entry.desc.method === 'remove' ? (reply ?? state.lastPresent) : reply
         if (type === 'removed') replica.forget(key)
         else replica.writeSynced(key, eventItem)
         authoritativeEvent = {

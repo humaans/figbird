@@ -683,9 +683,12 @@ A read sent before the first acknowledgement cannot erase it. A later complete
 answer replaces it, including when the server normalized the name. A known
 older row cannot verify an edit. Retry once, then keep the prior view with a
 background error if the second response is also stale. A read started
-before dispatch cannot be the new write’s echo. For an overlapping read or
-realtime event, compare top-level fields with the rollback point at dispatch.
-Keep the fields the server changed and apply the edit to the others. When a
+before dispatch cannot be the new write’s echo. When a partial reply and a
+concurrent row have comparable versions for the same ID, the newer one wins.
+A newer reply keeps the accepted edit over the row's other fields. A newer
+row supersedes the edit. For tied or missing versions, compare top-level
+fields with the rollback point at dispatch. Keep the fields the server
+changed and apply the edit to the others. When a
 first read supplies the missing base, keep the edit until verification. Only
 another full read can settle conflicting edits to the same field. A verified
 deletion clears both the confirmed and accepted values. Replay uses the current

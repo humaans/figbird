@@ -579,6 +579,63 @@ for (const changed of ['unrelated', 'normalized', 'both'] as const)
     t.deepEqual(list.getSnapshot().data, [expected])
   })
 
+// The newer event restores the original name. The older event changes
+// it. Comparing fields alone would choose the wrong winner both ways.
+for (const [scenario, eventVersion, eventName, reply, expectedName] of [
+  ['newer write', 2, 'Other', { id: 1, updatedAt: 3 }, 'Grace'],
+  ['newer event', 3, 'Ada', { id: 1, updatedAt: 2 }, 'Ada'],
+  ['tied versions', 2, 'GRACE', { id: 1, updatedAt: 2 }, 'GRACE'],
+  ['different reply ID', 2, 'GRACE', { id: 2, updatedAt: 3 }, 'GRACE'],
+] as const)
+  for (const verification of ['offline', 'stale'] as const)
+    test(`a selected patch overlaps a realtime change (${scenario}, ${verification} verification)`, async t => {
+      const original = { ...ada, updatedAt: 1 }
+      const { figbird, people } = app({ 1: original })
+      t.teardown(() => figbird.dispose())
+      const list = figbird.query(figbird.q.people.all())
+      const detail = figbird.query(figbird.q.people.get(1))
+      for (const ref of [list, detail]) t.teardown(ref.subscribe(() => {}))
+      await flushTasks()
+
+      const result = verification === 'offline' ? reply : { ...reply, name: 'computed' }
+      const ack = deferred<typeof result>()
+      const verify = deferred<void>()
+      const read = async () => {
+        await verify.promise
+        if (verification === 'offline') return offline()
+        return original
+      }
+      Object.assign(people, {
+        patch: () => ack.promise,
+        get: read,
+        find: async () => ({ data: [await read()], total: 1, limit: 10, skip: 0 }),
+      })
+      const write = figbird.m.people.patch(
+        1,
+        { name: 'Grace' },
+        { params: { query: { $select: Object.keys(result) } } },
+      )
+      await flushTasks()
+      const event = { ...original, name: eventName, status: 'inactive', updatedAt: eventVersion }
+      people.emit('patched', event)
+      await flushTasks()
+      ack.resolve(result)
+      await write
+      await flushTasks()
+
+      const expected = { ...event, name: expectedName }
+      const check = () => {
+        t.deepEqual(detail.getSnapshot().data, expected)
+        t.deepEqual(list.getSnapshot().data, [expected])
+      }
+      t.true(list.getSnapshot().isFetching || detail.getSnapshot().isFetching)
+      check()
+      verify.resolve()
+      await flushTasks()
+      t.false(list.getSnapshot().isFetching || detail.getSnapshot().isFetching)
+      check()
+    })
+
 test('an unchanged read of a realtime row during a patch cannot count as its echo', async t => {
   const { figbird, people } = app()
   t.teardown(() => figbird.dispose())
