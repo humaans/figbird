@@ -2459,3 +2459,37 @@ test('a projected window shows a moved row once when only its new page refreshes
     [2, 3, 4, 5],
   )
 })
+
+test('a deletion follows a moved ID across both cursor generations during a rebuild', async t => {
+  const rows = makeRows(6)
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.window(app.figbird.q.items.server(), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  const read = readSettledWindow(ref, range)
+  t.teardown(read.unsubscribe)
+  t.is((await read.promise).data.get(2)?.id, 3)
+  const releaseTail = app.holdNextCursor('cursor:2')
+  const moved = rows[2]!
+  const rest = rows.filter(row => row.id !== moved.id)
+  app.replaceRows([moved, ...rest])
+  ref.refetch()
+  await flushTasks()
+  t.is(ref.getSnapshot(range).data.get(0)?.id, 3)
+  const releaseRoot = app.holdNextCursor(null)
+  app.replaceRows(rest)
+  app.emit('removed', moved)
+  await flushTasks()
+  const pending = ref.getSnapshot(range)
+  releaseRoot()
+  releaseTail()
+  await flushTasks()
+  t.false([...pending.data.values()].some(row => row.id === 3))
+  t.is(pending.data.get(3)?.id, 4)
+  t.is(pending.total, 5)
+  t.deepEqual([...ref.getSnapshot(range).data.values()], rest.slice(0, 4))
+})

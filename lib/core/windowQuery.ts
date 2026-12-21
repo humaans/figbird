@@ -636,7 +636,12 @@ export class WindowQueryRef<
       removed.add(key)
       data ??= new Map(this.#data)
       data.delete(index)
-      this.#retired?.delete(index)
+    }
+    // A cursor rebuild may still hold the same ID at its former position.
+    if (this.#retired) {
+      for (const [index, item] of this.#retired) {
+        if (removedKey(item) !== undefined) this.#retired.delete(index)
+      }
     }
     if (!data) return
     for (const page of this.#pages.values()) {
