@@ -2,6 +2,7 @@ import type {
   EntityKey,
   ItemId,
   MutationDescriptor,
+  ProcessedProjectionEvent,
   ProcessedServerEvent,
   OptimisticOverlayEntry,
   ProcessedCacheEvent,
@@ -25,7 +26,7 @@ interface PendingWrite {
 }
 
 type RecordBase =
-  | { kind: 'pending'; item: unknown }
+  | { kind: 'pending'; item: unknown; creation: ProcessedProjectionEvent }
   | { kind: 'acknowledged'; item: unknown; at: number }
   | {
       kind: 'confirmed'
@@ -83,6 +84,11 @@ export class EntityReplica {
 
   hasSynced(key: EntityKey): boolean {
     return this.#bases.get(key)?.kind === 'confirmed'
+  }
+
+  /** An accepted input can restore a reader, never establish new membership. */
+  hasPrivateBase(key: EntityKey): boolean {
+    return this.#bases.get(key)?.kind === 'acknowledged'
   }
 
   hasOverlay(key: EntityKey): boolean {
@@ -161,9 +167,10 @@ export class EntityReplica {
 
   /** A pending bulk create supplies a base to edits on each ID. Only the
    * original draft can be retired. An intervening confirmation wins. */
-  stageBatchCreate(key: EntityKey, item: unknown): boolean {
+  stageBatchCreate(creation: ProcessedProjectionEvent): boolean {
+    const { itemId: key, item } = creation
     if (this.#bases.has(key)) return false
-    this.#bases.set(key, { kind: 'pending', item })
+    this.#bases.set(key, { kind: 'pending', item, creation })
     this.#syncVisible(key)
     return true
   }
@@ -373,8 +380,7 @@ export class EntityReplica {
 
   #syncVisible(key: EntityKey): void {
     const projected = this.getProjected(key)
-    if (projected === undefined || this.#bases.get(key)?.kind === 'acknowledged')
-      this.#visible.delete(key)
+    if (projected === undefined || this.hasPrivateBase(key)) this.#visible.delete(key)
     else this.#visible.set(key, projected)
   }
 }

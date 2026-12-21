@@ -46,7 +46,17 @@ test('EntityReplica: only a confirmed record establishes freshness and supersede
   const replica = new EntityReplica()
   const draft = { id: 1, title: 'Draft' }
   const complete = { ...draft, count: 0, updatedAt: 1 }
-  t.true(replica.stageBatchCreate('1', draft))
+  t.true(
+    replica.stageBatchCreate({
+      mode: 'optimistic',
+      serviceName: 'notes',
+      type: 'created',
+      itemId: '1',
+      item: draft,
+      previousItem: null,
+      mutationLaneKey: 'notes/1',
+    }),
+  )
   t.is(replica.accepted('1'), undefined)
   assertReplicaInvariants(t, replica)
   const sentAt = replica.stamp()

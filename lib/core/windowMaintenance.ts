@@ -299,7 +299,7 @@ function decideQueryChange<TMeta>(
   query: Query<unknown, TMeta>,
   event: ProcessedCacheEvent,
   hasItem: boolean,
-  getId: ServiceState<TMeta>['getId'],
+  service: ServiceState<TMeta>,
 ): QueryDecision {
   const { type, item, previousItem, itemId } = event
   if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== itemId)
@@ -315,6 +315,13 @@ function decideQueryChange<TMeta>(
     if (!hasItem && query.maintenance.matches(previousItem) !== false) return { type: 'ignore' }
   }
   const position = !hasItem ? hiddenPositions(query, event)?.get(event.itemId) : undefined
+  if (
+    !hasItem &&
+    !position &&
+    event.mode === 'optimistic' &&
+    replicaOf(service).hasPrivateBase(itemId)
+  )
+    return { type: 'reconcile' }
   const unprovenJoin = () =>
     position === undefined &&
     event.mode === 'optimistic' &&
@@ -376,7 +383,7 @@ function decideQueryChange<TMeta>(
         matches: query.maintenance.matches,
         compare: query.maintenance.compare,
         keyOf: row => {
-          const id = getId(row)
+          const id = service.getId(row)
           return id === undefined ? undefined : entityKey(id)
         },
       },
@@ -440,7 +447,7 @@ function applyMergeEventToQuery<TMeta>(
   const { service, touch, itemAdded, itemRemoved } = context
   const { queryId } = query
   const hasItem = service.itemQueryIndex.get(event.itemId)?.has(queryId) ?? false
-  const decision = decideQueryChange(query, event, hasItem, service.getId)
+  const decision = decideQueryChange(query, event, hasItem, service)
   if (
     event.mode === 'optimistic' &&
     query.desc.method === 'find' &&

@@ -233,41 +233,93 @@ for (const shape of ['single', 'batch', 'confirmed row'] as const)
     })
 
 for (const batch of [false, true])
-  test(`a read sent before a partial create settles cannot drop it (batch=${batch})`, async t => {
+  for (const kind of ['find', 'all', 'filtered find', 'filtered all'] as const)
+    for (const timing of ['pending', 'accepted'] as const)
+      test(`${kind} sent during a create cannot drop it when ${timing} (batch=${batch})`, async t => {
+        const { figbird, people } = app()
+        t.teardown(() => figbird.dispose())
+        const q = figbird.q.people
+        const query = kind.startsWith('filtered') ? q.where({ name: 'Ada' }) : q
+        const list = figbird.query(kind.endsWith('all') ? query.all() : query)
+        t.teardown(list.subscribe(() => {}))
+        await list.suspensePromise()
+        const draft = { id: 1, name: 'Ada' }
+        const gate = deferred<void>()
+        const read = deferred<void>()
+        Object.assign(people, {
+          create: async () => {
+            await gate.promise
+            return batch ? [draft] : draft
+          },
+        })
+        const opts = { params: { query: { $select: ['id', 'name'] } } }
+        const create = batch
+          ? figbird.m.people.create([draft], opts)
+          : figbird.m.people.create(draft, opts)
+        await flushTasks()
+        t.deepEqual(list.getSnapshot().data, [draft])
+        let reads = 0
+        people.find = async () => {
+          if (++reads > 1) return offline()
+          await read.promise
+          return { data: [], total: 0, skip: 0, limit: 10 }
+        }
+        list.refetch()
+        await flushTasks()
+        t.is(reads, 1)
+        if (timing === 'pending') {
+          read.resolve()
+          await flushTasks()
+        }
+        const during = list.getSnapshot().data
+        gate.resolve()
+        await create
+        if (timing === 'accepted') read.resolve()
+        await flushTasks()
+        t.deepEqual(list.getSnapshot().data, [draft])
+        t.deepEqual(during, [draft])
+        t.is(list.rootMetadata().total, 1)
+        t.is(list.getSnapshot().error?.message, 'offline')
+      })
+
+for (const batch of [false, true])
+  test(`a private rollback value cannot join another reader via a later edit (batch=${batch})`, async t => {
     const { figbird, people } = app()
     t.teardown(() => figbird.dispose())
-    const list = figbird.query(figbird.q.people.all())
+    const q = figbird.q.people
+    const list = figbird.query(q.all())
     t.teardown(list.subscribe(() => {}))
     await list.suspensePromise()
+    const find = people.find.bind(people)
     const draft = { id: 1, name: 'Ada' }
-    const gate = deferred<void>()
-    const read = deferred<void>()
+    const edit = deferred<Person>()
     Object.assign(people, {
-      create: async () => {
-        await gate.promise
-        return batch ? [draft] : draft
-      },
+      create: async () => (batch ? [{ id: 1 }] : { id: 1 }),
+      find: offline,
+      patch: () => edit.promise,
     })
-    const opts = { params: { query: { $select: ['id', 'name'] } } }
-    const create = batch
-      ? figbird.m.people.create([draft], opts)
-      : figbird.m.people.create(draft, opts)
+    const opts = { params: { query: { $select: ['id'] } } }
+    if (batch) await figbird.m.people.create([draft], opts)
+    else await figbird.m.people.create(draft, opts)
     await flushTasks()
-    t.deepEqual(list.getSnapshot().data, [draft])
-    let reads = 0
-    people.find = async () => {
-      if (++reads > 1) return offline()
-      await read.promise
-      return { data: [], total: 0, skip: 0, limit: 10 }
-    }
-    list.refetch()
+    people.data[1] = { ...ada, name: 'ADA' }
+    people.find = find
+    const filtered = figbird.query(q.where({ name: 'Ada' }).all())
+    const answers: unknown[] = []
+    t.teardown(
+      filtered.subscribe(state => {
+        if (state.data) answers.push(state.data)
+      }),
+    )
+    await filtered.suspensePromise()
+    t.deepEqual(filtered.getSnapshot().data, [])
+    const write = figbird.m.people.patch(1, { status: 'archived' })
     await flushTasks()
-    t.is(reads, 1)
-    gate.resolve()
-    await create
-    read.resolve()
+    t.is(list.getSnapshot().data?.[0]?.status, 'archived')
+    edit.reject(new Error('rejected'))
+    await t.throwsAsync(write)
     await flushTasks()
-    t.deepEqual(list.getSnapshot().data, [draft])
-    t.is(list.rootMetadata().total, 1)
-    t.is(list.getSnapshot().error?.message, 'offline')
+    t.deepEqual(filtered.getSnapshot().data, [])
+    t.is(filtered.rootMetadata().total, 0)
+    for (const answer of answers) t.deepEqual(answer, [])
   })

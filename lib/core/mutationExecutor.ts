@@ -425,25 +425,20 @@ export class MutationExecutor {
         const id = this.#peekId(item)
         if (id === undefined) continue
         const itemId = entityKey(id)
-        const previousItem = replica.getBase(itemId) ?? null
-        const previousSource = replica.sourceOf(itemId)
+        const event: ProcessedProjectionEvent = {
+          mode: 'optimistic',
+          serviceName,
+          type,
+          itemId,
+          item,
+          previousItem: replica.getBase(itemId) ?? null,
+          previousSource: replica.sourceOf(itemId),
+          mutationLaneKey: this.#mutationLanes.keyFor(serviceName, id),
+        }
         if (type === 'created') {
-          if (!replica.stageBatchCreate(itemId, item)) continue
+          if (!replica.stageBatchCreate(event)) continue
         } else if (!replica.settleBatchCreate(itemId, item, 'rejected')) continue
-        this.#cache.project(
-          {
-            mode: 'optimistic',
-            serviceName,
-            type,
-            itemId,
-            item,
-            previousItem,
-            previousSource,
-            mutationLaneKey: this.#mutationLanes.keyFor(serviceName, id),
-          },
-          false,
-          cause,
-        )
+        this.#cache.project(event, false, cause)
       }
       this.#cache.flush()
     }

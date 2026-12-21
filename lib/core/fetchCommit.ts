@@ -240,6 +240,19 @@ export function buildFetchCommit<TMeta>({
       : events
 
   const changedIds = new Set(applicable.map(event => event.itemId))
+  // Protect existing readers across both stages of a create. A pending batch
+  // has no lane to replay its intent. Once accepted, an older response cannot
+  // replace that reader until we have a complete server record.
+  if (source === 'server' && mode === 'entity') {
+    for (const key of query.rows.ids) {
+      const base = replica.bases.get(key)
+      if (base?.kind === 'acknowledged' && sentAt !== undefined && base.at > sentAt) return null
+      if (base?.kind === 'pending' && !changedIds.has(key)) {
+        applicable.push(base.creation)
+        changedIds.add(key)
+      }
+    }
+  }
   // Only a server change protects a row from replacement. Pending writes
   // still need the fetched value as the base for a possible rollback.
   const protectedIds = new Set<EntityKey>()
@@ -356,9 +369,6 @@ export function buildFetchCommit<TMeta>({
       const accepted = replica.accepted(key)
       if (!accepted) continue
       if (sentAt !== undefined && accepted.at > sentAt) {
-        // A partial create has no complete server event to replay. Committing
-        // the older list would erase the rollback point from this reader.
-        if (accepted.kind === 'acknowledged') return null
         needsRefresh = true
         continue
       }
