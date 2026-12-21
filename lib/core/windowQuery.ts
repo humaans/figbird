@@ -1,7 +1,7 @@
 import { PageChainSlot } from './pageChain.js'
 import { QueryLifetime } from './queryLifetime.js'
 import { hashObject } from './hash.js'
-import type { PageRemovalListener } from './queryTypes.js'
+import { entityKey, type EntityKey, type PageRemovalListener } from './queryTypes.js'
 import type { QueryAST } from './queryBuilder.js'
 import { RelationalQueryRef, type RelationalQueryHost } from './relationalQuery.js'
 import type { AnySchema, Schema } from './schema.js'
@@ -97,7 +97,11 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   /** A projection can lose a row locally without changing its cursor's span. */
   servedRows?: number | undefined
   /** Sparse positions from the last answer until this page is refreshed. */
-  retained?: { rows: Map<number, T>; hasNewAnswer: (queryId: string) => boolean }
+  retained?: {
+    positions: Map<EntityKey, number>
+    anonymous: number[]
+    hasNewAnswer: (queryId: string) => boolean
+  }
   /** Hides the page's rows while it is refetched after a failure. */
   slot: PageChainSlot
 }
@@ -638,12 +642,16 @@ export class WindowQueryRef<
     for (const page of this.#pages.values()) {
       const span = this.#pagerPage(page.start)?.rowCount
       if (!span) continue
-      const rows = new Map<number, T>()
-      for (let i = 0; i < span; i++) {
-        const item = data.get(page.start + i)
-        if (item !== undefined) rows.set(i, item)
+      const positions = new Map<EntityKey, number>()
+      const anonymous: number[] = []
+      for (let i = page.start; i < page.start + span; i++) {
+        const item = data.get(i)
+        if (item === undefined) continue
+        const id = this.#host.adapter.getId(item)
+        if (id === undefined) anonymous.push(i)
+        else positions.set(entityKey(id), i)
       }
-      page.retained = { rows, hasNewAnswer }
+      page.retained = { positions, anonymous, hasNewAnswer }
       page.servedRows = span
     }
     this.#data = data
@@ -717,31 +725,67 @@ export class WindowQueryRef<
     }
   }
 
-  #retirePage(start: number): void {
-    const retired = (this.#retired ??= new Map())
-    const page = this.#pages.get(start)
-    const state = page?.ref.getSnapshot()
-    if (page && !page.failure && !page.slot.isPending && state?.status === 'success') {
-      const rows = page.retained?.rows ?? state.data
-      rows.forEach((item, index) => retired.set(start + index, item))
+  // Keep the positions but always read the latest assembled relations.
+  #copyPage(page: WindowPage<T, S, TParams, TMeta, TQuery>, target: Map<number, T>): void {
+    if (page.failure || page.slot.isPending) return
+    const state = page.ref.getSnapshot()
+    if (state.status !== 'success') return
+    const retained = page.retained
+    if (!retained) {
+      state.data.forEach((item, index) => target.set(page.start + index, item))
+      return
     }
+    let anonymous = 0
+    for (const item of state.data) {
+      const id = this.#host.adapter.getId(item)
+      const index =
+        id === undefined ? retained.anonymous[anonymous++] : retained.positions.get(entityKey(id))
+      if (index !== undefined) target.set(index, item)
+    }
+  }
+
+  #retirePage(start: number): void {
+    const page = this.#pages.get(start)
+    if (page) this.#copyPage(page, (this.#retired ??= new Map()))
     this.#dropPage(start)
   }
 
   #rebuildData(): void {
     const data = new Map<number, T>()
-    for (const [index, item] of this.#retired ?? []) {
-      if (index < (this.#total ?? Infinity)) data.set(index, item)
-    }
     const pages = Array.from(this.#pages.values()).sort((a, b) => a.start - b.start)
-    for (const page of pages) {
-      if (page.failure || page.slot.isPending) continue
-      const state = page.ref.getSnapshot()
-      if (state.status !== 'success') continue
-      const rows = page.retained?.rows ?? state.data
-      rows.forEach((item, index) => data.set(page.start + index, item))
+    let fallback: Map<number, T> | undefined
+    if (this.#retired) {
+      fallback = new Map()
+      for (const [index, item] of this.#retired) {
+        if (index < (this.#total ?? Infinity)) fallback.set(index, item)
+      }
     }
-    this.#data = data
+    for (const page of pages) {
+      if (page.retained) this.#copyPage(page, (fallback ??= new Map()))
+      else this.#copyPage(page, data)
+    }
+    if (!fallback?.size) {
+      this.#data = data
+      return
+    }
+
+    // A refill can move a row across a page boundary while its former
+    // page is still offline. The fresh position wins across the window.
+    const placed = new Set<EntityKey>()
+    for (const item of data.values()) {
+      const id = this.#host.adapter.getId(item)
+      if (id !== undefined) placed.add(entityKey(id))
+    }
+    for (const [index, item] of fallback) {
+      if (data.has(index)) continue
+      const id = this.#host.adapter.getId(item)
+      if (id !== undefined) {
+        if (placed.has(entityKey(id))) continue
+        placed.add(entityKey(id))
+      }
+      data.set(index, item)
+    }
+    this.#data = new Map([...data].sort(([a], [b]) => a - b))
   }
 
   #settleColdReads(): void {

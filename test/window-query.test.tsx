@@ -2381,3 +2381,81 @@ test('a projected offset window keeps holes across repeated deletions until refe
     [2, 4, 5, 6],
   )
 })
+
+test('a projected window with a failed refill keeps relations live across pages', async t => {
+  const { figbird, feathers } = createTestApp(
+    schema,
+    {
+      items: { data: keyed(makeRows(5)) },
+      owners: { data: { 1: { id: 1, name: 'Ada' }, 2: { id: 2, name: 'Bea' } } },
+    },
+    { queryAwareFind: true },
+  )
+  t.teardown(() => figbird.dispose())
+  const items = feathers.service('items')
+  const owners = feathers.service('owners')
+  const ref = figbird.window(figbird.q.items.server().related('owner'), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  const read = readSettledWindow(ref, range)
+  t.teardown(read.unsubscribe)
+  t.is((await read.promise).data.get(3)?.owner?.name, 'Bea')
+  items.find = async () => {
+    throw new Error('offline')
+  }
+  items.emit('removed', { id: 1 })
+  await flushTasks()
+  owners.emit('patched', { id: 2, name: 'Cara' })
+  await flushTasks()
+  const data = ref.getSnapshot(range).data
+  t.false(data.has(0))
+  t.is(data.get(1)?.owner?.name, 'Cara')
+  t.is(data.get(3)?.owner?.name, 'Cara')
+})
+
+test('a projected window shows a moved row once when only its new page refreshes', async t => {
+  const { figbird, feathers } = createTestApp(
+    schema,
+    { items: { data: keyed(makeRows(6)) } },
+    { queryAwareFind: true },
+  )
+  t.teardown(() => figbird.dispose())
+  const items = feathers.service('items')
+  const ref = figbird.window(figbird.q.items.server(), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  const read = readSettledWindow(ref, range)
+  t.teardown(read.unsubscribe)
+  await read.promise
+  const find = items.find.bind(items)
+  items.find = async params => {
+    if (params?.query?.$skip) throw new Error('second page offline')
+    return find(params)
+  }
+  delete items.data[1]
+  items.emit('removed', { id: 1 })
+  await flushTasks()
+  const state = ref.getSnapshot(range)
+  t.is(state.total, 5)
+  t.deepEqual(
+    [...state.data].map(([index, item]) => [index, item.id]),
+    [
+      [0, 2],
+      [1, 3],
+      [3, 4],
+    ],
+  )
+  items.find = find
+  ref.refetch()
+  await flushTasks()
+  t.deepEqual(
+    [...ref.getSnapshot(range).data.values()].map(row => row.id),
+    [2, 3, 4, 5],
+  )
+})

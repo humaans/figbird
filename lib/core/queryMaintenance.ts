@@ -129,7 +129,7 @@ export function compileQueryMaintenance({
           : 'entity'
   const { filters, sort, limit, skip } = splitWindow(query)
   const effectiveSort = sort ?? defaultSort
-  const keys = Object.keys(filters ?? {})
+  const keys = Object.keys(filters ?? {}).filter(key => filters?.[key] !== undefined)
   const custom = keys.some(key => isCustomOperator(key, operators, localOperators))
   const matcher = (input: Record<string, unknown> | undefined): QueryMaintenance['matches'] => {
     if (!custom) return baseMatcher(input)

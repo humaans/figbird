@@ -107,7 +107,9 @@ offset refill or cursor rebuild from combining different answers. A deletion
 outside the loaded pages needs a server answer to establish the new total.
 A window preserves the index of each survivor and leaves gaps where rows
 were deleted. Only the server can tell it how to fill those gaps. The pager
-keeps the original page span so a gap cannot invalidate a cursor.
+keeps the original page span so a gap cannot invalidate a cursor. A fresh
+position supersedes the same ID on an older page. Relations stay live while
+the window waits for the root rows.
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts
