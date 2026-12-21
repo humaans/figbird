@@ -516,31 +516,44 @@ export class MutationExecutor {
     // Only narrow the refresh to returned IDs if they account for the
     // whole batch. An omitted result can have a server-assigned ID.
     const batch = desc.method === 'create' && Array.isArray(desc.data) ? desc.data : undefined
-    const ids = items.map(this.#peekId)
-    const known = ids.filter(id => id !== undefined)
-    const returned = new Set(known.map(entityKey))
+    const returned = new Set<string>()
+    const complete: unknown[] = []
+    const partial: ItemId[] = []
+    for (const row of items) {
+      const id = this.#peekId(row)
+      if (id === undefined) continue
+      returned.add(entityKey(id))
+      if (needsMutationRead(desc, row, this.#peekId)) partial.push(id)
+      else complete.push(row)
+    }
+    if (complete.length) {
+      this.#cache.ingest(
+        desc.serviceName,
+        { type: MUTATION_EVENT_TYPE[desc.method], item: complete },
+        cause,
+      )
+    }
     const identified =
-      known.length > 0 &&
-      known.length === items.length &&
+      returned.size > 0 &&
+      returned.size === items.length &&
       (!batch ||
         (batch.length === returned.size &&
           batch.every(row => {
             const id = this.#peekId(row)
             return id === undefined || returned.has(entityKey(id))
           })))
-    if (!identified || items.some(row => needsMutationRead(desc, row, this.#peekId))) {
-      // Existing readers can roll back to the accepted input until verification.
-      if (Array.isArray(drafts)) {
-        const replica = this.#cache.replica(desc.serviceName)
-        for (const draft of drafts) {
-          const id = this.#peekId(draft)
-          if (id !== undefined) replica.settleBatchCreate(entityKey(id), draft, 'accepted')
-        }
+    if (identified && !partial.length) return
+
+    // Ingestion retires drafts for confirmed IDs. Preserve only the remaining
+    // inputs for existing readers until verification.
+    if (Array.isArray(drafts)) {
+      const replica = this.#cache.replica(desc.serviceName)
+      for (const draft of drafts) {
+        const id = this.#peekId(draft)
+        if (id !== undefined) replica.settleBatchCreate(entityKey(id), draft, 'accepted')
       }
-      this.#cache.invalidate(desc.serviceName, identified ? known : undefined, cause)
-      return
     }
-    this.#cache.ingest(desc.serviceName, { type: MUTATION_EVENT_TYPE[desc.method], item }, cause)
+    this.#cache.invalidate(desc.serviceName, identified ? partial : undefined, cause)
   }
 
   /** Rebase against every update received before a write starts or settles. */

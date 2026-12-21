@@ -20,8 +20,8 @@ export interface RootSnapshot {
 
 /** Adapter-neutral metadata attached to the relational root query. */
 export interface RootMetadata {
-  /** Size before any confirmed deletions were applied locally. */
-  servedRows?: number
+  /** Offsets removed since this page arrived. */
+  removedSlots?: ReadonlyMap<number, string>
   /** Normalized native continuation metadata, when the root is page-backed. */
   continuation: PageContinuation
   /** Server-reported result-set size, when the adapter supplied one. */
@@ -148,8 +148,8 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
   }
 
   metadata(): RootMetadata {
-    const { continuation, total, servedRows } = this.#queryRef.getPage()
-    return { continuation, total, ...(servedRows === undefined ? {} : { servedRows }) }
+    const { continuation, total, removedSlots } = this.#queryRef.getPage()
+    return { continuation, total, ...(removedSlots === undefined ? {} : { removedSlots }) }
   }
 
   ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void {
@@ -443,7 +443,7 @@ export class PagedQueryRoot<
   loadMore(graph?: QueryGraphRef): void {
     if (
       this.#reconcile.phase === 'idle' &&
-      (this.#retained || this.#pages.some(page => page.ref.getPage().servedRows !== undefined))
+      (this.#retained || this.#pages.some(page => page.ref.getPage().removedSlots !== undefined))
     ) {
       // An offset based on a short page would skip a survivor. Repair the
       // loaded pages before using their continuations again.

@@ -231,3 +231,106 @@ for (const offline of [false, true])
     await flushTasks()
     t.deepEqual(ref.getSnapshot().data, rows)
   })
+
+for (const cursor of [false, true])
+  for (const start of [0, 2])
+    for (const snapshot of [false, true])
+      test(`${cursor ? 'cursor' : 'offset'} window deletion with page ${start} in flight preserves survivor positions (snapshot=${snapshot})`, async t => {
+        const feathers = mockFeathers({ items: { data: {} } })
+        const figbird = new Figbird({
+          schema,
+          adapter: new FeathersAdapter(
+            feathers,
+            cursor ? { defaultPagination: cursorPagination({}) } : {},
+          ),
+          retry: false,
+          eventBatchInterval: 0,
+          reconcileCooldown: 0,
+        })
+        t.teardown(() => figbird.dispose())
+        const items = feathers.service('items')
+        const gate = deferred<void>()
+        const rows = Array.from({ length: 6 }, (_, i) => ({ id: i + 1, name: String(i + 1) }))
+        let offline = false
+        let held = false
+        items.find = async ({ query: q = {} } = {}) => {
+          if (offline) throw new Error('offline')
+          const skip = Number(q.$after ?? q.$skip ?? 0)
+          const data = rows.slice(skip, skip + 2)
+          if (skip === start && !held) {
+            held = true
+            await gate.promise
+          }
+          return {
+            data,
+            ...(cursor && skip ? {} : { total: 6 }),
+            limit: 2,
+            skip,
+            hasNextPage: true,
+            endCursor: String(skip + 2),
+          }
+        }
+        const query = figbird.q.items.server()
+        const ref = figbird.window(snapshot ? query.snapshot() : query, {
+          pageSize: 2,
+          preloadPages: 0,
+          maxPages: 3,
+        })
+        const range = { start: 0, end: start + 2 }
+        t.teardown(ref.subscribe(() => {}, { range }))
+        await flushTasks()
+        t.true(held)
+        offline = true
+        items.emit('removed', { id: start + 1 })
+        await flushTasks()
+        gate.resolve()
+        await flushTasks()
+        const state = ref.getSnapshot(range)
+        t.is(state.data.has(start), snapshot)
+        t.is(state.data.get(start + 1)?.id, start + 2)
+        t.is(state.total, snapshot ? 6 : 5)
+        t.is(state.error?.message, snapshot ? undefined : 'offline')
+      })
+
+for (const order of [
+  [0, 2],
+  [2, 0],
+])
+  test(`two late offset pages count each deletion once, first response ${order[0]}`, async t => {
+    const feathers = mockFeathers({ items: { data: {} } })
+    const figbird = new Figbird({
+      schema,
+      adapter: new FeathersAdapter(feathers),
+      retry: false,
+      eventBatchInterval: 0,
+      reconcileCooldown: 0,
+    })
+    t.teardown(() => figbird.dispose())
+    const items = feathers.service('items')
+    const gates = [deferred<void>(), deferred<void>()]
+    let offline = false
+    items.find = async ({ query: q = {} } = {}) => {
+      if (offline) throw new Error('offline')
+      const skip = Number(q.$skip)
+      await gates[skip / 2]!.promise
+      return { data: [{ id: 1 + skip }, { id: 2 + skip }], total: 8, skip, limit: 2 }
+    }
+    const ref = figbird.window(figbird.q.items.server(), {
+      pageSize: 2,
+      preloadPages: 0,
+      maxPages: 3,
+    })
+    const range = { start: 0, end: 4 }
+    t.teardown(ref.subscribe(() => {}, { range }))
+    await flushTasks()
+    offline = true
+    for (const id of [2, 1, 2, 3]) items.emit('removed', { id })
+    for (const skip of order) {
+      gates[skip / 2]!.resolve()
+      await flushTasks()
+    }
+    const state = ref.getSnapshot(range)
+    t.deepEqual([...state.data.keys()], [3])
+    t.is(state.data.get(3)?.id, 4)
+    t.is(state.total, 5)
+  })

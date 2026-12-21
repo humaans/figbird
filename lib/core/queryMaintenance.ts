@@ -1,3 +1,4 @@
+import type { QueryLifecycleConfig } from './queryIdentity.js'
 import {
   explainQueryNode,
   type ClassificationReason,
@@ -92,7 +93,7 @@ export function compileQueryMaintenance({
   matcher: baseMatcher,
 }: {
   desc: QueryDescriptor
-  config: QueryConfig
+  config: QueryConfig & QueryLifecycleConfig
   defaultSort: Record<string, number> | undefined
   compare: ValueComparator
   operators?: ServicePolicy | undefined
@@ -109,7 +110,7 @@ export function compileQueryMaintenance({
     operators,
     allPages: desc.method === 'get' || ('allPages' in config && config.allPages === true),
     localOperators,
-    snapshot: config.realtime === 'disabled',
+    snapshot: config.realtime === 'disabled' && !config.liveCursorPage,
   })
   const { isProjection } = explanation
   const realtime = config.skip ? 'disabled' : config.realtime
@@ -120,7 +121,7 @@ export function compileQueryMaintenance({
     !(operators && operators !== 'server' && Object.keys(operators).some(isIdField))
   const classification = desc.method === 'get' && !isProjection ? 'get' : explanation.class
   const responseMode: FetchResponseMode =
-    realtime === 'disabled'
+    realtime === 'disabled' && !(config.liveCursorPage && isProjection)
       ? 'snapshot'
       : isProjection
         ? 'projection'

@@ -182,6 +182,15 @@ function applyVisibleEventEffect<TMeta>(
   if (effect === 'remove') {
     if (!hasItem || query.state.status !== 'success') return false
     const { pageInfo } = query.state
+    // Keep the original server offsets even if the removal is replayed
+    // before any reader sees this page. The dense array still serves lists.
+    const removedSlots =
+      query.maintenance.isProjection &&
+      query.desc.method === 'find' &&
+      (query.desc.page || query.maintenance.limit !== undefined)
+        ? new Map(query.removedSlots)
+        : undefined
+    let slot = 0
     const nextState: QueryState<unknown, TMeta> =
       query.desc.method === 'get'
         ? {
@@ -199,15 +208,17 @@ function applyVisibleEventEffect<TMeta>(
               : {
                   pageInfo: { ...pageInfo, total: Math.max(0, pageInfo.total - 1) },
                 }),
-            data: query.rows.data.filter(item => !itemHasKey(item, itemId, service.getId)),
+            data: query.rows.data.filter(item => {
+              const removed = itemHasKey(item, itemId, service.getId)
+              if (removedSlots) {
+                while (removedSlots.has(slot)) slot++
+                if (removed) removedSlots.set(slot, itemId)
+                slot++
+              }
+              return !removed
+            }),
           }
-    // A shorter local projection says nothing about how many rows the server
-    // served, or whether it issued another cursor.
-    const hiddenRows =
-      query.maintenance.isProjection && query.desc.method === 'find'
-        ? (query.hiddenRows ?? 0) + 1
-        : query.hiddenRows
-    commitQuery(service, { ...query, hiddenRows, state: nextState })
+    commitQuery(service, { ...query, removedSlots, state: nextState })
     touch(queryId)
     return true
   }

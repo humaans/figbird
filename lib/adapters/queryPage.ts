@@ -8,8 +8,8 @@ export type PageContinuation =
 /** The engine's page view, independent of the adapter's metadata envelope. */
 export interface QueryPage {
   rows: unknown[]
-  /** Original size of a server page shortened locally by a deletion. */
-  servedRows?: number
+  /** Offsets removed since this page arrived. */
+  removedSlots?: ReadonlyMap<number, string>
   total: number | undefined
   continuation: PageContinuation
 }
@@ -44,14 +44,14 @@ export function servedPageCap(meta: unknown, rowCount: number, skip: number): nu
 /** Normalize current rows as well as fetched rows, so realtime totals stay current. */
 export function queryPage({
   rows,
-  removedRows = 0,
+  removedSlots,
   meta,
   query,
   pageInfo,
   allPages,
 }: {
   rows: unknown[]
-  removedRows?: number | undefined
+  removedSlots?: ReadonlyMap<number, string> | undefined
   meta: unknown
   query: Record<string, unknown> | undefined
   pageInfo?: PageInfo | undefined
@@ -60,8 +60,8 @@ export function queryPage({
   const metadata = meta && typeof meta === 'object' ? meta : {}
   const reportedTotal = pageInfo?.total ?? ('total' in metadata ? metadata.total : undefined)
   const total = typeof reportedTotal === 'number' && reportedTotal >= 0 ? reportedTotal : undefined
-  const servedRows = rows.length + removedRows
-  const page = { rows, total, ...(removedRows ? { servedRows } : {}) }
+  const servedRows = rows.length + (removedSlots?.size ?? 0)
+  const page = { rows, total, ...(removedSlots ? { removedSlots } : {}) }
   if (pageInfo) {
     return {
       ...page,

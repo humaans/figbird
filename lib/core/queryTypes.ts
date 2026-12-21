@@ -234,10 +234,12 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
    */
   serverDecided?: boolean | undefined
   /**
-   * Rows hidden by a pending write or removed from a projected server page.
+   * Rows hidden by a pending write.
    * The page is that many rows short, not at the end of its set.
    */
   hiddenRows?: number | undefined
+  /** Original offsets of confirmed deletions in the current projected page. */
+  removedSlots?: ReadonlyMap<number, string> | undefined
   maintenance: QueryMaintenance
   /** Diagnostic projection of the reconciliation scheduler; only the scheduler updates it. */
   pending: boolean

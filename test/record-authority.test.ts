@@ -649,3 +649,100 @@ for (const verified of ['Bea', 'BEA'])
     await flushTasks()
     t.is(ref.getSnapshot().data?.name, 'Cara')
   })
+
+for (const reader of ['get', 'list', 'both'] as const)
+  test(`a stale verification cannot roll back an accepted edit in ${reader}`, async t => {
+    const original = { ...ada, updatedAt: 2 }
+    const { figbird, people } = app({ 1: original })
+    t.teardown(() => figbird.dispose())
+    const detail = figbird.query(figbird.q.people.get(1))
+    const list = figbird.query(figbird.q.people.all())
+    if (reader !== 'list') t.teardown(detail.subscribe(() => {}))
+    if (reader !== 'get') t.teardown(list.subscribe(() => {}))
+    await flushTasks()
+    const stale = { ...ada, name: 'Old', updatedAt: 1 }
+    const saved = { ...ada, name: 'Grace', updatedAt: 3 }
+    let gets = 0,
+      finds = 0
+    Object.assign(people, {
+      get: async () => (++gets <= 2 ? stale : offline()),
+      find: async () =>
+        ++finds <= 2 ? { data: [stale], total: 1, limit: 10, skip: 0 } : offline(),
+      patch: async () => ({ id: 1, name: 'Grace', updatedAt: 3 }),
+    })
+    await figbird.m.people.patch(
+      1,
+      { name: 'Grace' },
+      { params: { query: { $select: ['id', 'name', 'updatedAt'] } } },
+    )
+    await flushTasks()
+    if (reader !== 'list') t.deepEqual(detail.getSnapshot().data, { ...original, name: 'Grace' })
+    if (reader !== 'get') t.deepEqual(list.getSnapshot().data, [{ ...original, name: 'Grace' }])
+    t.is(gets, reader === 'list' ? 0 : 2)
+    t.is(finds, reader === 'get' ? 0 : 2)
+    const failure = reader === 'list' ? list.getSnapshot().error : detail.getSnapshot().error
+    t.regex(failure?.message ?? '', /older row/)
+    t.false(figbird.getState().get('people')?.entities.has('1'))
+    Object.assign(people, {
+      get: async () => saved,
+      find: async () => ({ data: [saved], total: 1, limit: 10, skip: 0 }),
+    })
+    if (reader === 'get') detail.refetch()
+    else list.refetch()
+    await flushTasks()
+    if (reader !== 'list') t.deepEqual(detail.getSnapshot().data, saved)
+    if (reader !== 'get') t.deepEqual(list.getSnapshot().data, [saved])
+  })
+
+for (const confirmed of [false, true])
+  for (const response of ['short', 'id only', 'missing id'] as const)
+    test(`ordinary batch keeps complete results alongside ${response} (confirmed=${confirmed})`, async t => {
+      const { figbird, people } = app()
+      t.teardown(() => figbird.dispose())
+      const ref = figbird.query(figbird.q.people.all())
+      t.teardown(ref.subscribe(() => {}))
+      await flushTasks()
+      const inputs = [{ ...ada, name: 'ada' }, peer]
+      const reply =
+        response === 'short'
+          ? [ada]
+          : [ada, response === 'id only' ? { id: 2 } : { status: 'active' }]
+      Object.assign(people, { create: async () => reply, find: offline })
+      const m = confirmed ? figbird.m.people.confirmed : figbird.m.people
+      t.deepEqual(await m.create(inputs), reply)
+      await flushTasks()
+      t.deepEqual(ref.getSnapshot().data, confirmed ? [ada] : [ada, peer])
+      t.deepEqual(figbird.getState().get('people')?.entities.get('1'), ada)
+      t.false(figbird.getState().get('people')?.entities.has('2'))
+      t.is(ref.getSnapshot().error?.message, 'offline')
+    })
+
+test('mixed ordinary batch rechecks only the incomplete detail', async t => {
+  const { figbird, people } = app()
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.people.all())
+  t.teardown(ref.subscribe(() => {}))
+  await flushTasks()
+  const gate = deferred<void>()
+  const reads: number[] = []
+  Object.assign(people, {
+    create: async () => {
+      await gate.promise
+      return [ada, { id: 2 }]
+    },
+    get: async (id: number) => {
+      reads.push(id)
+      return id === 1 ? ada : peer
+    },
+    find: offline,
+  })
+  const write = figbird.m.people.create([{ ...ada, name: 'draft' }, peer])
+  for (const id of [1, 2]) t.teardown(figbird.query(figbird.q.people.get(id)).subscribe(() => {}))
+  await flushTasks()
+  reads.length = 0
+  gate.resolve()
+  await write
+  await flushTasks()
+  t.deepEqual(reads, [2])
+  t.deepEqual(ref.getSnapshot().data, [ada, peer])
+})

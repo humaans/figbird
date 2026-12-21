@@ -131,7 +131,7 @@ interface QueryExecution<TMeta> extends FetchExecution {
   /** Listeners that may stop holding an unbounded retry chain; see `holdsRetry`. */
   readonly retryHolds: Map<(state: QueryState<unknown, TMeta>) => void, () => boolean>
   fetchedRevision: number
-  checkingMembership?: boolean
+  verifyingStaleRead?: boolean
   overlappingReads?: OverlappingReads
 }
 
@@ -568,7 +568,7 @@ export class QueryStore<
     if (!query || query.state.status !== 'success') return EMPTY_PAGE
     return queryPage({
       rows: query.rows.data,
-      removedRows: query.maintenance.isProjection ? query.hiddenRows : undefined,
+      removedSlots: query.removedSlots,
       meta: query.state.meta,
       query: queryOfParams(query.desc.params),
       pageInfo: query.state.pageInfo,
@@ -1076,7 +1076,7 @@ export class QueryStore<
       result,
       source,
       journalEvents,
-      checkingMembership: execution.checkingMembership === true,
+      verifyingStaleRead: execution.verifyingStaleRead === true,
       overlappingReads: execution.overlappingReads,
       pendingMutationEvents: this.#mutationExecutor.overlayEvents(query.desc.serviceName),
       getId,
@@ -1093,13 +1093,13 @@ export class QueryStore<
       return this.#fetchFailed({
         queryId,
         error: new Error(
-          `figbird: ${serviceName} returned an older row that conflicts with the list after a second read`,
+          `figbird: ${serviceName} returned an older row that conflicts with the query after a second read`,
         ),
       })
     }
-    if (plan === 'check-membership' || plan === null)
-      return this.#discardFetchedResponse(queryId, plan === 'check-membership')
-    delete execution.checkingMembership
+    if (plan === 'verify-stale-read' || plan === null)
+      return this.#discardFetchedResponse(queryId, plan === 'verify-stale-read')
+    delete execution.verifyingStaleRead
     for (const laneKey of plan.deferredMutationLaneKeys) {
       this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
     }
@@ -1178,7 +1178,7 @@ export class QueryStore<
     } else {
       const query = this.#getQuery(queryId)
       if (!query) return
-      if (query.state.error || queryPolicy(query.maintenance).responseMode !== 'snapshot') {
+      if (query.state.error || queryPolicy(query.maintenance).realtimeStrategy !== 'manual') {
         this.#owe(queryId)
       }
     }
@@ -1188,7 +1188,7 @@ export class QueryStore<
     const execution = this.#executions.get(queryId)
     const inFlight = execution?.inFlight
     if (execution) {
-      delete execution.checkingMembership
+      delete execution.verifyingStaleRead
       delete execution.overlappingReads
     }
     const touched = this.#transactOverService(queryId, (service, query) => {
@@ -1218,10 +1218,10 @@ export class QueryStore<
   }
 
   /** Discard an unsafe response and reconcile from a fresh journal cursor. */
-  #discardFetchedResponse(queryId: string, checkingMembership = false): void {
+  #discardFetchedResponse(queryId: string, verifyingStaleRead = false): void {
     // Journal overflow or a racing change invalidates even a verification read.
     const execution = this.#executions.get(queryId)
-    if (execution) execution.checkingMembership = checkingMembership
+    if (execution) execution.verifyingStaleRead = verifyingStaleRead
     const touched = this.#transactOverService(queryId, (service, query) => {
       if (!query) return
       commitQuery(service, {

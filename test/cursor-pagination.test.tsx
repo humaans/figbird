@@ -16,6 +16,8 @@ import {
   type VisibilitySource,
 } from '../lib/index.js'
 import { dom, it } from './dom.js'
+import { flushTasks } from './clock.js'
+import { waitFor } from './helpers.js'
 
 interface Item {
   id: number
@@ -1424,4 +1426,31 @@ test('cursor paginate: loadMore after a remount within staleTime is served from 
 
   t.is(ref.getSnapshot().data?.length, 6)
   t.is(calls.length, 2)
+})
+
+test('a live projected cursor window reconnects only through page zero', async t => {
+  const app = createCursorApp(makeRows(6))
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.window(app.figbird.q.items.server(), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  t.teardown(ref.subscribe(() => {}, { range }))
+  await flushTasks()
+  t.is(ref.getSnapshot(range).data.size, 4)
+  app.calls.length = 0
+  const release = app.holdNextCursor('start')
+  app.emitReconnect()
+  await waitFor(() => app.calls.length > 0, 'reconnect')
+  await flushTasks()
+  const calls = app.calls.map(call => call.query.$after)
+  release()
+  await flushTasks()
+  t.deepEqual(calls, [null])
+  t.deepEqual(
+    app.calls.map(call => call.query.$after),
+    [null, 'cursor:2'],
+  )
 })

@@ -319,7 +319,7 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
   #reconcilesAfterMissedEvents(query: Query<unknown, TMeta, unknown>): boolean {
     return (
       !query.config.skip &&
-      (queryPolicy(query.maintenance).responseMode !== 'snapshot' ||
+      (queryPolicy(query.maintenance).realtimeStrategy !== 'manual' ||
         this.#reconnectQueryIds.has(query.queryId))
     )
   }

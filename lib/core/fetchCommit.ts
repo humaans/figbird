@@ -168,7 +168,7 @@ export function buildFetchCommit<TMeta>({
   result,
   source,
   journalEvents,
-  checkingMembership,
+  verifyingStaleRead,
   overlappingReads,
   pendingMutationEvents,
   getId,
@@ -183,7 +183,7 @@ export function buildFetchCommit<TMeta>({
   result: StoreResponse<TMeta>
   source: 'cache' | 'server'
   journalEvents: readonly ProcessedCacheEvent[]
-  checkingMembership: boolean
+  verifyingStaleRead: boolean
   overlappingReads: OverlappingReads | undefined
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
@@ -191,7 +191,7 @@ export function buildFetchCommit<TMeta>({
   /** The replica's stamp of the request. */
   sentAt: number | undefined
   cause?: TraceCause
-}): FetchCommitPlan<TMeta> | 'check-membership' | 'stale' | null {
+}): FetchCommitPlan<TMeta> | 'verify-stale-read' | 'stale' | null {
   const policy = queryPolicy(query.maintenance)
   const mode = policy.responseMode
   const queryMutationEvents = mode === 'snapshot' ? [] : pendingMutationEvents
@@ -346,10 +346,13 @@ export function buildFetchCommit<TMeta>({
       if (mode === 'entity' && !changedIds.has(key) && confirmed && isItemStale(confirmed, item)) {
         const { matches, compare } = query.maintenance
         if (
-          entityList &&
-          (matches(confirmed) === false || (compare && compare(item, confirmed) !== 0))
+          // An older answer cannot verify an accepted edit. Substituting
+          // the previous confirmation would roll it back for this reader.
+          replica.hasPrivateBase(key) ||
+          (entityList &&
+            (matches(confirmed) === false || (compare && compare(item, confirmed) !== 0)))
         )
-          return checkingMembership ? 'stale' : 'check-membership'
+          return verifyingStaleRead ? 'stale' : 'verify-stale-read'
         rows[index] = confirmed
         continue
       }
@@ -396,7 +399,7 @@ export function buildFetchCommit<TMeta>({
     }
   }
 
-  if ((needsRefresh || reorder) && mode !== 'snapshot') recheck.add(query.queryId)
+  if ((needsRefresh || reorder) && policy.realtimeStrategy !== 'manual') recheck.add(query.queryId)
 
   const rebased = Array.isArray(data) ? rows : data == null ? data : rows[0]
   if (reorder && Array.isArray(rebased)) rebased.sort(query.maintenance.compare)
@@ -407,6 +410,7 @@ export function buildFetchCommit<TMeta>({
       observedPageCap,
       serverDecided,
       hiddenRows: source === 'server' ? undefined : query.hiddenRows,
+      removedSlots: source === 'server' ? undefined : query.removedSlots,
       fetchedAt,
       membershipSentAt: source === 'server' ? sentAt : query.membershipSentAt,
       state: {

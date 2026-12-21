@@ -94,14 +94,9 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   lastUsed: number
   /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
-  /** A projection can lose a row locally without changing its cursor's span. */
-  servedRows?: number | undefined
-  /** Sparse positions from the last answer until this page is refreshed. */
-  retained?: {
-    positions: Map<EntityKey, number>
-    anonymous: number[]
-    hasNewAnswer: (queryId: string) => boolean
-  }
+  /** A pre-deletion answer can supply rows but cannot reset the window total. */
+  hasNewAnswer?: (queryId: string) => boolean
+  revision?: number
   /** Hides the page's rows while it is refetched after a failure. */
   slot: PageChainSlot
 }
@@ -174,7 +169,9 @@ export class WindowQueryRef<
   #version = 0
   #pagerEpoch = 0
   #data: ReadonlyMap<number, T> = EMPTY_DATA
-  #total: number | undefined
+  #reportedTotal: number | undefined
+  // IDs already deducted from the last total while overlapping pages settle.
+  #deducted: Set<EntityKey> | undefined
   // Set while a cursor chain rebuild replaces retired pages: their rows by index,
   // shown until the rebuild settles. The pages it creates are new queries of the new
   // chain generation, so nothing fetched along the old chain reaches them.
@@ -625,10 +622,17 @@ export class WindowQueryRef<
     )
   }
 
-  // The window owns absolute positions across pages. Only its first cursor
-  // page takes events, so repair the whole visible range before it refetches.
+  get #total(): number | undefined {
+    return this.#reportedTotal === undefined
+      ? undefined
+      : Math.max(0, this.#reportedTotal - (this.#deducted?.size ?? 0))
+  }
+
+  // The page owns positions. The window owns one count across all pages,
+  // including those still loading or retiring during a cursor rebuild.
   #removeRows: PageRemovalListener = (removedKey, hasNewAnswer) => {
-    const removed = new Set<string>()
+    const removed = (this.#deducted ??= new Set())
+    for (const page of this.#pages.values()) page.hasNewAnswer = hasNewAnswer
     let data: Map<number, T> | undefined
     for (const [index, item] of this.#data) {
       const key = removedKey(item)
@@ -644,23 +648,7 @@ export class WindowQueryRef<
       }
     }
     if (!data) return
-    for (const page of this.#pages.values()) {
-      const span = this.#pagerPage(page.start)?.rowCount
-      if (!span) continue
-      const positions = new Map<EntityKey, number>()
-      const anonymous: number[] = []
-      for (let i = page.start; i < page.start + span; i++) {
-        const item = data.get(i)
-        if (item === undefined) continue
-        const id = this.#host.adapter.getId(item)
-        if (id === undefined) anonymous.push(i)
-        else positions.set(entityKey(id), i)
-      }
-      page.retained = { positions, anonymous, hasNewAnswer }
-      page.servedRows = span
-    }
     this.#data = data
-    if (this.#total !== undefined) this.#total = Math.max(0, this.#total - removed.size)
     this.#version++
     this.#scheduleNotify()
     return this.#pages.values().next().value?.ref.rootQueryId()
@@ -672,8 +660,9 @@ export class WindowQueryRef<
     const state = page.ref.getSnapshot()
     // A retry settles with the root fetch alone: a relation failing or loading says
     // nothing about whether the page's rows are the retried ones.
+    const revision = page.ref.rootFetchedRevision()
     const action = page.slot.observe(page.ref.rootState() ?? state, {
-      currentRevision: page.ref.rootFetchedRevision(),
+      currentRevision: revision,
     })
     if (action.kind === 'revalidation-failed') {
       // A retry that fails cannot fall back to the rows the first failure rejected;
@@ -683,23 +672,36 @@ export class WindowQueryRef<
     } else if (
       action.kind === 'ready' &&
       state.status === 'success' &&
-      (!page.retained || page.retained.hasNewAnswer(page.ref.rootQueryId()))
+      (!this.#removalUnsub || page.revision !== revision)
     ) {
-      delete page.retained
+      if (page.hasNewAnswer?.(page.ref.rootQueryId())) delete page.hasNewAnswer
+      page.revision = revision
       const metadata = page.ref.rootMetadata()
       page.failure = undefined
-      page.servedRows = metadata.servedRows
+      const removed = metadata.removedSlots?.size ?? 0
       const effect = this.#pager.pageSucceeded(
         {
           start,
-          rowCount: page.servedRows ?? state.data.length,
+          rowCount: state.data.length + removed,
           ids: state.data.map(item => this.#host.adapter.getId(item)),
           continuation: metadata.continuation,
-          total: metadata.total,
-          revision: page.ref.rootFetchedRevision(),
+          // Restore the server count. The window applies all gaps once,
+          // including those discovered by another page.
+          total: metadata.total === undefined ? undefined : metadata.total + removed,
+          revision,
         },
         this.#pagerView,
       )
+      // The first answer can establish a baseline. Only an answer
+      // requested after the deletion can replace it and clear the deductions.
+      if (effect.updateTotal && (!page.hasNewAnswer || this.#reportedTotal === undefined)) {
+        this.#reportedTotal = effect.total
+        if (!page.hasNewAnswer) this.#deducted = undefined
+      }
+      if (metadata.removedSlots && (this.#deducted || !page.hasNewAnswer)) {
+        const ids = (this.#deducted ??= new Set())
+        for (const id of metadata.removedSlots.values()) ids.add(id)
+      }
       this.#applyPageSuccessEffect(start, effect)
     }
     this.#rebuildData()
@@ -720,10 +722,7 @@ export class WindowQueryRef<
       for (const droppedStart of effect.drop) this.#dropPage(droppedStart)
       this.#pagerEpoch += 1
     }
-    if (effect.updateTotal) {
-      this.#total = effect.total
-      this.#pagerEpoch += 1
-    }
+    if (effect.updateTotal) this.#pagerEpoch += 1
     if (effect.fail) {
       const page = this.#pages.get(start)
       if (page) page.failure = effect.fail
@@ -735,17 +734,11 @@ export class WindowQueryRef<
     if (page.failure || page.slot.isPending) return
     const state = page.ref.getSnapshot()
     if (state.status !== 'success') return
-    const retained = page.retained
-    if (!retained) {
-      state.data.forEach((item, index) => target.set(page.start + index, item))
-      return
-    }
-    let anonymous = 0
+    const gaps = page.ref.rootMetadata().removedSlots
+    let offset = 0
     for (const item of state.data) {
-      const id = this.#host.adapter.getId(item)
-      const index =
-        id === undefined ? retained.anonymous[anonymous++] : retained.positions.get(entityKey(id))
-      if (index !== undefined) target.set(index, item)
+      while (gaps?.has(offset)) offset++
+      target.set(page.start + offset++, item)
     }
   }
 
@@ -766,7 +759,7 @@ export class WindowQueryRef<
       }
     }
     for (const page of pages) {
-      if (page.retained) this.#copyPage(page, (fallback ??= new Map()))
+      if (page.hasNewAnswer) this.#copyPage(page, (fallback ??= new Map()))
       else this.#copyPage(page, data)
     }
     if (!fallback?.size) {
@@ -861,7 +854,7 @@ export class WindowQueryRef<
       status: page.slot.isPending ? 'loading' : page.failure ? 'error' : state.status,
       rowCount:
         state.status === 'success' && !page.slot.isPending && !page.failure
-          ? (page.servedRows ?? state.data.length)
+          ? state.data.length + (page.ref.rootMetadata().removedSlots?.size ?? 0)
           : 0,
     }
   }
@@ -984,7 +977,8 @@ export class WindowQueryRef<
     this.#pager.reset()
     this.#retired = null
     this.#data = EMPTY_DATA
-    this.#total = undefined
+    this.#reportedTotal = undefined
+    this.#deducted = undefined
     this.#snapshotCache.clear()
     this.#hasUnclaimedColdRead = false
     this.#cleanupFromOwnerUnmount = false

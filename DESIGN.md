@@ -105,11 +105,14 @@ It retains the surviving rows, corrected total and continuation together until
 every page has an answer requested after the deletion. This keeps a failed
 offset refill or cursor rebuild from combining different answers. A deletion
 outside the loaded pages needs a server answer to establish the new total.
-A window preserves the index of each survivor and leaves gaps where rows
-were deleted. Only the server can tell it how to fill those gaps. The pager
-keeps the original page span so a gap cannot invalidate a cursor. A fresh
-position supersedes the same ID on an older page. Relations stay live while
-the window waits for the root rows.
+The page owns its positions. It records the slot and ID of each removal,
+including events replayed over a late response. Lists read the remaining
+rows in order. Windows skip the removed slots and keep the original cursor
+span. The window deducts each deleted ID once from the server total until
+a new request supplies a replacement total. Only the first cursor page
+drives refreshes. All live projected pages observe deletions. A fresh
+position supersedes the same ID on an older page. Relations stay live
+while the window waits for the root rows.
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts
@@ -651,7 +654,10 @@ A successful write and a complete row are separate facts. A nonempty mutation
 query can select fields or request computed values. Its reply goes to the caller,
 and live reads recheck membership and values. Empty, ID-only and ID-less replies
 require the same recheck. A keyed removal confirms deletion even without a body.
-If a direct write has no identifiable result, recheck the service's live reads.
+Apply this rule per row in an ordinary batch. A complete result confirms
+its own ID even if another result is missing. If the response accounts for
+every ID, only the incomplete IDs need verification. Otherwise recheck
+the service's live reads.
 
 For each ID the replica keeps three facts separate.
 
@@ -665,7 +671,9 @@ For each ID the replica keeps three facts separate.
 For example, if the server accepts a rename and then rejects a second rename,
 the list and detail view both show the first edit while verification is offline.
 A read sent before the first acknowledgement cannot erase it. A later complete
-answer replaces it, including when the server normalized the name. A read started
+answer replaces it, including when the server normalized the name. A known
+older row cannot verify an edit. Retry once, then keep the prior view with a
+background error if the second response is also stale. A read started
 before dispatch cannot be the new write’s echo. For an overlapping read or
 realtime event, compare top-level fields with the rollback point at dispatch.
 Keep the fields the server changed and apply the edit to the others. When a
