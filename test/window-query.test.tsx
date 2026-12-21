@@ -2307,7 +2307,7 @@ test('a locally removed cursor row leaves a gap while the server refills the pag
 })
 
 for (const index of [0, 1, 2, 3])
-  test(`a projected window keeps absolute positions after removing index ${index} offline`, async t => {
+  test(`a projected window hides the deleted row at index ${index} offline`, async t => {
     const rows = makeRows(6)
     const app = createCursorWindowApp(rows)
     t.teardown(() => app.figbird.dispose())
@@ -2326,16 +2326,19 @@ for (const index of [0, 1, 2, 3])
     app.emit('removed', rows[index]!)
     await flushTasks()
     const state = ref.getSnapshot(range)
-    t.is(state.total, 5)
-    t.false(state.data.has(index))
-    for (const i of [0, 1, 2, 3]) if (i !== index) t.is(state.data.get(i)?.id, i + 1)
+    t.is(state.total, 6)
+    t.deepEqual(
+      [...state.data.values()],
+      rows.slice(0, 4).filter((_, i) => i !== index),
+    )
     app.failWith(null)
     ref.refetch()
     await flushTasks()
     t.deepEqual([...ref.getSnapshot(range).data.values()], next.slice(0, 4))
+    t.is(ref.getSnapshot(range).total, 5)
   })
 
-test('a projected offset window keeps holes across repeated deletions until refetch', async t => {
+test('a projected offset window uses the server total across repeated deletions', async t => {
   const rows = makeRows(6)
   const { figbird, feathers } = createTestApp(
     schema,
@@ -2369,13 +2372,17 @@ test('a projected offset window keeps holes across repeated deletions until refe
     items.emit('removed', { id })
     await flushTasks()
   }
-  t.deepEqual([...live.getSnapshot(range).data.keys()], [1, 3])
-  t.is(live.getSnapshot(range).total, 4)
+  t.deepEqual(
+    [...live.getSnapshot(range).data.values()].map(row => row.id),
+    [2, 4],
+  )
+  t.is(live.getSnapshot(range).total, 6)
   t.is(snapshot.getSnapshot(range).total, 6)
   t.deepEqual([...snapshot.getSnapshot(range).data.keys()], [0, 1, 2, 3])
   items.find = find
   live.refetch()
   await flushTasks()
+  t.is(live.getSnapshot(range).total, 4)
   t.deepEqual(
     [...live.getSnapshot(range).data.values()].map(row => row.id),
     [2, 4, 5, 6],
@@ -2411,9 +2418,14 @@ test('a projected window with a failed refill keeps relations live across pages'
   owners.emit('patched', { id: 2, name: 'Cara' })
   await flushTasks()
   const data = ref.getSnapshot(range).data
-  t.false(data.has(0))
-  t.is(data.get(1)?.owner?.name, 'Cara')
-  t.is(data.get(3)?.owner?.name, 'Cara')
+  t.deepEqual(
+    [...data.values()].map(row => [row.id, row.owner?.name]),
+    [
+      [2, 'Cara'],
+      [3, 'Ada'],
+      [4, 'Cara'],
+    ],
+  )
 })
 
 test('a projected window shows a moved row once when only its new page refreshes', async t => {
@@ -2490,6 +2502,7 @@ test('a deletion follows a moved ID across both cursor generations during a rebu
   await flushTasks()
   t.false([...pending.data.values()].some(row => row.id === 3))
   t.is(pending.data.get(3)?.id, 4)
-  t.is(pending.total, 5)
+  t.is(pending.total, 6)
   t.deepEqual([...ref.getSnapshot(range).data.values()], rest.slice(0, 4))
+  t.is(ref.getSnapshot(range).total, 5)
 })

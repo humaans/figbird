@@ -568,7 +568,7 @@ export class QueryStore<
     if (!query || query.state.status !== 'success') return EMPTY_PAGE
     return queryPage({
       rows: query.rows.data,
-      removedSlots: query.removedSlots,
+      hiddenRows: query.maintenance.isProjection ? query.hiddenRows : undefined,
       sentAt: query.maintenance.isProjection ? query.membershipSentAt : undefined,
       meta: query.state.meta,
       query: queryOfParams(query.desc.params),
@@ -1366,15 +1366,14 @@ export class QueryStore<
     const listeners = this.#pageRemovals.get(serviceName)
     if (listeners && removals.length) {
       const keys = new Set(removals.map(event => event.itemId))
-      const removedKey = (row: unknown) => {
+      const isRemoved = (row: unknown) => {
         const id = service.getId(row)
-        const key = id === undefined ? undefined : entityKey(id)
-        return key !== undefined && keys.has(key) ? key : undefined
+        return id !== undefined && keys.has(entityKey(id))
       }
-      // Only a request sent after the removal can replace the repaired total.
+      // A paginated list swaps in the new prefix once all pages have refreshed.
       const at = replicaOf(service).stamp()
       for (const apply of listeners) {
-        const id = apply(removedKey, at)
+        const id = apply(isRemoved, at)
         if (id !== undefined) touch(id)
       }
     }

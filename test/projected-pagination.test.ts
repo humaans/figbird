@@ -58,12 +58,14 @@ for (const cursor of [false, true])
           } else items.emit('removed', { id })
           await flushTasks()
           t.deepEqual(ref.getSnapshot().data, rows)
-          t.is(ref.getSnapshot().pagination?.total, 3)
-          t.is(ref.rootMetadata().total, 3)
+          // Only the first page supplies the total. Failed reads leave it stale.
+          const total = fail === 'first' ? 4 : 3
+          t.is(ref.getSnapshot().pagination?.total, total)
+          t.is(ref.rootMetadata().total, total)
           items.emit('removed', { id })
           await flushTasks()
           t.deepEqual(ref.getSnapshot().data, rows)
-          t.is(ref.getSnapshot().pagination?.total, 3)
+          t.is(ref.getSnapshot().pagination?.total, total)
           offline = false
           ref.refetch()
           await flushTasks()
@@ -75,7 +77,7 @@ for (const cursor of [false, true])
 
 for (const cursor of [false, true])
   for (const initialRead of [true, false])
-    test(`${cursor ? 'cursor' : 'offset'} late response (initial=${initialRead}) cannot restore the old total after a deletion`, async t => {
+    test(`${cursor ? 'cursor' : 'offset'} late response (initial=${initialRead}) hides the deleted ID and keeps the server total`, async t => {
       const feathers = mockFeathers({ items: { data: {} } })
       const api = feathers.service('items')
       const figbird = new Figbird({
@@ -117,7 +119,7 @@ for (const cursor of [false, true])
       t.true(ref.getSnapshot().pagination?.hasMore)
       if (!initialRead) t.deepEqual(ref.rootMetadata().continuation, continuation)
       t.deepEqual(ref.getSnapshot().data, initial.slice(1))
-      t.is(ref.getSnapshot().pagination?.total, 3)
+      t.is(ref.getSnapshot().pagination?.total, 4)
     })
 
 for (const cursor of [false, true])
@@ -170,7 +172,7 @@ for (const cursor of [false, true])
     await flushTasks()
     t.deepEqual(all.getSnapshot().data, rows)
     t.deepEqual(ref.getSnapshot().data, [initial[1], initial[3]])
-    t.is(ref.getSnapshot().pagination?.total, 4)
+    t.is(ref.getSnapshot().pagination?.total, 6)
     t.deepEqual(frozen.getSnapshot().data, initial.slice(0, 4))
     t.is(frozen.getSnapshot().pagination?.total, 6)
     offline = false
@@ -221,7 +223,7 @@ for (const offline of [false, true])
     t.deepEqual(ref.getSnapshot().data, rows.slice(0, offline ? 1 : 2))
     t.true(ref.getSnapshot().pagination?.hasMore)
     t.deepEqual(ref.rootMetadata().continuation, initial)
-    t.is(ref.getSnapshot().pagination?.total, 4)
+    t.is(ref.getSnapshot().pagination?.total, offline ? 5 : 4)
     fail = false
     if (offline) {
       ref.loadMore()
@@ -235,7 +237,7 @@ for (const offline of [false, true])
 for (const cursor of [false, true])
   for (const start of [0, 2])
     for (const snapshot of [false, true])
-      test(`${cursor ? 'cursor' : 'offset'} window deletion with page ${start} in flight preserves survivor positions (snapshot=${snapshot})`, async t => {
+      test(`${cursor ? 'cursor' : 'offset'} window deletion with page ${start} in flight filters the late response (snapshot=${snapshot})`, async t => {
         const feathers = mockFeathers({ items: { data: {} } })
         const figbird = new Figbird({
           schema,
@@ -286,9 +288,9 @@ for (const cursor of [false, true])
         gate.resolve()
         await flushTasks()
         const state = ref.getSnapshot(range)
-        t.is(state.data.has(start), snapshot)
-        t.is(state.data.get(start + 1)?.id, start + 2)
-        t.is(state.total, snapshot ? 6 : 5)
+        const expected = rows.slice(0, range.end).filter(row => snapshot || row.id !== start + 1)
+        t.deepEqual([...state.data.values()], expected)
+        t.is(state.total, 6)
         t.is(state.error?.message, snapshot ? undefined : 'offline')
       })
 
@@ -296,7 +298,7 @@ for (const order of [
   [0, 2],
   [2, 0],
 ])
-  test(`two late offset pages count each deletion once, first response ${order[0]}`, async t => {
+  test(`two late offset pages hide repeated deletions, first response ${order[0]}`, async t => {
     const feathers = mockFeathers({ items: { data: {} } })
     const figbird = new Figbird({
       schema,
@@ -330,9 +332,8 @@ for (const order of [
       await flushTasks()
     }
     const state = ref.getSnapshot(range)
-    t.deepEqual([...state.data.keys()], [3])
-    t.is(state.data.get(3)?.id, 4)
-    t.is(state.total, 5)
+    t.deepEqual([...state.data.values()], [{ id: 4 }])
+    t.is(state.total, 8)
   })
 
 for (const cursor of [false, true])
@@ -391,15 +392,16 @@ for (const cursor of [false, true])
       await flushTasks()
       const expected = snapshot ? rows : rows.filter(row => row.id !== 3)
       t.deepEqual(ref.getSnapshot().data, expected)
-      t.is(ref.getSnapshot().pagination?.total, expected.length)
-      t.is(ref.rootMetadata().total, expected.length)
+      const total = mode === 'fresh' ? 3 : 4
+      t.is(ref.getSnapshot().pagination?.total, total)
+      t.is(ref.rootMetadata().total, total)
       items.emit('removed', { id: 3 })
       await flushTasks()
-      t.is(ref.getSnapshot().pagination?.total, expected.length)
+      t.is(ref.getSnapshot().pagination?.total, total)
     })
 
 for (const delayed of [false, true])
-  test(`a projected cursor window settles at its corrected end after deletion (delayed=${delayed})`, async t => {
+  test(`a projected cursor window retries a missing page after a failed refill (delayed=${delayed})`, async t => {
     const feathers = mockFeathers({ items: { data: {} } })
     const items = feathers.service('items')
     const figbird = new Figbird({
@@ -412,7 +414,19 @@ for (const delayed of [false, true])
     t.teardown(() => figbird.dispose())
     const gate = deferred<void>()
     let reads = 0
+    let recovered = false
     items.find = async () => {
+      if (recovered)
+        return {
+          data: [
+            { id: 2, name: 'Two' },
+            { id: 3, name: 'Three' },
+          ],
+          total: 2,
+          limit: 2,
+          skip: 0,
+          hasNextPage: false,
+        }
       if (++reads > 1) throw new Error('offline')
       if (delayed) await gate.promise
       return {
@@ -442,11 +456,26 @@ for (const delayed of [false, true])
     if (!delayed) t.teardown(ref.subscribe(() => {}, { range, staleTime: Infinity }))
     await flushTasks()
     const state = ref.getSnapshot(range)
-    t.is(state.total, 2)
-    t.is(state.data.get(1)?.id, 2)
-    t.is(state.status, 'success')
+    t.is(state.total, 3)
+    t.deepEqual(
+      [...state.data.values()].map(row => row.id),
+      [2],
+    )
+    // Index 2 is still in the server's reported range and could not load.
+    t.is(state.status, 'error')
     t.false(state.isFetching)
     t.is(state.error?.message, 'offline')
+    recovered = true
+    ref.refetch()
+    await flushTasks()
+    const fresh = ref.getSnapshot(range)
+    t.is(fresh.status, 'success')
+    t.is(fresh.total, 2)
+    t.is(fresh.error, null)
+    t.deepEqual(
+      [...fresh.data.values()].map(row => row.id),
+      [2, 3],
+    )
   })
 
 for (const cursor of [false, true])
@@ -493,7 +522,7 @@ for (const cursor of [false, true])
     t.is(reads, 2)
     items.emit('removed', { id: 1 })
     await flushTasks()
-    t.is(ref.getSnapshot(range).total, 3)
+    t.is(ref.getSnapshot(range).total, 4)
     gate.resolve()
     await flushTasks()
     const state = ref.getSnapshot(range)

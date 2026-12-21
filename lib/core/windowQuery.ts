@@ -1,4 +1,4 @@
-import { PageChainSlot, PageTotal, reportedPageTotal } from './pageChain.js'
+import { PageChainSlot } from './pageChain.js'
 import { QueryLifetime } from './queryLifetime.js'
 import { hashObject } from './hash.js'
 import { entityKey, type EntityKey, type PageRemovalListener } from './queryTypes.js'
@@ -94,7 +94,6 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   lastUsed: number
   /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
-  sentAt?: number
   revision?: number
   /** Hides the page's rows while it is refetched after a failure. */
   slot: PageChainSlot
@@ -168,8 +167,7 @@ export class WindowQueryRef<
   #version = 0
   #pagerEpoch = 0
   #data: ReadonlyMap<number, T> = EMPTY_DATA
-  #pageTotal = new PageTotal()
-  #lastRemoval = 0
+  #total: number | undefined
   // Set while a cursor chain rebuild replaces retired pages: their rows by index,
   // shown until the rebuild settles. The pages it creates are new queries of the new
   // chain generation, so nothing fetched along the old chain reaches them.
@@ -196,7 +194,7 @@ export class WindowQueryRef<
     this.#onLeaseExpired = options?.onLeaseExpired ?? null
     this.#lifetime = new QueryLifetime(host.clock, host.queryStore.boundaryFailures)
 
-    const getTotal = () => this.#pageTotal.value
+    const getTotal = () => this.#total
     this.#pagerView = {
       get total() {
         return getTotal()
@@ -323,7 +321,7 @@ export class WindowQueryRef<
       state = {
         status: 'error',
         data: this.#data,
-        total: this.#pageTotal.value,
+        total: this.#total,
         error: coldError,
         isFetching: false,
       }
@@ -331,7 +329,7 @@ export class WindowQueryRef<
       state = {
         status: 'loading',
         data: this.#data,
-        total: this.#pageTotal.value,
+        total: this.#total,
         error: null,
         isFetching: true,
       }
@@ -339,7 +337,7 @@ export class WindowQueryRef<
       state = {
         status: 'success',
         data: this.#data,
-        total: this.#pageTotal.value,
+        total: this.#total,
         error: backgroundError,
         isFetching,
       }
@@ -511,7 +509,7 @@ export class WindowQueryRef<
       for (const start of this.#pager.targetStarts(
         subscriber.range,
         this.#config.preloadPages,
-        this.#pageTotal.value,
+        this.#total,
       )) {
         starts.add(start)
       }
@@ -520,7 +518,7 @@ export class WindowQueryRef<
       for (const start of this.#pager.targetStarts(
         read.value.range,
         this.#config.preloadPages,
-        this.#pageTotal.value,
+        this.#total,
       )) {
         starts.add(start)
       }
@@ -620,22 +618,18 @@ export class WindowQueryRef<
     )
   }
 
-  // The page owns positions. The window owns one count across all pages,
-  // including those still loading or retiring during a cursor rebuild.
-  #removeRows: PageRemovalListener = (removedKey, removedAt) => {
-    this.#lastRemoval = removedAt
+  // Retired cursor rows can outlive their page subscriptions.
+  #removeRows: PageRemovalListener = isRemoved => {
     let data: Map<number, T> | undefined
     for (const [index, item] of this.#data) {
-      const key = removedKey(item)
-      if (key === undefined) continue
-      this.#pageTotal.remove(key, removedAt)
+      if (!isRemoved(item)) continue
       data ??= new Map(this.#data)
       data.delete(index)
     }
     // A cursor rebuild may still hold the same ID at its former position.
     if (this.#retired) {
       for (const [index, item] of this.#retired) {
-        if (removedKey(item) !== undefined) this.#retired.delete(index)
+        if (isRemoved(item)) this.#retired.delete(index)
       }
     }
     if (!data) return
@@ -667,22 +661,18 @@ export class WindowQueryRef<
     ) {
       page.revision = revision
       const metadata = page.ref.rootMetadata()
-      page.sentAt = metadata.sentAt ?? 0
       page.failure = undefined
-      const removed = metadata.removedSlots?.size ?? 0
       const effect = this.#pager.pageSucceeded(
         {
           start,
-          rowCount: state.data.length + removed,
+          rowCount: state.data.length + (metadata.hiddenRows ?? 0),
           ids: state.data.map(item => this.#host.adapter.getId(item)),
           continuation: metadata.continuation,
-          total: reportedPageTotal(metadata),
+          total: metadata.total,
           revision,
         },
         this.#pagerView,
       )
-      if (effect.updateTotal) this.#pageTotal.report(effect.total, metadata.sentAt)
-      this.#pageTotal.replay(metadata.removedSlots)
       this.#applyPageSuccessEffect(start, effect)
     }
     this.#rebuildData()
@@ -703,68 +693,53 @@ export class WindowQueryRef<
       for (const droppedStart of effect.drop) this.#dropPage(droppedStart)
       this.#pagerEpoch += 1
     }
-    if (effect.updateTotal) this.#pagerEpoch += 1
+    if (effect.updateTotal) {
+      this.#total = effect.total
+      this.#pagerEpoch += 1
+    }
     if (effect.fail) {
       const page = this.#pages.get(start)
       if (page) page.failure = effect.fail
     }
   }
 
-  // Keep the positions but always read the latest assembled relations.
-  #copyPage(page: WindowPage<T, S, TParams, TMeta, TQuery>, target: Map<number, T>): void {
-    if (page.failure || page.slot.isPending) return
-    const state = page.ref.getSnapshot()
-    if (state.status !== 'success') return
-    const gaps = page.ref.rootMetadata().removedSlots
-    let offset = 0
-    for (const item of state.data) {
-      while (gaps?.has(offset)) offset++
-      target.set(page.start + offset++, item)
-    }
-  }
-
   #retirePage(start: number): void {
+    const retired = (this.#retired ??= new Map())
     const page = this.#pages.get(start)
-    if (page) this.#copyPage(page, (this.#retired ??= new Map()))
+    const state = page?.ref.getSnapshot()
+    if (page && !page.failure && !page.slot.isPending && state?.status === 'success') {
+      state.data.forEach((item, index) => retired.set(start + index, item))
+    }
     this.#dropPage(start)
   }
 
   #rebuildData(): void {
     const data = new Map<number, T>()
-    const pages = Array.from(this.#pages.values()).sort((a, b) => a.start - b.start)
-    let fallback: Map<number, T> | undefined
-    if (this.#retired) {
-      fallback = new Map()
-      for (const [index, item] of this.#retired) {
-        if (index < (this.#pageTotal.value ?? Infinity)) fallback.set(index, item)
-      }
-    }
-    for (const page of pages) {
-      if ((page.sentAt ?? 0) < this.#lastRemoval) this.#copyPage(page, (fallback ??= new Map()))
-      else this.#copyPage(page, data)
-    }
-    if (!fallback?.size) {
-      this.#data = data
-      return
-    }
-
-    // A refill can move a row across a page boundary while its former
-    // page is still offline. The fresh position wins across the window.
-    const placed = new Set<EntityKey>()
-    for (const item of data.values()) {
-      const id = this.#host.adapter.getId(item)
-      if (id !== undefined) placed.add(entityKey(id))
-    }
-    for (const [index, item] of fallback) {
-      if (data.has(index)) continue
-      const id = this.#host.adapter.getId(item)
-      if (id !== undefined) {
-        if (placed.has(entityKey(id))) continue
-        placed.add(entityKey(id))
+    // Independent refills can temporarily put the same ID on two pages.
+    // Prefer active pages to rows retained during a cursor rebuild.
+    const seen = this.#removalUnsub ? new Set<EntityKey>() : undefined
+    const put = (index: number, item: T) => {
+      if (seen) {
+        const id = this.#host.adapter.getId(item)
+        if (id !== undefined) {
+          const key = entityKey(id)
+          if (seen.has(key)) return
+          seen.add(key)
+        }
       }
       data.set(index, item)
     }
-    this.#data = new Map([...data].sort(([a], [b]) => a - b))
+    const pages = Array.from(this.#pages.values()).sort((a, b) => a.start - b.start)
+    for (const page of pages) {
+      if (page.failure || page.slot.isPending) continue
+      const state = page.ref.getSnapshot()
+      if (state.status !== 'success') continue
+      state.data.forEach((item, index) => put(page.start + index, item))
+    }
+    for (const [index, item] of this.#retired ?? []) {
+      if (!data.has(index) && index < (this.#total ?? Infinity)) put(index, item)
+    }
+    this.#data = this.#retired ? new Map([...data].sort(([a], [b]) => a - b)) : data
   }
 
   #settleColdReads(): void {
@@ -835,14 +810,14 @@ export class WindowQueryRef<
       status: page.slot.isPending ? 'loading' : page.failure ? 'error' : state.status,
       rowCount:
         state.status === 'success' && !page.slot.isPending && !page.failure
-          ? state.data.length + (page.ref.rootMetadata().removedSlots?.size ?? 0)
+          ? state.data.length + (page.ref.rootMetadata().hiddenRows ?? 0)
           : 0,
     }
   }
 
   #retiredRowsCover(range: WindowRange): boolean {
     if (!this.#retired) return false
-    const end = Math.min(range.end, this.#pageTotal.value ?? range.end)
+    const end = Math.min(range.end, this.#total ?? range.end)
     for (let index = range.start; index < end; index++) {
       if (!this.#data.has(index)) return false
     }
@@ -958,8 +933,7 @@ export class WindowQueryRef<
     this.#pager.reset()
     this.#retired = null
     this.#data = EMPTY_DATA
-    this.#pageTotal = new PageTotal()
-    this.#lastRemoval = 0
+    this.#total = undefined
     this.#snapshotCache.clear()
     this.#hasUnclaimedColdRead = false
     this.#cleanupFromOwnerUnmount = false

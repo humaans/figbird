@@ -181,16 +181,12 @@ function applyVisibleEventEffect<TMeta>(
   const hasItem = service.itemQueryIndex.get(itemId)?.has(queryId) ?? false
   if (effect === 'remove') {
     if (!hasItem || query.state.status !== 'success') return false
-    const { pageInfo } = query.state
-    // Keep the original server offsets even if the removal is replayed
-    // before any reader sees this page. The dense array still serves lists.
-    const removedSlots =
+    // A projected page can hide an ID, but only its next server answer
+    // can establish a new total and page boundary.
+    const projectedPage =
       query.maintenance.isProjection &&
       query.desc.method === 'find' &&
-      (query.desc.page || query.maintenance.limit !== undefined)
-        ? new Map(query.removedSlots)
-        : undefined
-    let slot = 0
+      (query.desc.page !== undefined || query.maintenance.limit !== undefined)
     const nextState: QueryState<unknown, TMeta> =
       query.desc.method === 'get'
         ? {
@@ -202,24 +198,14 @@ function applyVisibleEventEffect<TMeta>(
           }
         : {
             ...query.state,
-            meta: itemRemoved(query.state.meta),
-            ...(pageInfo?.total === undefined
-              ? {}
-              : {
-                  pageInfo: { ...pageInfo, total: Math.max(0, pageInfo.total - 1) },
-                }),
-            data: query.rows.data.filter(item => {
-              const removed = itemHasKey(item, itemId, service.getId)
-              if (removedSlots) {
-                while (removedSlots.has(slot)) slot++
-                if (removed && event.mode === 'server' && event.removedAt !== undefined)
-                  removedSlots.set(slot, { id: itemId, at: event.removedAt })
-                slot++
-              }
-              return !removed
-            }),
+            meta: projectedPage ? query.state.meta : itemRemoved(query.state.meta),
+            data: query.rows.data.filter(item => !itemHasKey(item, itemId, service.getId)),
           }
-    commitQuery(service, { ...query, removedSlots, state: nextState })
+    commitQuery(service, {
+      ...query,
+      hiddenRows: projectedPage ? (query.hiddenRows ?? 0) + 1 : query.hiddenRows,
+      state: nextState,
+    })
     touch(queryId)
     return true
   }

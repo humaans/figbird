@@ -1,8 +1,5 @@
 import type { PageCursor, PageInfo } from './adapter.js'
 
-/** Original offset to deleted ID and the replica stamp of its removal. */
-export type RemovedSlots = ReadonlyMap<number, { id: string; at: number }>
-
 export type PageContinuation =
   | { kind: 'done' }
   | { kind: 'offset'; offset: number }
@@ -11,9 +8,9 @@ export type PageContinuation =
 /** The engine's page view, independent of the adapter's metadata envelope. */
 export interface QueryPage {
   rows: unknown[]
-  /** Request stamp for ordering a projected total against removals. */
+  /** Request stamp for replacing a paginated result after a deletion. */
   sentAt?: number
-  removedSlots?: RemovedSlots
+  hiddenRows?: number
   total: number | undefined
   continuation: PageContinuation
 }
@@ -48,7 +45,7 @@ export function servedPageCap(meta: unknown, rowCount: number, skip: number): nu
 /** Normalize current rows as well as fetched rows, so realtime totals stay current. */
 export function queryPage({
   rows,
-  removedSlots,
+  hiddenRows,
   sentAt,
   meta,
   query,
@@ -57,7 +54,7 @@ export function queryPage({
 }: {
   rows: unknown[]
   sentAt?: number | undefined
-  removedSlots?: RemovedSlots | undefined
+  hiddenRows?: number | undefined
   meta: unknown
   query: Record<string, unknown> | undefined
   pageInfo?: PageInfo | undefined
@@ -66,12 +63,12 @@ export function queryPage({
   const metadata = meta && typeof meta === 'object' ? meta : {}
   const reportedTotal = pageInfo?.total ?? ('total' in metadata ? metadata.total : undefined)
   const total = typeof reportedTotal === 'number' && reportedTotal >= 0 ? reportedTotal : undefined
-  const servedRows = rows.length + (removedSlots?.size ?? 0)
+  const servedRows = rows.length + (hiddenRows ?? 0)
   const page = {
     rows,
     total,
     ...(sentAt === undefined ? {} : { sentAt }),
-    ...(removedSlots ? { removedSlots } : {}),
+    ...(hiddenRows ? { hiddenRows } : {}),
   }
   if (pageInfo) {
     return {

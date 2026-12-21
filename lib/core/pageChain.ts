@@ -1,4 +1,3 @@
-import type { RemovedSlots, QueryPage } from '../adapters/queryPage.js'
 import type { PageCursor } from '../adapters/adapter.js'
 import type { QueryDescriptor } from './queryTypes.js'
 
@@ -39,48 +38,6 @@ export function buildCursorPageDescriptor(
       ...(after !== undefined ? { after } : {}),
       includeTotal,
     },
-  }
-}
-
-/** A page has already deducted its own gaps. Restore the original
- * count before combining deletions across the whole result. */
-export function reportedPageTotal({
-  total,
-  removedSlots,
-}: Pick<QueryPage, 'total' | 'removedSlots'>): number | undefined {
-  return total === undefined ? undefined : total + (removedSlots?.size ?? 0)
-}
-
-/** Deduct a confirmed deletion once across the result. An overlapping
- * request may already include that deletion in its count. Keep the corrected
- * count until a request sent after the deletion can replace it. */
-export class PageTotal {
-  #reported: number | undefined
-  #sentAt = 0
-  #removed = new Set<string>()
-  #removedAt = 0
-
-  get value(): number | undefined {
-    return this.#reported === undefined
-      ? undefined
-      : Math.max(0, this.#reported - this.#removed.size)
-  }
-
-  report(total: number | undefined, sentAt = 0): void {
-    if (sentAt < this.#sentAt || (this.#reported !== undefined && sentAt < this.#removedAt)) return
-    this.#reported = total
-    this.#sentAt = sentAt
-    if (sentAt >= this.#removedAt) this.#removed.clear()
-  }
-
-  remove(id: string, at: number): void {
-    if (at <= this.#sentAt) return
-    this.#removed.add(id)
-    this.#removedAt = Math.max(this.#removedAt, at)
-  }
-
-  replay(slots: RemovedSlots | undefined): void {
-    if (slots) for (const { id, at } of slots.values()) this.remove(id, at)
   }
 }
 

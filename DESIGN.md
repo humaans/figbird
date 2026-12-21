@@ -97,25 +97,15 @@ as one opened earlier, even if the write and the next refresh both fail.
 Live reads drain pending events for their service before reading the journal.
 The server owns a projection's fields. A realtime removal, a successful remove
 and a verified omission from a complete read all establish the same fact about
-an ID. Each live projected find holding that ID drops it and adjusts its total once, even if
-an optimistic write already hid the ordinary record or the next refresh fails.
+an ID. Live projections hide that ID, including when a late response still contains it.
 A get or a projection without enough IDs must recheck before showing the response.
-A paginated projection counts each deleted ID once across all loaded pages.
-It retains the surviving rows, corrected total and continuation together until
-every page has an answer requested after the deletion. This keeps a failed
-offset refill or cursor rebuild from combining different answers. A deletion
-outside the loaded pages needs a server answer to establish the new total.
-The page owns its positions. It records the slot, ID and local order of each removal,
-including events replayed over a late response. Lists read the remaining
-rows in order. Windows skip the removed slots and keep the original cursor
-span. Windows and paginated lists deduct each deleted ID once from the
-server total. A late page can prove a deletion. Its count may already reflect
-that deletion, so keep the corrected total until a request sent afterwards
-supplies a replacement. The cursor planner and the reader both stop at the
-earlier of the live total and the end of the cursor chain. Only the first cursor page
-drives refreshes. All live projected pages observe deletions. A fresh
-position supersedes the same ID on an older page. Relations stay live
-while the window waits for the root rows.
+
+For projected pages the server owns positions and totals. A deletion can leave
+a page short until the next successful refresh. The page remembers how many rows
+it hid so the cursor and offset still span the original response. The window
+skips duplicate IDs while pages refill independently. A paginated list keeps
+its surviving rows together until every loaded page has refreshed, so a failed
+refill cannot mix old and new pages. Only the first cursor page drives refreshes.
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts

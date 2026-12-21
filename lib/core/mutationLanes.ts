@@ -315,7 +315,6 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
         if (type === 'removed') replica.forget(key)
         else replica.writeSynced(key, eventItem)
         authoritativeEvent = {
-          ...(type === 'removed' ? { removedAt: replica.stamp() } : {}),
           mode: 'server',
           source: 'mutation',
           serviceName: state.serviceName,

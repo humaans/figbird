@@ -414,7 +414,6 @@ export class EntityReplica {
         this.#syncVisible(itemId)
       }
       const confirmed: ProcessedServerEvent = {
-        ...(event.type === 'removed' ? { removedAt: this.stamp() } : {}),
         ...event,
         serviceName,
         previousItem: previousSynced,

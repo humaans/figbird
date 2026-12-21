@@ -387,7 +387,7 @@ const row = rows.get(index) // undefined while that block is loading
 - Suspends only on the initial window; scrolling keeps the component mounted while new blocks load.
 - Fetches visible + `preloadPages` blocks, assembles relations per block, and evicts distant blocks past `maxPages`.
 - Offset services jump directly to any index; cursor services walk from the nearest cached cursor checkpoint.
-- A confirmed deletion in a projected window leaves a gap at that index until the server refills the page. Render a placeholder when `rows.get(index)` is `undefined`, even after a failed refresh.
+- A projected window hides confirmed deletions immediately. Until the server refills the page, positions may shift and the total may be stale. Render a placeholder when `rows.get(index)` is `undefined`.
 - Do not chain `.limit()`, `.skip()`, `.paginate()`, or `.all()` — `useWindowQuery` owns the window.
 
 ### Cursor pagination
@@ -501,11 +501,10 @@ record before using those changes.
 
 Optimistic edits update ordinary records immediately. A parameterised get, a
 `$select` projection or a server-only list keeps its own server values until
-the next read. A confirmed deletion removes the identified row from a live find
-and updates its total, even if the refresh fails. In a paginated projection,
-Figbird keeps the remaining rows and their corrected total together while
-it reloads the pages. If the refresh fails, `loadMore()` retries those pages
-before advancing.
+the next read. Live projections hide confirmed deletions by ID. For paginated
+lists and windows, Figbird asks the server for updated pages and totals.
+If a refresh fails, the total can stay stale. On a paginated list, `loadMore()`
+retries incomplete pages before advancing.
 
 ### `useAction` rules
 

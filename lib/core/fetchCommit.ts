@@ -412,7 +412,6 @@ export function buildFetchCommit<TMeta>({
       observedPageCap,
       serverDecided,
       hiddenRows: source === 'server' ? undefined : query.hiddenRows,
-      removedSlots: source === 'server' ? undefined : query.removedSlots,
       fetchedAt,
       membershipSentAt: source === 'server' ? sentAt : query.membershipSentAt,
       state: {
