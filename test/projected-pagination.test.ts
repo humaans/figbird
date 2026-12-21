@@ -334,3 +334,66 @@ for (const order of [
     t.is(state.data.get(3)?.id, 4)
     t.is(state.total, 5)
   })
+
+for (const cursor of [false, true])
+  for (const mode of cursor ? ['snapshot', 'hidden'] : ['snapshot', 'hidden', 'offline', 'fresh'])
+    test(`a projected loadMore replays a deletion before publishing the page (cursor=${cursor}, mode=${mode})`, async t => {
+      const feathers = mockFeathers({ items: { data: {} } })
+      const items = feathers.service('items')
+      const snapshot = mode === 'snapshot'
+      let hidden = false
+      const figbird = new Figbird({
+        schema,
+        adapter: new FeathersAdapter(
+          feathers,
+          cursor ? { defaultPagination: cursorPagination({}) } : {},
+        ),
+        retry: false,
+        reconcileCooldown: 0,
+        eventBatchInterval: 0,
+        visibility: { isHidden: () => hidden, onChange: () => () => {} },
+      })
+      t.teardown(() => figbird.dispose())
+      const rows = [1, 2, 3, 4].map(id => ({ id, name: String(id) }))
+      const gate = deferred<void>()
+      let requests = 0
+      items.find = async ({ query: q = {} } = {}) => {
+        const skip = Number(q.$after ?? q.$skip ?? 0)
+        requests++
+        if (requests > 2) {
+          if (mode === 'fresh' && !skip) return { data: rows.slice(0, 2), limit: 2, total: 3, skip }
+          throw new Error('offline')
+        }
+        if (skip) await gate.promise
+        return {
+          data: rows.slice(skip, skip + 2),
+          ...(cursor && skip ? {} : { total: 4 }),
+          limit: 2,
+          skip,
+          hasNextPage: !skip,
+          endCursor: String(skip + 2),
+        }
+      }
+      const query = figbird.q.items.server()
+      const ref = figbird.query(
+        (snapshot ? query.snapshot() : query).paginate({ pageSize: 2, includeTotal: true }),
+      )
+      t.teardown(ref.subscribe(() => {}))
+      await flushTasks()
+      ref.loadMore()
+      await flushTasks()
+      t.is(requests, 2)
+      hidden = mode === 'hidden'
+      items.emit('removed', { id: 3 })
+      await flushTasks()
+      if (mode === 'fresh') t.is(ref.getSnapshot().pagination?.total, 3)
+      gate.resolve()
+      await flushTasks()
+      const expected = snapshot ? rows : rows.filter(row => row.id !== 3)
+      t.deepEqual(ref.getSnapshot().data, expected)
+      t.is(ref.getSnapshot().pagination?.total, expected.length)
+      t.is(ref.rootMetadata().total, expected.length)
+      items.emit('removed', { id: 3 })
+      await flushTasks()
+      t.is(ref.getSnapshot().pagination?.total, expected.length)
+    })

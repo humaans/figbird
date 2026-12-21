@@ -751,6 +751,7 @@ export class RelationalQueryRef<
               // A follow-up cursor page belongs to the page-zero response its cursor
               // descends from: another response starts another chain of queries.
               ...(chainRun === undefined ? {} : { [queryIdentityKey]: `chain/${chainRun}` }),
+              ...(chainRun !== undefined && !this.#ast.snapshot ? { liveCursorPage: true } : {}),
             },
           ),
         onRows,

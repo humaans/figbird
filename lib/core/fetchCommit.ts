@@ -308,6 +308,8 @@ export function buildFetchCommit<TMeta>({
         if (mode === 'entity') return null
         continue
       }
+      if (mode === 'entity' && replica.predatesAcceptedWrite(key, item, isItemStale))
+        return verifyingStaleRead ? 'stale' : 'verify-stale-read'
       const confirmed = replica.getSynced(key)
       if (
         sentAt !== undefined &&

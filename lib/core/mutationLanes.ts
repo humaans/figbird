@@ -92,6 +92,14 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     return this.#lanes.get(this.keyFor(serviceName, id))
   }
 
+  /** A rejected batch removes the base of any overlapping patch. */
+  rebaseAfterRejectedCreate(serviceName: string, id: ItemId): void {
+    const lane = this.#lanes.get(this.keyFor(serviceName, id))
+    if (!lane) return
+    lane.lastPresent =
+      this.#replica(serviceName).project(entityKey(id), lane.entries, this.#getId) ?? null
+  }
+
   hasOptimisticCreate(serviceName: string, id: ItemId): boolean {
     return (
       this.#lanes
@@ -234,7 +242,11 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const reply =
       outcome.ok && !needsMutationRead(entry.desc, outcome.item, this.#getId) ? outcome.item : null
     const comparable = previousItem !== null && reply != null
-    const older = comparable && this.#isItemStale(previousItem, reply)
+    const older =
+      (comparable && this.#isItemStale(previousItem, reply)) ||
+      (reply != null &&
+        entry.desc.method !== 'remove' &&
+        replica.predatesAcceptedWrite(key, reply, this.#isItemStale))
     // A conflicting event can change the row or just invalidate it. Even
     // a reply matching our own echo cannot settle a later invalidation.
     const ambiguous =
@@ -284,13 +296,15 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
       const eventItem = entry.desc.method === 'remove' ? (reply ?? state.lastPresent) : reply
       if (entry.desc.method !== 'remove' && eventItem == null) {
-        if (entry.optimistic) replica.acknowledgeWrite(key, entry.desc, this.#getId, inFlight)
+        if (entry.optimistic)
+          replica.acknowledgeWrite(key, entry.desc, this.#getId, inFlight, outcome.item)
         replica.invalidateRow(key)
         recheck = true
       } else {
         if (type === 'removed') replica.forget(key)
         else replica.writeSynced(key, eventItem)
         authoritativeEvent = {
+          ...(type === 'removed' ? { removedAt: replica.stamp() } : {}),
           mode: 'server',
           source: 'mutation',
           serviceName: state.serviceName,

@@ -10,7 +10,7 @@ import type {
   RowSource,
   ServiceState,
 } from './queryTypes.js'
-import { entityKey } from './queryTypes.js'
+import { entityKey, isIdOnlyPayload } from './queryTypes.js'
 import { datesToIso } from './wireDates.js'
 import { isPlainRecord, sameValue } from './valueEquality.js'
 
@@ -42,7 +42,8 @@ interface Confirmation extends StampedRow {
  * Batch drafts have no keyed mutation lane, so keep their pending event here. */
 interface RecordBase {
   confirmed?: Confirmation
-  accepted?: StampedRow
+  /** A selected reply may prove ordering but cannot supply shared fields. */
+  accepted?: StampedRow & { reply?: unknown }
   creation?: ProcessedProjectionEvent
 }
 
@@ -97,6 +98,15 @@ export class EntityReplica {
   /** An accepted input can restore a reader, never establish new membership. */
   hasPrivateBase(key: EntityKey, since = 0): boolean {
     return (this.#bases.get(key)?.accepted?.at ?? 0) > since
+  }
+
+  predatesAcceptedWrite(
+    key: EntityKey,
+    item: unknown,
+    isItemStale: (current: unknown, next: unknown) => boolean,
+  ): boolean {
+    const reply = this.#bases.get(key)?.accepted?.reply
+    return reply !== undefined && isItemStale(reply, item)
   }
 
   hasOverlay(key: EntityKey): boolean {
@@ -183,10 +193,15 @@ export class EntityReplica {
     return true
   }
 
-  settleBatchCreate(key: EntityKey, item: unknown, outcome: 'accepted' | 'rejected'): boolean {
+  settleBatchCreate(
+    key: EntityKey,
+    item: unknown,
+    outcome: 'accepted' | 'rejected',
+    reply?: unknown,
+  ): boolean {
     const base = this.#bases.get(key)
     if (!base?.creation || base.creation.item !== item) return false
-    if (outcome === 'accepted') this.#acknowledge(key, item)
+    if (outcome === 'accepted') this.#acknowledge(key, item, reply)
     else this.forget(key)
     return true
   }
@@ -197,6 +212,7 @@ export class EntityReplica {
     desc: MutationDescriptor,
     getId: (item: unknown) => ItemId | undefined,
     dispatched?: { base: unknown; sentAt: number } | null,
+    reply?: unknown,
   ): void {
     if (desc.method === 'create' && this.hasSynced(key)) return
     const current = this.getBase(key)
@@ -216,14 +232,19 @@ export class EntityReplica {
       next = { ...current, ...Object.fromEntries(unchanged) }
       if (sameValue(next, current)) return
     }
-    this.#acknowledge(key, next)
+    const id = reply == null ? undefined : getId(reply)
+    this.#acknowledge(key, next, id !== undefined && entityKey(id) === key ? reply : undefined)
   }
 
-  #acknowledge(key: EntityKey, item: unknown): void {
+  #acknowledge(key: EntityKey, item: unknown, reply: unknown): void {
     if (item == null) return
     const base = this.#bases.get(key) ?? {}
     delete base.creation
-    base.accepted = { item, at: ++this.#tick }
+    base.accepted = {
+      item,
+      at: ++this.#tick,
+      reply: reply == null || isIdOnlyPayload(reply) ? base.accepted?.reply : reply,
+    }
     this.#bases.set(key, base)
     this.#syncVisible(key)
   }
@@ -352,6 +373,8 @@ export class EntityReplica {
         this.invalidateRow(itemId)
         continue
       }
+      if (queued.type !== 'removed' && this.predatesAcceptedWrite(itemId, queued.item, isItemStale))
+        continue
       let event = queued
       if (previousSynced && event.type !== 'removed' && isItemStale(previousSynced, event.item)) {
         // An older created still tells queries the row exists; they get the newer
@@ -381,6 +404,7 @@ export class EntityReplica {
         this.#syncVisible(itemId)
       }
       const confirmed: ProcessedServerEvent = {
+        ...(event.type === 'removed' ? { removedAt: this.stamp() } : {}),
         ...event,
         serviceName,
         previousItem: previousSynced,

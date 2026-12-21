@@ -437,7 +437,10 @@ export class MutationExecutor {
         }
         if (type === 'created') {
           if (!replica.stageBatchCreate(event)) continue
-        } else if (!replica.settleBatchCreate(itemId, item, 'rejected')) continue
+        } else {
+          if (!replica.settleBatchCreate(itemId, item, 'rejected')) continue
+          this.#mutationLanes.rebaseAfterRejectedCreate(serviceName, id)
+        }
         this.#cache.project(event, false, cause)
       }
       this.#cache.flush()
@@ -516,13 +519,13 @@ export class MutationExecutor {
     // Only narrow the refresh to returned IDs if they account for the
     // whole batch. An omitted result can have a server-assigned ID.
     const batch = desc.method === 'create' && Array.isArray(desc.data) ? desc.data : undefined
-    const returned = new Set<string>()
+    const returned = new Map<string, unknown>()
     const complete: unknown[] = []
     const partial: ItemId[] = []
     for (const row of items) {
       const id = this.#peekId(row)
       if (id === undefined) continue
-      returned.add(entityKey(id))
+      returned.set(entityKey(id), row)
       if (needsMutationRead(desc, row, this.#peekId)) partial.push(id)
       else complete.push(row)
     }
@@ -550,7 +553,8 @@ export class MutationExecutor {
       const replica = this.#cache.replica(desc.serviceName)
       for (const draft of drafts) {
         const id = this.#peekId(draft)
-        if (id !== undefined) replica.settleBatchCreate(entityKey(id), draft, 'accepted')
+        if (id !== undefined)
+          replica.settleBatchCreate(entityKey(id), draft, 'accepted', returned.get(entityKey(id)))
       }
     }
     this.#cache.invalidate(desc.serviceName, identified ? partial : undefined, cause)

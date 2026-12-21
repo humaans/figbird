@@ -569,6 +569,7 @@ export class QueryStore<
     return queryPage({
       rows: query.rows.data,
       removedSlots: query.removedSlots,
+      sentAt: query.maintenance.isProjection ? query.membershipSentAt : undefined,
       meta: query.state.meta,
       query: queryOfParams(query.desc.params),
       pageInfo: query.state.pageInfo,
@@ -1372,9 +1373,8 @@ export class QueryStore<
       }
       // Only a request sent after the removal can replace the repaired total.
       const at = replicaOf(service).stamp()
-      const hasNewAnswer = (id: string) => (service.queries.get(id)?.membershipSentAt ?? 0) > at
       for (const apply of listeners) {
-        const id = apply(removedKey, hasNewAnswer)
+        const id = apply(removedKey, at)
         if (id !== undefined) touch(id)
       }
     }

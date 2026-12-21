@@ -294,8 +294,8 @@ export class CursorChain {
         total: page.total,
         ...(this.#cursorStability === 'ordering' ? {} : { ids: page.ids }),
       }
-      // Later pages take no realtime events of their own: page zero refetches on every
-      // event, so a new fetch of it is the only sign that rows past it may have changed.
+      // Page zero owns the refresh. Its new answer can invalidate the rest
+      // of the chain even if the first page itself looks unchanged.
       if (
         this.#rootChain !== undefined &&
         (page.revision !== this.#rootRevision || !sameValue(this.#rootChain, chain))

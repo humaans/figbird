@@ -212,7 +212,8 @@ function applyVisibleEventEffect<TMeta>(
               const removed = itemHasKey(item, itemId, service.getId)
               if (removedSlots) {
                 while (removedSlots.has(slot)) slot++
-                if (removed) removedSlots.set(slot, itemId)
+                if (removed && event.mode === 'server' && event.removedAt !== undefined)
+                  removedSlots.set(slot, { id: itemId, at: event.removedAt })
                 slot++
               }
               return !removed

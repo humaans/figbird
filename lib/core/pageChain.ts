@@ -1,3 +1,4 @@
+import type { RemovedSlots, QueryPage } from '../adapters/queryPage.js'
 import type { PageCursor } from '../adapters/adapter.js'
 import type { QueryDescriptor } from './queryTypes.js'
 
@@ -38,6 +39,44 @@ export function buildCursorPageDescriptor(
       ...(after !== undefined ? { after } : {}),
       includeTotal,
     },
+  }
+}
+
+/** A page has already deducted its own gaps. Restore the original
+ * count before combining deletions across the whole result. */
+export function reportedPageTotal({
+  total,
+  removedSlots,
+}: Pick<QueryPage, 'total' | 'removedSlots'>): number | undefined {
+  return total === undefined ? undefined : total + (removedSlots?.size ?? 0)
+}
+
+/** A server count covers deletions before the request. Deduct later
+ * deletions once, even if several pages saw the same row. */
+export class PageTotal {
+  #reported: number | undefined
+  #sentAt = 0
+  #removed = new Map<string, number>()
+
+  get value(): number | undefined {
+    return this.#reported === undefined
+      ? undefined
+      : Math.max(0, this.#reported - this.#removed.size)
+  }
+
+  report(total: number | undefined, sentAt = 0): void {
+    if (sentAt < this.#sentAt) return
+    this.#reported = total
+    this.#sentAt = sentAt
+    for (const [id, at] of this.#removed) if (at <= sentAt) this.#removed.delete(id)
+  }
+
+  remove(id: string, at: number): void {
+    if (at > this.#sentAt && at > (this.#removed.get(id) ?? 0)) this.#removed.set(id, at)
+  }
+
+  replay(slots: RemovedSlots | undefined): void {
+    if (slots) for (const { id, at } of slots.values()) this.remove(id, at)
   }
 }
 

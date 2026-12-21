@@ -105,11 +105,12 @@ It retains the surviving rows, corrected total and continuation together until
 every page has an answer requested after the deletion. This keeps a failed
 offset refill or cursor rebuild from combining different answers. A deletion
 outside the loaded pages needs a server answer to establish the new total.
-The page owns its positions. It records the slot and ID of each removal,
+The page owns its positions. It records the slot, ID and local order of each removal,
 including events replayed over a late response. Lists read the remaining
 rows in order. Windows skip the removed slots and keep the original cursor
-span. The window deducts each deleted ID once from the server total until
-a new request supplies a replacement total. Only the first cursor page
+span. Windows and paginated lists deduct each deleted ID once from the
+server total. The replica orders requests and deletions so a late page can
+prove a deletion without deducting it again from a newer total. Only the first cursor page
 drives refreshes. All live projected pages observe deletions. A fresh
 position supersedes the same ID on an older page. Relations stay live
 while the window waits for the root rows.
@@ -665,8 +666,11 @@ For each ID the replica keeps three facts separate.
 2. A successful optimistic write with a partial reply advances the rollback
    point for existing readers. The replica folds accepted changes into one
    private value per ID. This value cannot seed a new reader or prove membership.
+   A matching reply can establish a version through the adapter's stale check
+   without supplying any shared fields.
 3. Pending intents apply in order over that value. A rejected edit or removal
    restores the previous value for the readers that showed it, including gets.
+   Rejecting a batch create also rebases pending edits on the remaining records.
 
 For example, if the server accepts a rename and then rejects a second rename,
 the list and detail view both show the first edit while verification is offline.

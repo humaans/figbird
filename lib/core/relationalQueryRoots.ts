@@ -1,5 +1,6 @@
 import type { PageCursor } from '../adapters/adapter.js'
-import type { PageContinuation } from '../adapters/queryPage.js'
+import { PageTotal, reportedPageTotal } from './pageChain.js'
+import type { PageContinuation, QueryPage } from '../adapters/queryPage.js'
 import type { QueryRef } from './queryRef.js'
 import type {
   PageRemovalListener,
@@ -19,14 +20,7 @@ export interface RootSnapshot {
 }
 
 /** Adapter-neutral metadata attached to the relational root query. */
-export interface RootMetadata {
-  /** Offsets removed since this page arrived. */
-  removedSlots?: ReadonlyMap<number, string>
-  /** Normalized native continuation metadata, when the root is page-backed. */
-  continuation: PageContinuation
-  /** Server-reported result-set size, when the adapter supplied one. */
-  total: number | undefined
-}
+export type RootMetadata = Omit<QueryPage, 'rows'>
 
 /** Common lifecycle for a single-query root and an accumulating page root. */
 export interface RootSource {
@@ -148,8 +142,13 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
   }
 
   metadata(): RootMetadata {
-    const { continuation, total, removedSlots } = this.#queryRef.getPage()
-    return { continuation, total, ...(removedSlots === undefined ? {} : { removedSlots }) }
+    const { continuation, total, sentAt, removedSlots } = this.#queryRef.getPage()
+    return {
+      continuation,
+      total,
+      ...(sentAt === undefined ? {} : { sentAt }),
+      ...(removedSlots ? { removedSlots } : {}),
+    }
   }
 
   ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void {
@@ -230,10 +229,9 @@ export class PagedQueryRoot<
   #cursorInvalidationUnsub: (() => void) | null = null
   #cursorReconnectUnsub: (() => void) | null = null
   #removalUnsub?: () => void
+  #projectedTotal?: PageTotal
   // Keep rows, total and continuation together while pages refill independently.
-  #retained:
-    | { rows: unknown[]; metadata: RootMetadata; hasNewAnswer: (queryId: string) => boolean }
-    | undefined
+  #retained: { rows: unknown[]; continuation: PageContinuation; removedAt: number } | undefined
 
   constructor({
     pageSize,
@@ -283,26 +281,19 @@ export class PagedQueryRoot<
     this.#onChange = onChange
     this.#staleTime = staleTime
     this.#holdsRetry = holdsRetry
+    if (subscribeToRemovals && includeTotal) this.#projectedTotal = new PageTotal()
     this.#setupPage(0, undefined, undefined, graph)
     if (subscribeToRemovals)
-      this.#removalUnsub = subscribeToRemovals((removedKey, hasNewAnswer) => {
-        const removed = new Set<string>()
-        const rows = this.#allPagesData().filter(row => {
+      this.#removalUnsub = subscribeToRemovals((removedKey, removedAt) => {
+        const previous = this.#allPagesData()
+        const rows = previous.filter(row => {
           const key = removedKey(row)
           if (key === undefined) return true
-          removed.add(key)
+          this.#projectedTotal?.remove(key, removedAt)
           return false
         })
-        if (!removed.size) return
-        const { total, continuation } = this.metadata()
-        this.#retained = {
-          rows,
-          hasNewAnswer,
-          metadata: {
-            continuation,
-            total: total === undefined ? undefined : Math.max(0, total - removed.size),
-          },
-        }
+        if (rows.length === previous.length) return
+        this.#retained = { rows, removedAt, continuation: this.metadata().continuation }
         return this.#pages[0]?.ref.hash()
       })
     if (cursorRealtime) {
@@ -415,6 +406,7 @@ export class PagedQueryRoot<
     }
 
     if (state.status !== 'success') return
+    this.#projectedTotal?.replay(page.ref.getPage().removedSlots)
 
     if (!terminalError) {
       if (page.onLoadMoreError && !state.isFetching) {
@@ -527,7 +519,8 @@ export class PagedQueryRoot<
   }
 
   metadata(): RootMetadata {
-    if (this.#retained) return this.#retained.metadata
+    if (this.#retained)
+      return { continuation: this.#retained.continuation, total: this.#computeTotal() }
     // A pending loadMore has no continuation yet. The previous page
     // still describes the prefix the reader can see and retry.
     const tail = this.#pages.at(-1)
@@ -552,7 +545,7 @@ export class PagedQueryRoot<
 
   pagination(): RelationalPaginationState {
     const hasMore = this.#retained
-      ? this.#retained.metadata.continuation.kind !== 'done'
+      ? this.#retained.continuation.kind !== 'done'
       : this.#hasMoreSticky
     const isLoadingMore = this.#isLoadingMore
     const loadMoreError = this.#loadMoreError
@@ -627,7 +620,7 @@ export class PagedQueryRoot<
 
   #computeTotal(): number | undefined {
     if (!this.#includeTotal) return undefined
-    if (this.#retained) return this.#retained.metadata.total
+    if (this.#projectedTotal) return this.#projectedTotal.value
     return this.#pages[0]?.ref.getPage().total
   }
 
@@ -692,9 +685,13 @@ export class PagedQueryRoot<
     if (
       retained &&
       this.#reconcile.phase === 'idle' &&
-      this.#pages.every(page => retained.hasNewAnswer(page.ref.hash()))
+      this.#pages.every(page => (page.ref.getPage().sentAt ?? 0) > retained.removedAt)
     )
       this.#retained = undefined
+    if (this.#projectedTotal && !this.#retained) {
+      const first = this.#pages[0]?.ref.getPage()
+      if (first) this.#projectedTotal.report(reportedPageTotal(first), first.sentAt)
+    }
     this.#onRows(this.#allPagesData())
   }
 

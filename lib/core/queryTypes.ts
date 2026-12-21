@@ -1,3 +1,4 @@
+import type { RemovedSlots } from '../adapters/queryPage.js'
 import type { QueryRows } from './queryRows.js'
 import type { AnySchema, Schema, ServiceDefinitionByPath, ServicePaths } from './schema.js'
 import type { QueryMaintenance } from './queryMaintenance.js'
@@ -130,6 +131,7 @@ export type ProcessedProjectionEvent = ProcessedEventBase & {
 
 /** A server, optimistic, or explicitly local entity change after cache application. */
 export type ProcessedServerEvent = ProcessedEventBase & {
+  removedAt?: number
   mode: 'server'
   source: 'realtime' | 'mutation' | 'fetch'
   fetchQueryId?: string
@@ -160,7 +162,7 @@ export type QueryInvalidation = RealtimeInvalidation | { mode: 'service'; servic
  * pages change. The root returns the page to notify in the same commit. */
 export type PageRemovalListener = (
   removedKey: (row: unknown) => EntityKey | undefined,
-  hasNewAnswer: (queryId: string) => boolean,
+  removedAt: number,
 ) => string | undefined
 
 export type QueryStatus = 'loading' | 'success' | 'error'
@@ -239,7 +241,7 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
    */
   hiddenRows?: number | undefined
   /** Original offsets of confirmed deletions in the current projected page. */
-  removedSlots?: ReadonlyMap<number, string> | undefined
+  removedSlots?: RemovedSlots | undefined
   maintenance: QueryMaintenance
   /** Diagnostic projection of the reconciliation scheduler; only the scheduler updates it. */
   pending: boolean
