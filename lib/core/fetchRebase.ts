@@ -5,10 +5,8 @@ import {
   type EntityKey,
   type ItemId,
   type ProcessedCacheEvent,
-  type ProcessedProjectionEvent,
   type ProcessedServerEvent,
 } from './queryTypes.js'
-import { sameValue } from './valueEquality.js'
 
 /** Maximum retained events per service while one or more fetches are in flight. */
 export const MAX_FETCH_JOURNAL_EVENTS = 1024
@@ -143,30 +141,4 @@ export function confirmedRemovals(events: readonly ProcessedCacheEvent[]): Proce
     else removed.delete(event.itemId)
   }
   return [...removed.values()]
-}
-
-export function overlayProjectionItem(
-  responseItem: unknown,
-  event: ProcessedProjectionEvent,
-): unknown | undefined {
-  if (event.type === 'removed') return undefined
-  if (
-    !responseItem ||
-    typeof responseItem !== 'object' ||
-    Array.isArray(responseItem) ||
-    !event.item ||
-    typeof event.item !== 'object' ||
-    Array.isArray(event.item)
-  ) {
-    return responseItem
-  }
-
-  const response = responseItem as Record<string, unknown>
-  const projected = { ...response }
-  const edit = event.item as Record<string, unknown>
-  const base = event.previousItem as Record<string, unknown> | null
-  for (const key of Object.keys(response)) {
-    if (Object.hasOwn(edit, key) && !sameValue(edit[key], base?.[key])) projected[key] = edit[key]
-  }
-  return projected
 }

@@ -124,6 +124,8 @@ Keep predicates shared by all services on the adapter. In 0.27, move each
 Ordinary rows are shared by ID. A parameterised get, a `$select` projection, or
 a query with server-only inputs keeps its response to itself. For example, a
 list with computed fields cannot overwrite the user shown by `q.users.get(id)`.
+An optimistic edit updates the ordinary user immediately. The computed list
+keeps its own values until the server confirms the change.
 
 ## Features
 

@@ -1,5 +1,7 @@
 import {
   entityKey,
+  isIdOnlyPayload,
+  queryOfParams,
   type EventType,
   type ItemId,
   type MutationDescriptor,
@@ -37,6 +39,21 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
 }
 
 export type MutationOutcome = { ok: true; item: unknown } | { ok: false; error: Error }
+
+/** A write may succeed without returning an ordinary record. Keep the
+ * transport result for its caller and recheck the cache independently. */
+export function needsMutationRead(
+  desc: MutationDescriptor,
+  item: unknown,
+  getId: (item: unknown) => ItemId | undefined,
+): boolean {
+  if (desc.method === 'remove') return false
+  return (
+    getId(item) === undefined ||
+    isIdOnlyPayload(item) ||
+    Object.values(queryOfParams(desc.params) ?? {}).some(value => value !== undefined)
+  )
+}
 
 export interface LaneSettlement<TEntry extends MutationLaneEntry> {
   visibleEvent: ProcessedServerEvent | ProcessedProjectionEvent | null
@@ -209,7 +226,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const previousItem = replica.getSynced(key) ?? null
     const removedDuring = state.removedDuring === entry
     if (removedDuring) state.removedDuring = undefined
-    const reply = outcome.ok ? outcome.item : null
+    const reply =
+      outcome.ok && !needsMutationRead(entry.desc, outcome.item, this.#getId) ? outcome.item : null
     const comparable = previousItem !== null && reply != null
     const older = comparable && this.#isItemStale(previousItem, reply)
     // A conflicting event can change the row or just invalidate it. Even
@@ -259,10 +277,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
 
     if (outcome.ok && !superseded) {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
-      const eventItem =
-        entry.desc.method === 'remove' ? (outcome.item ?? state.lastPresent) : outcome.item
-      // An empty reply confirms a removal by ID. Other writes confirm
-      // neither the fields nor membership, so ask the server for them.
+      const eventItem = entry.desc.method === 'remove' ? (reply ?? state.lastPresent) : reply
       if (type !== 'removed' && eventItem == null) {
         replica.invalidateRow(key)
         recheck = true

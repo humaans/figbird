@@ -5,6 +5,7 @@ import { GatedMutationAttempt } from './gatedMutationAttempt.js'
 import {
   MutationLanes,
   MUTATION_EVENT_TYPE,
+  needsMutationRead,
   type MutationLane,
   type MutationOutcome,
   type LaneSettlement,
@@ -35,6 +36,7 @@ type MutationAdapter = Pick<Adapter, 'mutate' | 'transaction' | 'getId' | 'isIte
 export interface MutationCache {
   replica(serviceName: string): EntityReplica
   ingest(serviceName: string, event: Event, cause?: TraceCause): void
+  invalidate(serviceName: string, ids: readonly ItemId[] | undefined, cause?: TraceCause): void
   project(change: ProcessedProjectionEvent | null, immediate: boolean, cause?: TraceCause): void
   settle(
     settlement: Pick<
@@ -138,10 +140,8 @@ export class MutationExecutor {
     this.#cache = cache
     this.#telemetry = telemetry
     this.#foreignKeys = foreignKeys
-    this.#mutationLanes = new MutationLanes(
-      cache.replica,
-      item => this.#peekId(item),
-      (current, next) => this.#adapter.isItemStale(current, next),
+    this.#mutationLanes = new MutationLanes(cache.replica, this.#peekId, (current, next) =>
+      this.#adapter.isItemStale(current, next),
     )
   }
 
@@ -318,8 +318,7 @@ export class MutationExecutor {
       hold: attempt => this.#holdUnkeyed(desc, attempt),
       run: () => this.#adapter.mutate(serviceName, method, [...args]),
       hooks: {
-        onSuccess: (item, { cause }) =>
-          this.#cache.ingest(serviceName, { type: MUTATION_EVENT_TYPE[method], item }, cause),
+        onSuccess: (item, { cause }) => this.#publishReply(desc, item, cause),
       },
     })
     return registration.promise
@@ -439,8 +438,7 @@ export class MutationExecutor {
       hooks: {
         // Apply the cache update before ending the tracker entry, so by the time a
         // `useMutating` subscriber sees "not busy" the data is already in the cache.
-        onSuccess: (item, { cause }) =>
-          this.#cache.ingest(desc.serviceName, { type: 'created', item }, cause),
+        onSuccess: (item, { cause }) => this.#publishReply(desc, item, cause),
         onError: (_error, { mutationId, cause }) => {
           if (!optimistic) return
           rollback(cause)
@@ -473,17 +471,26 @@ export class MutationExecutor {
       hold: attempt => this.#holdUnkeyed(desc, attempt),
       run: () => this.#adapter.mutate(desc.serviceName, desc.method, [...args]),
       hooks: {
-        onSuccess: (item, { cause }) =>
-          this.#cache.ingest(
-            desc.serviceName,
-            {
-              type: MUTATION_EVENT_TYPE[desc.method],
-              item,
-            },
-            cause,
-          ),
+        onSuccess: (item, { cause }) => this.#publishReply(desc, item, cause),
       },
     })
+  }
+
+  /** Direct and bulk writes use the same reply contract as record lanes.
+   * With no ID in the answer a server-assigned ID may be unknown to us. */
+  #publishReply(desc: MutationDescriptor, item: unknown, cause?: TraceCause): void {
+    const items = Array.isArray(item) ? item : [item]
+    if (items.some(row => needsMutationRead(desc, row, this.#peekId))) {
+      const ids = items.map(this.#peekId)
+      const known = ids.filter(id => id !== undefined)
+      this.#cache.invalidate(
+        desc.serviceName,
+        known.length === ids.length ? known : undefined,
+        cause,
+      )
+      return
+    }
+    this.#cache.ingest(desc.serviceName, { type: MUTATION_EVENT_TYPE[desc.method], item }, cause)
   }
 
   /** Rebase against every update received before a write starts or settles. */
@@ -861,8 +868,11 @@ export class MutationExecutor {
   }
 
   #finishLaneSettlements(lanes: ReadonlySet<MutationLane>): void {
-    this.#cache.flush()
-    for (const lane of lanes) this.#drainMutationLane(lane)
+    try {
+      this.#cache.flush()
+    } finally {
+      for (const lane of lanes) this.#drainMutationLane(lane)
+    }
   }
 
   #cancelSettledDependants(
@@ -1003,11 +1013,17 @@ export class MutationExecutor {
       optimistic,
       args,
     })
+    const finish = (apply: () => void) => {
+      try {
+        apply()
+        this.#cache.prune(serviceName)
+      } finally {
+        this.#mutations.end(mutationId)
+      }
+    }
     const promise = run(context).then(
       result => {
-        hooks?.onSuccess?.(result, context)
-        this.#cache.prune(serviceName)
-        this.#mutations.end(mutationId)
+        finish(() => hooks?.onSuccess?.(result, context))
         this.#telemetry.emit({
           kind: 'mutate:end',
           mutationId,
@@ -1022,9 +1038,7 @@ export class MutationExecutor {
       },
       (err: unknown) => {
         const error = normalizeError(err)
-        hooks?.onError?.(error, context)
-        this.#cache.prune(serviceName)
-        this.#mutations.end(mutationId)
+        finish(() => hooks?.onError?.(error, context))
         this.#telemetry.emit({
           kind: 'mutate:error',
           mutationId,
@@ -1043,7 +1057,7 @@ export class MutationExecutor {
   }
 
   /** Warn-free id read — presence checks on payloads that may lack ids. */
-  #peekId(item: unknown): string | number | undefined {
+  readonly #peekId = (item: unknown): ItemId | undefined => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined
     return this.#adapter.getId(item)
   }

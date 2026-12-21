@@ -284,7 +284,43 @@ test('a parameterised response cannot replace the ordinary row for that id', asy
   t.deepEqual(plain.getSnapshot().data, person)
 })
 
-test('a pending patch overlays only edited fields on a parameterised get', async t => {
+for (const timing of ['before', 'during'] as const) {
+  test(`a parameterised get opened ${timing} an edit keeps the server answer after rejection and failed refresh`, async t => {
+    const { figbird, people } = createApp()
+    t.teardown(() => figbird.dispose())
+    const plain = figbird.query(figbird.q.people.get(1))
+    t.teardown(plain.subscribe(() => {}))
+    await plain.suspensePromise()
+    const computed = { ...person, name: 'Ada (manager)', reports: 2 }
+    let reads = 0
+    people.get = async () => {
+      if (++reads > 1) throw new Error('offline')
+      return computed
+    }
+    const detail = figbird.query(figbird.q.people.get(1).where({ status: 'active' }))
+    const open = async () => {
+      t.teardown(detail.subscribe(() => {}))
+      await detail.suspensePromise()
+    }
+    if (timing === 'before') await open()
+    const gate = deferred<Person>()
+    people.patch = () => gate.promise
+    const write = figbird.m.people.patch(1, { name: 'Grace' })
+    if (timing === 'during') await open()
+    await flushTasks()
+    const during = detail.getSnapshot().data
+    t.is(plain.getSnapshot().data?.name, 'Grace')
+    gate.reject(new Error('rejected'))
+    await t.throwsAsync(write, { message: 'rejected' })
+    await flushTasks()
+    t.deepEqual(plain.getSnapshot().data, person)
+    t.is(detail.getSnapshot().error?.message, 'offline')
+    t.deepEqual(detail.getSnapshot().data, computed)
+    t.deepEqual(during, computed)
+  })
+}
+
+test('a parameterised get waits for the server to confirm edited fields', async t => {
   const { figbird, people } = createApp()
   t.teardown(() => figbird.dispose())
   const plain = figbird.query(figbird.q.people.get(1))
@@ -304,7 +340,7 @@ test('a pending patch overlays only edited fields on a parameterised get', async
   gate.resolve({ ...person, name: 'Grace H.' })
   await write
   await flushTasks()
-  t.deepEqual(during, { ...person, name: 'Grace', status: 'computed', reports: 2 })
+  t.deepEqual(during, { ...person, status: 'computed', reports: 2 })
   t.deepEqual(detail.getSnapshot().data, {
     ...person,
     name: 'Grace H.',

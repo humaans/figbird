@@ -6,8 +6,9 @@
 - Declare local predicates and server-only find parameters once per service with `.operators()`, or use `service().server()` for all its reads.
 - **Breaking** — Move adapter `byService` entries to `service().operators()`. Global operator functions stay on the adapter.
 - Custom predicates wait for a complete row during optimistic writes. Pass `optimisticItem` to supply one immediately.
+- Writes with a nonempty `params.query` now refresh affected reads so partial replies cannot replace complete rows.
 - A stale projected list response can no longer bring back a deleted row.
-- Server-only reads keep computed fields separate from ordinary cached records.
+- Server-only reads and `$select` keep their last server answer during optimistic edits.
 - Live `network-only` lists now respond to realtime events.
 
 ## 0.26.2

@@ -818,37 +818,44 @@ for (const source of ['mutation', 'realtime'] as const) {
 }
 
 for (const projection of ['select', 'server'] as const) {
-  test(`a pending removal updates the total of an incoming ${projection} list exactly once`, async t => {
-    const original = { id: 1, content: 'deleted', rank: 1 }
-    const { figbird, notes } = createApp({ 1: original }, { retry: false })
-    t.teardown(() => figbird.dispose())
-    const detail = figbird.query(figbird.q.notes.get(1))
-    t.teardown(detail.subscribe(() => {}))
-    await flushTasks()
-    const gate = deferred<Note>()
-    notes.remove = () => gate.promise
-    const removing = figbird.m.notes.remove(1)
-    let attempts = 0
-    notes.find = async () => {
-      if (++attempts > 1) throw new Error('refresh failed')
-      return { data: [original], total: 1, limit: 10, skip: 0 }
-    }
-    const ref = figbird.query(
-      projection === 'select'
-        ? figbird.q.notes.where({ $select: ['id', 'content', 'rank'] })
-        : figbird.q.notes.server(),
-    )
-    t.teardown(ref.subscribe(() => {}))
-    await flushTasks()
-    t.deepEqual(ref.getSnapshot().data, [])
-    t.is(ref.rootMetadata().total, 0)
-    gate.resolve(original)
-    await removing
-    await flushTasks()
-    t.is(ref.getSnapshot().error?.message, 'refresh failed')
-    t.deepEqual(ref.getSnapshot().data, [])
-    t.is(ref.rootMetadata().total, 0)
-  })
+  for (const succeeds of [true, false]) {
+    test(`an incoming ${projection} list keeps its answer until removal ${succeeds ? 'succeeds' : 'fails'}`, async t => {
+      const original = { id: 1, content: 'deleted', rank: 1 }
+      const { figbird, notes } = createApp({ 1: original }, { retry: false })
+      t.teardown(() => figbird.dispose())
+      const detail = figbird.query(figbird.q.notes.get(1))
+      t.teardown(detail.subscribe(() => {}))
+      await flushTasks()
+      const gate = deferred<Note>()
+      notes.remove = () => gate.promise
+      const removing = figbird.m.notes.remove(1)
+      let attempts = 0
+      notes.find = async () => {
+        if (++attempts > 1) throw new Error('refresh failed')
+        return { data: [original], total: 1, limit: 10, skip: 0 }
+      }
+      const ref = figbird.query(
+        projection === 'select'
+          ? figbird.q.notes.where({ $select: ['id', 'content', 'rank'] })
+          : figbird.q.notes.server(),
+      )
+      t.teardown(ref.subscribe(() => {}))
+      await flushTasks()
+      t.deepEqual(ref.getSnapshot().data, [original])
+      t.is(ref.rootMetadata().total, 1)
+      if (succeeds) {
+        gate.resolve(original)
+        await removing
+      } else {
+        gate.reject(new Error('rejected'))
+        await t.throwsAsync(removing, { message: 'rejected' })
+      }
+      await flushTasks()
+      t.is(ref.getSnapshot().error?.message, 'refresh failed')
+      t.deepEqual(ref.getSnapshot().data, succeeds ? [] : [original])
+      t.is(ref.rootMetadata().total, succeeds ? 0 : 1)
+    })
+  }
 
   test(`a ${projection} list keeps the server's replacement for a deleted ID`, async t => {
     const { figbird, notes } = createApp({}, { retry: false })

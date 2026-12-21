@@ -486,6 +486,16 @@ Pass an optional trailing options object when a call needs extra transport param
 - `optimisticItem` — full replacement item for the local cache (creates, updates, patches).
 - `optimisticPatch` — partial local fields when the wire payload differs from the item shape (updates, patches; mutually exclusive with `optimisticItem`).
 
+If a write includes a nonempty `params.query`, Figbird returns the response to your
+code and refreshes affected live reads. For example, a patch with `$select: ['id']`
+can succeed without returning the name a list predicate needs. A plain create,
+update or patch should return the complete record. An empty response or a response
+with only the ID also triggers a refresh.
+
+Optimistic edits update ordinary records immediately. A parameterised get, a
+`$select` projection or a server-only list keeps its own server values until
+the next read. A confirmed deletion removes the identified row from a live list.
+
 ### `useAction` rules
 
 - `pending` counts overlapping runs; `error` and `data` clear when a new run starts.

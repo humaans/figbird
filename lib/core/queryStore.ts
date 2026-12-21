@@ -13,7 +13,7 @@ import { QueryTelemetry } from './queryTelemetry.js'
 import type { MutationActivity } from './mutationTracker.js'
 import { MutationExecutor } from './mutationExecutor.js'
 import { type RegisteredMutation, type ScheduledMutationControl } from './mutationQueue.js'
-import { FetchEventJournal } from './fetchRebase.js'
+import { confirmedRemovals, FetchEventJournal } from './fetchRebase.js'
 import {
   commitLocalAnswer,
   readLocal,
@@ -58,6 +58,7 @@ import {
   type MutationDescriptor,
   type PreviousRows,
   type ProcessedProjectionEvent,
+  type ProcessedServerEvent,
   type ProcessedCacheEvent,
   type Query,
   type QueryConfig,
@@ -90,7 +91,8 @@ interface ServiceBatch {
   incoming: QueuedEvent[]
   // Lane changes already advanced the replica. Only their query effects remain.
   applied: ProcessedCacheEvent[]
-  invalidations: RealtimeInvalidation[]
+  confirmed: ProcessedServerEvent[]
+  invalidations: QueryInvalidation[]
 }
 
 /** A transaction projects all its writes before any filter runs. Save the
@@ -285,6 +287,26 @@ export class QueryStore<
       cache: {
         replica: serviceName => replicaOf(this.#ensureService(serviceName)),
         ingest: (serviceName, event, cause) => this.#ingest(serviceName, event, 'mutation', cause),
+        invalidate: (serviceName, ids, cause) => {
+          const replica = replicaOf(this.#ensureService(serviceName))
+          const { invalidations } = this.#eventsFor(serviceName)
+          if (ids) {
+            for (const id of ids) {
+              const itemId = entityKey(id)
+              replica.invalidateRow(itemId)
+              invalidations.push({
+                mode: 'invalidation',
+                serviceName,
+                itemId,
+                ...(cause ? { cause } : {}),
+              })
+            }
+          } else {
+            replica.invalidate()
+            invalidations.push({ mode: 'service', serviceName })
+          }
+          this.#flushEvents()
+        },
         project: (change, immediate, cause) => this.#applyProjection(change, immediate, cause),
         settle: ({ authoritativeEvent, visibleEvent, recheck }, cause) => {
           if (recheck)
@@ -293,7 +315,10 @@ export class QueryStore<
               ...recheck,
             })
           // Acknowledgements protect in-flight fetches even when an overlay hides them.
-          if (authoritativeEvent) this.#fetchEventJournal.record([authoritativeEvent])
+          if (authoritativeEvent) {
+            this.#fetchEventJournal.record([authoritativeEvent])
+            this.#eventsFor(authoritativeEvent.serviceName).confirmed.push(authoritativeEvent)
+          }
           if (visibleEvent?.mode === 'server')
             this.#eventsFor(visibleEvent.serviceName).applied.push(visibleEvent)
           else this.#applyProjection(visibleEvent, false, cause)
@@ -1237,7 +1262,7 @@ export class QueryStore<
   #eventsFor(serviceName: string): ServiceBatch {
     let events = this.#batch.get(serviceName)
     if (!events) {
-      events = { incoming: [], applied: [], invalidations: [] }
+      events = { incoming: [], applied: [], confirmed: [], invalidations: [] }
       this.#batch.set(serviceName, events)
     }
     return events
@@ -1279,21 +1304,21 @@ export class QueryStore<
     service: ServiceState<TMeta>,
     serviceName: string,
     events: QueuedEvent[],
-    invalidations?: RealtimeInvalidation[],
+    batch?: ServiceBatch,
   ): ProcessedCacheEvent[] {
     const processedEvents: ProcessedCacheEvent[] = []
     replicaOf(service).applyEvents({
       serviceName,
       events,
       isInvalidation: (event, itemId, current) => {
-        if (!invalidations || event.source !== 'realtime' || event.type === 'removed') return false
+        if (!batch || event.source !== 'realtime' || event.type === 'removed') return false
         const { type, item, cause } = event
         if (
           !isIdOnlyPayload(item) &&
           !this.#adapter.isInvalidationEvent?.({ serviceName, type, item }, current)
         )
           return false
-        invalidations.push({
+        batch.invalidations.push({
           mode: 'invalidation',
           serviceName,
           itemId,
@@ -1305,6 +1330,7 @@ export class QueryStore<
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       rebase: (confirmed, previous) => {
         this.#fetchEventJournal.record([confirmed])
+        batch?.confirmed.push(confirmed)
         return this.#mutationExecutor.rebase(confirmed, previous)
       },
       processedEvents,
@@ -1439,9 +1465,23 @@ export class QueryStore<
   #commitBatch(batch: ReadonlyMap<string, ServiceBatch>): void {
     // Commit all services before a subscriber can read across a relationship.
     const touched = new Set<string>()
-    const changes = Array.from(batch, ([serviceName, { incoming, applied, invalidations }]) => {
+    const changes = Array.from(batch, ([serviceName, serviceBatch]) => {
+      const { incoming, applied, invalidations, confirmed } = serviceBatch
       const service = this.#ensureService(serviceName)
-      const events = this.#applyEntityEvents(service, serviceName, incoming, invalidations)
+      const events = this.#applyEntityEvents(service, serviceName, incoming, serviceBatch)
+      // An optimistic removal may already have hidden the ordinary row.
+      // A projected list retains its own answer until deletion is confirmed.
+      const context = this.#eventContext(service, id => touched.add(id))
+      for (const event of confirmedRemovals(confirmed)) {
+        for (const id of service.itemQueryIndex.get(event.itemId) ?? []) {
+          const query = service.queries.get(id)
+          if (
+            query?.desc.method === 'find' &&
+            queryPolicy(query.maintenance).responseMode === 'projection'
+          )
+            applyVisibleEventToQuery(context, id, event)
+        }
+      }
       // A removal carries the old row's timestamp. Apply it, but verify
       // whether a newer copy belongs to a subsequent lifetime of that ID.
       for (const event of events) {
@@ -1492,7 +1532,7 @@ export class QueryStore<
 
   #planInvalidations(
     serviceName: string,
-    invalidations: readonly RealtimeInvalidation[],
+    invalidations: readonly QueryInvalidation[],
     requests: RefreshPlan,
   ): void {
     if (!invalidations.length) return
@@ -1501,9 +1541,17 @@ export class QueryStore<
     for (const query of service.queries.values()) {
       if (queryPolicy(query.maintenance).realtimeStrategy === 'manual') continue
       for (const event of invalidations) {
-        if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== event.itemId)
+        if (
+          event.mode === 'invalidation' &&
+          query.desc.method === 'get' &&
+          entityKey(query.desc.resourceId) !== event.itemId
+        )
           continue
-        this.#planRefresh(requests, query.queryId, event.cause)
+        this.#planRefresh(
+          requests,
+          query.queryId,
+          event.mode === 'invalidation' ? event.cause : undefined,
+        )
       }
     }
   }

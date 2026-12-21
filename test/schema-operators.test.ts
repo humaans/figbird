@@ -46,6 +46,176 @@ function fixture() {
   return { figbird, people: feathers.service('api/people'), teams: feathers.service('api/teams') }
 }
 
+for (const kind of ['schema', 'network-only'] as const) {
+  for (const fields of [['id'], ['id', 'status']] as const) {
+    test(`a ${kind} predicate never sees a patch reply selecting ${fields.join(', ')} and the queue drains`, async t => {
+      const seen: Person[] = []
+      const prefix = (value: unknown) => (row: Person) => {
+        seen.push(row)
+        return row.name.startsWith(String(value))
+      }
+      const declaration = service<{ item: Person }>()
+      const { figbird, feathers } = createTestApp(
+        createSchema({
+          services: {
+            people: kind === 'schema' ? declaration.operators({ $prefix: prefix }) : declaration,
+          },
+        }),
+        { people: { data: { 1: person } } },
+        kind === 'schema'
+          ? {}
+          : { operators: { $prefix: value => row => prefix(value)(row as Person) } },
+      )
+      t.teardown(() => figbird.dispose())
+      const people = feathers.service('people')
+      const list =
+        kind === 'schema'
+          ? figbird.query(figbird.q.people.where({ $prefix: 'A' }).all())
+          : figbird.queryDesc(
+              { serviceName: 'people', method: 'find', params: { query: { $prefix: 'A' } } },
+              { fetchPolicy: 'network-only' },
+            )
+      t.teardown(list.subscribe(() => {}))
+      await flushTasks()
+      const calls: string[] = []
+      const reply = fields.length === 1 ? { id: 1 } : { id: 1, status: 'active' }
+      const second = deferred<Person>()
+      Object.assign(people, {
+        patch: async (_id: number, data: { name: string }) => {
+          calls.push(data.name)
+          if (calls.length > 1) return second.promise
+          people.data[1] = { ...person, name: data.name }
+          return reply
+        },
+      })
+      const write = figbird.m.people.patch(
+        1,
+        { name: 'Alice' },
+        { params: { query: { $select: fields } } },
+      )
+      const next = figbird.m.people.confirmed.patch(1, { name: 'Anna' })
+      t.deepEqual(await write, reply)
+      await flushTasks()
+      t.deepEqual(calls, ['Alice', 'Anna'])
+      t.deepEqual(figbird.getState().get('people')?.entities.get('1'), { ...person, name: 'Alice' })
+      const final = { ...person, name: 'Anna' }
+      people.data[1] = final
+      second.resolve(final)
+      await next
+      await flushTasks()
+      t.deepEqual(list.getSnapshot()?.data, [final])
+      t.true(seen.length > 0)
+      t.true(seen.every(row => typeof row.name === 'string'))
+      t.deepEqual(figbird.mutating.getSnapshot(), [])
+    })
+  }
+}
+
+test('a batch create with projected replies refreshes complete rows for predicates', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  const list = figbird.query(figbird.q.people.where({ $startsWith: 'A' }).all())
+  t.teardown(list.subscribe(() => {}))
+  await list.suspensePromise()
+  const two = { ...person, id: 2, name: 'Ann' }
+  const selected = [
+    { id: 1, status: 'active' },
+    { id: 2, status: 'active' },
+  ]
+  Object.assign(people, {
+    create: async () => {
+      people.data[1] = person
+      people.data[2] = two
+      return selected
+    },
+  })
+  const reply = await figbird.m.people.create([{ id: 1 }, { id: 2 }], {
+    params: { query: { $select: ['id', 'status'] } },
+  })
+  await flushTasks()
+  t.deepEqual(reply, selected)
+  t.deepEqual(list.getSnapshot().data, [person, two])
+  t.deepEqual(figbird.mutating.getSnapshot(), [])
+})
+
+test('an unexpected ID-only acknowledgement refreshes only the affected detail', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  people.data[1] = person
+  people.data[2] = { ...person, id: 2 }
+  const detail = figbird.query(figbird.q.people.get(1))
+  const other = figbird.query(figbird.q.people.get(2))
+  t.teardown(detail.subscribe(() => {}))
+  t.teardown(other.subscribe(() => {}))
+  await flushTasks()
+  const calls = people.counts.get
+  const changed = { ...person, name: 'Grace' }
+  people.patch = async () => {
+    people.data[1] = changed
+    return { id: 1 }
+  }
+  await figbird.m.people.confirmed.patch(1, { name: 'Grace' })
+  await flushTasks()
+  t.deepEqual(detail.getSnapshot().data, changed)
+  t.is(people.counts.get, calls + 1)
+})
+
+test('an ID-less create reply rechecks live finds without changing snapshots', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  const query = figbird.q.people.where({ $startsWith: 'A' }).all()
+  const list = figbird.query(query)
+  const snapshot = figbird.query(query.snapshot())
+  t.teardown(list.subscribe(() => {}))
+  t.teardown(snapshot.subscribe(() => {}))
+  await flushTasks()
+  const calls = people.counts.find
+  Object.assign(people, {
+    create: async () => {
+      people.data[1] = person
+      return { status: 'active' }
+    },
+  })
+  await figbird.m.people.confirmed.create(
+    { name: 'Ada' },
+    { params: { query: { $select: ['status'] } } },
+  )
+  await flushTasks()
+  t.deepEqual(list.getSnapshot().data, [person])
+  t.deepEqual(snapshot.getSnapshot().data, [])
+  t.is(people.counts.find, calls + 1)
+})
+
+test('a matcher error during settlement cannot strand the next queued write', async t => {
+  const { figbird, feathers } = createTestApp(
+    createSchema({
+      services: {
+        people: service<{ item: Person }>().operators({
+          $prefix: prefix => row => {
+            if (row.name === 'error') throw new Error('matcher failed')
+            return row.name.startsWith(String(prefix))
+          },
+        }),
+      },
+    }),
+    { people: { data: { 1: person } } },
+  )
+  t.teardown(() => figbird.dispose())
+  const list = figbird.query(figbird.q.people.where({ $prefix: 'A' }).all())
+  t.teardown(list.subscribe(() => {}))
+  await list.suspensePromise()
+  let calls = 0
+  feathers.service('people').patch = async () =>
+    ++calls === 1 ? { ...person, name: 'error' } : person
+  const first = figbird.m.people.confirmed.patch(1, { name: 'error' })
+  const second = figbird.m.people.confirmed.patch(1, { name: 'Ada' })
+  await t.throwsAsync(first, { message: 'matcher failed' })
+  await flushTasks()
+  t.is(calls, 2)
+  await second
+  t.deepEqual(figbird.mutating.getSnapshot(), [])
+})
+
 for (const method of ['create', 'patch'] as const) {
   test(`a partial optimistic ${method} reaches the server without passing a draft to a typed predicate`, async t => {
     const seen: Person[] = []

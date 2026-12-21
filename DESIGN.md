@@ -90,12 +90,14 @@ A find that narrows a loaded list or asks for a page of it fetches its own answe
 Only publish a row by ID when the request is known to return the ordinary record.
 Pagination and local predicates constrain membership or ordering. Server-only inputs
 can also change the returned fields, so Figbird treats these reads as projections.
-They cannot confirm or delete shared rows. A pending edit can overlay changed fields
-already present in the response while the query waits for its next server answer.
+They cannot confirm or delete shared rows. Conversely, pending edits only change
+ordinary records. A projection opened during a write keeps the same server fields
+as one opened earlier, even if the write and the next refresh both fail.
 Live reads drain pending events for their service before reading the journal.
 The server owns a projection's fields, but a confirmed deletion still rules
-out its ID. A list can drop that ID and recheck its page. A get or a projection
-without enough IDs must recheck before showing the response.
+out its ID. A list drops that ID and adjusts its total even if the write already
+hid the ordinary record. A get or a projection without enough IDs must recheck
+before showing the response.
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts
@@ -621,7 +623,7 @@ They project and roll back together. Use an explicit mutation queue for ordered 
 **Per-record mutation lanes.** Keyed CRUD calls for one `(service, id)` apply their optimistic
 intents immediately but reach the adapter one at a time. A lane owns the ordered intents and their
 transport. The service's entity replica owns both the confirmed row and the visible row. Each
-fetch, realtime change or acknowledgement updates the confirmed row before the replica projects
+ordinary fetch, realtime change or full acknowledgement updates the confirmed row before the replica projects
 the remaining intents over it. Rejection drops the failed intent, so rollback preserves newer
 fields even when the write began before the last fetch. A failed
 create cancels the queued writes that depended on the identity. Different records stay parallel,
@@ -629,6 +631,12 @@ except that a write whose data references a record with a pending create (throug
 relation to its id) waits for that create, so a child never reaches the server before its parent,
 and rolls back with it if the create fails. Id-less confirmed creates, batch creates, and opaque
 custom methods have no record key and keep the direct path.
+
+A successful write and a complete row are separate facts. A nonempty mutation
+query can select fields or request computed values. Its reply goes to the caller,
+and live reads recheck membership and values. Empty, ID-only and ID-less replies
+require the same recheck. A keyed removal confirms deletion even without a body.
+If a direct write has no identifiable result, recheck the service's live reads.
 
 A row's pending writes can change the visible value of a fetch or realtime event. The event
 keeps its source, and the journal records the server change once. Confirmed writes publish each

@@ -2,12 +2,7 @@ import { servedLimit, servedPageCap } from '../adapters/queryPage.js'
 import { sameValue } from './valueEquality.js'
 import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
 import { replicaOf } from './entityReplica.js'
-import {
-  changesToReplay,
-  confirmedRemovals,
-  overlayProjectionItem,
-  MAX_FETCH_JOURNAL_EVENTS,
-} from './fetchRebase.js'
+import { changesToReplay, confirmedRemovals, MAX_FETCH_JOURNAL_EVENTS } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
 import {
   entityKey,
@@ -217,7 +212,7 @@ export function buildFetchCommit<TMeta>({
   )
   // A server-owned row has private fields but shares identity. Replay only
   // confirmed removals. A get or an unidentifiable list needs a new answer.
-  const projectionRemovals: ProcessedCacheEvent[] =
+  const projectionRemovals =
     mode === 'projection' && changes.length ? confirmedRemovals(changes) : []
   if (
     projectionRemovals.length &&
@@ -244,10 +239,7 @@ export function buildFetchCommit<TMeta>({
       ? events.filter(event => event.mode !== 'server' || event.source !== 'realtime')
       : events
 
-  // Request-specific rows can show pending edits, never a whole replica row.
-  const latestEventById = new Map<EntityKey, ProcessedCacheEvent>()
-  for (const event of mode === 'projection' ? overlayReplayEvents : applicable)
-    latestEventById.set(event.itemId, event)
+  const changedIds = new Set(applicable.map(event => event.itemId))
   // Only a server change protects a row from replacement. Pending writes
   // still need the fetched value as the base for a possible rollback.
   const protectedIds = new Set<EntityKey>()
@@ -298,14 +290,6 @@ export function buildFetchCommit<TMeta>({
       const id = getId(item)
       if (id === undefined) continue
       const key = entityKey(id)
-      const change = latestEventById.get(key)
-      if (mode === 'projection' && change?.mode === 'optimistic') {
-        // Remove visible list members through the same path that adjusts
-        // metadata. A get has no list membership to replay.
-        if (change.type === 'removed' && ownKey === undefined) projectionRemovals.push(change)
-        else rows[index] = overlayProjectionItem(item, change)
-      }
-
       const confirmed = replica.getSynced(key)
       if (
         sentAt !== undefined &&
@@ -341,7 +325,7 @@ export function buildFetchCommit<TMeta>({
 
       // Even before dispatch we may have held a newer revision. Replacing
       // the row alone could contradict the server's order, filter or total.
-      if (mode === 'entity' && !change && confirmed && isItemStale(confirmed, item)) {
+      if (mode === 'entity' && !changedIds.has(key) && confirmed && isItemStale(confirmed, item)) {
         const { matches, compare } = query.maintenance
         if (
           entityList &&
@@ -395,11 +379,7 @@ export function buildFetchCommit<TMeta>({
 
   if ((needsRefresh || reorder) && mode !== 'snapshot') recheck.add(query.queryId)
 
-  const rebased = Array.isArray(data)
-    ? rows.filter(item => item !== undefined)
-    : data == null
-      ? data
-      : rows[0]
+  const rebased = Array.isArray(data) ? rows : data == null ? data : rows[0]
   if (reorder && Array.isArray(rebased)) rebased.sort(query.maintenance.compare)
   const pageInfo = 'pageInfo' in result ? result.pageInfo : undefined
   return {
