@@ -48,12 +48,14 @@ function createCursorApp(
     retryDelay,
     cursorMaxPageSize,
     cursorStability = 'ordering',
+    schema: itemSchema = schema,
   }: {
     visibility?: VisibilitySource
     retry?: number | false
     retryDelay?: number
     cursorMaxPageSize?: number
     cursorStability?: 'ordering' | false
+    schema?: typeof schema
   } = {},
 ) {
   let serverRows = rows
@@ -117,7 +119,7 @@ function createCursorApp(
     },
   })
   const figbird = new Figbird({
-    schema,
+    schema: itemSchema,
     adapter,
     eventBatchInterval: 0,
     reconcileCooldown: 0,
@@ -517,6 +519,29 @@ it('cursor paginate: without a cursor stability contract, visible updates rebuil
 
   t.is(cursorApp.calls.length, callsBeforePatch + 1)
   unmount()
+})
+
+test('a declared server key prevents cursor reuse even if a field of the same name is unchanged', async t => {
+  const initial = { id: 1, rank: 1, virtualStatus: 'visible' }
+  const app = createCursorApp([initial], 3, {
+    schema: createSchema({
+      services: { items: service<ItemService>().operators({ virtualStatus: 'server' }) },
+    }),
+  })
+  t.teardown(() => app.figbird.dispose())
+  const query = app.figbird.q.items
+    .where({ virtualStatus: 'visible' })
+    .orderBy('rank')
+    .paginate({ pageSize: 3 })
+  const ref = app.figbird.query(query)
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  t.is(app.figbird.inspectRelational()[0]?.pagination?.realtime, 'reconcile')
+  app.replaceRows([])
+  app.emit('patched', { ...initial, title: 'Hidden' })
+  await new Promise(resolve => setImmediate(resolve))
+  t.deepEqual(ref.getSnapshot().data, [])
+  t.is(app.calls.length, 2)
 })
 
 it('cursor paginate: missing server-only inputs make a visible update rebuild', async t => {

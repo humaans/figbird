@@ -106,6 +106,12 @@ export type {
   QueryBuilderResult,
 } from './core/queryBuilder.js'
 
+export type {
+  CustomOperator,
+  CustomOperatorContext,
+  ServiceOperators,
+} from './core/queryOperators.js'
+
 // query classification report types (returned by figbird.explain / figbird.inspect)
 export type { ClassificationReason, QueryNodeClass } from './core/queryClassification.js'
 export type {
@@ -140,8 +146,6 @@ export {
 export type {
   ConnectionEventsSubscriber,
   CursorPaginationOptions,
-  CustomOperator,
-  CustomOperatorContext,
   CustomOperatorRegistration,
   FeathersAdapterOptions,
   FeathersCursorPagination,

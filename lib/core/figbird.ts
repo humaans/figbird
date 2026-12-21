@@ -335,6 +335,7 @@ export class Figbird<
       eventBatchInterval,
       staleTime,
       gcTime,
+      schema,
       foreignKeys: foreignKeys(
         schema,
         (serviceName, field) => adapter.isIdField?.(serviceName, field) ?? false,

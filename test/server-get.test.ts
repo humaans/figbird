@@ -43,9 +43,9 @@ function includes(params: { query?: Record<string, unknown> } | undefined, name:
 
 const serverParams = { status: 'all', include: ['reports'] }
 
-test('a server get refetches on a realtime update instead of failing its params locally', async t => {
+test('a get with request parameters refetches on updates without an explicit server flag', async t => {
   const { figbird, people } = createApp()
-  const query = figbird.query(figbird.q.people.get(1).where(serverParams).server())
+  const query = figbird.query(figbird.q.people.get(1).where(serverParams))
   t.teardown(query.subscribe(() => {}))
   await waitFor(() => query.getSnapshot().status === 'success', 'server get')
   t.deepEqual(query.getSnapshot().data, { ...person, reports: 2 })
@@ -66,7 +66,7 @@ test('a server get refetches on a realtime update instead of failing its params 
 
 test('a sibling fetch keeps the values a server get owns', async t => {
   const { figbird } = createApp()
-  const query = figbird.query(figbird.q.people.get(1).where(serverParams).server())
+  const query = figbird.query(figbird.q.people.get(1).where(serverParams))
   t.teardown(query.subscribe(() => {}))
   await waitFor(() => query.getSnapshot().status === 'success', 'server get')
 
@@ -86,7 +86,7 @@ test('a sibling fetch keeps the values a server get owns', async t => {
 
 test('a server get reports an error once its row is removed', async t => {
   const { figbird, people } = createApp()
-  const query = figbird.query(figbird.q.people.get(1).where(serverParams).server())
+  const query = figbird.query(figbird.q.people.get(1).where(serverParams))
   t.teardown(query.subscribe(() => {}))
   await waitFor(() => query.getSnapshot().status === 'success', 'server get')
 
@@ -102,12 +102,12 @@ test('a server get reports an error once its row is removed', async t => {
   })
 })
 
-test('a server get reports server-flag reasons in explain and inspect', async t => {
+test('get parameters are explained consistently without exposing their values', async t => {
   const { figbird } = createApp()
-  const builder = figbird.q.people.get(1).where(serverParams).server()
+  const builder = figbird.q.people.get(1).where(serverParams)
   t.like(figbird.explain(builder).nodes[0], {
     class: 'server-authoritative',
-    reasons: [{ code: 'server-flag', detail: '.server()' }],
+    reasons: [{ code: 'get-params' }],
   })
 
   const query = figbird.query(builder)
@@ -116,7 +116,7 @@ test('a server get reports server-flag reasons in explain and inspect', async t 
 
   t.like(figbird.inspect()[0], {
     classification: 'server-authoritative',
-    classificationReasons: [{ code: 'server-flag', detail: '.server()' }],
+    classificationReasons: [{ code: 'get-params' }],
     realtimeStrategy: 'refetch',
   })
 })
@@ -126,7 +126,7 @@ test('a server get ignores events and invalidations for other rows in its servic
   const other: Person = { id: 2, name: 'Grace', status: 'active' }
   people.data[2] = other
 
-  const query = figbird.query(figbird.q.people.get(1).where(serverParams).server())
+  const query = figbird.query(figbird.q.people.get(1).where(serverParams))
   t.teardown(query.subscribe(() => {}))
   await waitFor(() => query.getSnapshot().status === 'success', 'server get')
 
@@ -148,14 +148,43 @@ test('a server get ignores events and invalidations for other rows in its servic
   })
 })
 
-test('a get without server still matches its params locally', async t => {
+test('a parameterised response cannot replace the ordinary row for that id', async t => {
+  const { figbird } = createApp()
+  const plain = figbird.query(figbird.q.people.get(1))
+  t.teardown(plain.subscribe(() => {}))
+  await plain.suspensePromise()
+  const detail = figbird.query(figbird.q.people.get(1).where(serverParams))
+  t.teardown(detail.subscribe(() => {}))
+  await detail.suspensePromise()
+  t.deepEqual(detail.getSnapshot().data, { ...person, reports: 2 })
+  t.deepEqual(plain.getSnapshot().data, person)
+})
+
+test('descriptor gets treat query parameters as server inputs even when a field matches', async t => {
   const { figbird, people } = createApp()
-  const query = figbird.query(figbird.q.people.get(1).where({ status: 'active' }))
+  const query = figbird.queryDesc({
+    serviceName: 'people',
+    method: 'get',
+    resourceId: 1,
+    params: { query: { status: 'active' } },
+  })
   t.teardown(query.subscribe(() => {}))
-  await waitFor(() => query.getSnapshot().status === 'success', 'local get')
+  await waitFor(() => query.getSnapshot()?.status === 'success', 'first get')
+  const updated = { ...person, status: 'offboarded' }
+  people.data[1] = updated
+  people.emit('patched', updated)
+  await waitFor(() => people.counts.get === 2 && !query.getSnapshot()?.isFetching, 'second get')
+  t.like(query.getSnapshot(), { status: 'success', error: null, data: updated })
+})
 
-  people.emit('patched', { ...person, status: 'offboarded' })
-  await waitFor(() => query.getSnapshot().error !== null, 'local removal')
-
-  t.is(query.getSnapshot().error?.name, 'ItemRemovedError')
+test('empty parameters keep get local and explicit server still forces a plain get to refetch', async t => {
+  const { figbird } = createApp()
+  const get = figbird.q.people.get(1)
+  t.is(figbird.explain(get.where({})).nodes[0]?.realtime, 'merge')
+  t.is(figbird.explain(get.where({ token: undefined })).nodes[0]?.realtime, 'merge')
+  t.is(figbird.explain(get.where({ token: null })).nodes[0]?.realtime, 'refetch')
+  t.is(figbird.explain(get.where({ token: 'abc' }).snapshot()).nodes[0]?.realtime, 'manual')
+  t.deepEqual(figbird.explain(get.server()).nodes[0]?.reasons, [
+    { code: 'server-flag', detail: '.server()' },
+  ])
 })

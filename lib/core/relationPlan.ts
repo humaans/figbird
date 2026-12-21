@@ -13,7 +13,7 @@ import {
   relationRefinementServerReasons,
 } from './relationalFilters.js'
 import { resolveServicePath, type RelationshipDef, type Schema } from './schema.js'
-import type { FindDescriptor, FindQueryConfig } from './queryTypes.js'
+import { isPlainGet, type FindDescriptor, type FindQueryConfig } from './queryTypes.js'
 
 type RelationValue = string | number
 
@@ -225,8 +225,10 @@ export function explainQuery(
   const serverReasons = pagination?.serverReasons ?? rootReasons
   const root = explainQueryNode(ast.query, {
     server: serverReasons.length > 0,
+    getParams: ast.kind === 'get' && !isPlainGet({ query: ast.query }),
+    operators: schema.services[ast.service]?.queryOperators,
     serverReasons,
-    allPages: rootAllPages(ast.kind),
+    allPages: ast.kind === 'get' || rootAllPages(ast.kind),
     localOperators: localOperatorsFor(ast.service),
     snapshot,
     paginatedRoot: pagination?.kind === 'offset',
@@ -251,6 +253,7 @@ export function explainQuery(
   function explain(plan: RelationQueryPlan) {
     return explainQueryNode(plan.query, {
       server: plan.config.server,
+      operators: schema.services[plan.service]?.queryOperators,
       serverReasons: plan.serverReasons,
       allPages: plan.config.allPages,
       localOperators: localOperatorsFor(plan.service),

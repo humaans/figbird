@@ -1,6 +1,6 @@
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { replicaOf } from './entityReplica.js'
-import { compileQueryMaintenance, queryPolicy } from './queryMaintenance.js'
+import { compileQueryMaintenance, queryPolicy, type QueryMaintenance } from './queryMaintenance.js'
 import { buildFetchCommit, OverlappingReads, type StoreResponse } from './fetchCommit.js'
 import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
@@ -38,7 +38,8 @@ import {
   type QueryFetchStats,
   type RetryDelay,
 } from './queryFetchRunner.js'
-import type { ForeignKey } from './schema.js'
+import type { ServicePolicy } from './queryOperators.js'
+import type { ForeignKey, Schema } from './schema.js'
 import {
   applyRelatedChange,
   applyVisibleEventToQuery,
@@ -54,7 +55,6 @@ import {
   type EntityKey,
   type Event,
   type ItemId,
-  type MatchResult,
   type MutationDescriptor,
   type PreviousRows,
   type ProcessedProjectionEvent,
@@ -155,6 +155,7 @@ export class QueryStore<
   TQuery = Record<string, unknown>,
 > {
   #adapter: Adapter<TParams, TMeta, TQuery>
+  readonly #operators = new Map<string, ServicePolicy>()
   #telemetry: QueryTelemetry
   #mutationExecutor: MutationExecutor
 
@@ -213,6 +214,7 @@ export class QueryStore<
     defaultSort,
     compare = compareValues,
     foreignKeys,
+    schema,
     clock = systemClock,
   }: {
     adapter: Adapter<TParams, TMeta, TQuery>
@@ -253,9 +255,13 @@ export class QueryStore<
     compare?: ValueComparator
     /** Direct `one` relations by service path; writes wait for the creates they reference. */
     foreignKeys?: ReadonlyMap<string, readonly ForeignKey[]>
+    schema?: Schema | undefined
     /** @internal Deterministic policy time for tests. */
     clock?: Clock
   }) {
+    for (const { path, queryOperators } of Object.values(schema?.services ?? {})) {
+      if (queryOperators) this.#operators.set(path, queryOperators)
+    }
     this.#clock = clock
     this.#retention = new QueryRetention(
       gcTime,
@@ -590,6 +596,7 @@ export class QueryStore<
         config: storedConfig,
         defaultSort: this.#defaultSort,
         compare: this.#compare,
+        operators: this.#operators.get(desc.serviceName),
         localOperators: locallySupportedOperators(this.#adapter, desc.serviceName),
         matcher: filters => this.#resolveMatcher(desc.serviceName, storedConfig, filters),
       })
@@ -1843,20 +1850,17 @@ export class QueryStore<
 
   // Internal helpers
   /**
-   * The effective matcher for a query: the per-query `matcher` factory from config
-   * wins, else the adapter's. The casts across the typed-factory/unknown-item
-   * boundary live here and nowhere else.
+   * The per-query matcher (including relational filters) handles the
+   * remaining fields when present. Otherwise use the adapter matcher.
    */
   #resolveMatcher(
     serviceName: string,
     config: QueryConfig<unknown, unknown>,
     filters: Record<string, unknown> | undefined,
-  ): (item: unknown) => MatchResult {
+  ): QueryMaintenance['matches'] {
     return config.matcher
-      ? (config.matcher(filters as never) as (item: unknown) => MatchResult)
-      : (this.#adapter.matcher(filters as TQuery | undefined, undefined, {
-          serviceName,
-        }) as (item: unknown) => boolean)
+      ? config.matcher(filters)
+      : this.#adapter.matcher(filters as TQuery | undefined, undefined, { serviceName })
   }
 
   #addListener<T>(

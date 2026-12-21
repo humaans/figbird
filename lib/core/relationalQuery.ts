@@ -8,11 +8,21 @@ import {
   type RelationalFilterInvalidationStore,
 } from './relationalFilterInvalidation.js'
 import { hashObject } from './hash.js'
-import type { MatcherContext, PageSource } from '../adapters/adapter.js'
+import {
+  locallySupportedOperators,
+  type Adapter,
+  type MatcherContext,
+  type PageSource,
+} from '../adapters/adapter.js'
 import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMaintenance.js'
 import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
-import { planRootPagination, rootAllPages, rootServerReasons } from './queryClassification.js'
+import {
+  explainQueryNode,
+  planRootPagination,
+  rootAllPages,
+  rootServerReasons,
+} from './queryClassification.js'
 import type { QueryRef } from './queryRef.js'
 import { queryIdentityKey, type QueryLifecycleConfig } from './queryIdentity.js'
 import type {
@@ -56,7 +66,7 @@ export type { ColdReadGroup } from './relationalQueryLifetime.js'
  * dependency and states exactly what the engine relies on.
  */
 export interface RelationalQueryHost<TParams, TMeta extends Record<string, unknown>, TQuery> {
-  adapter: {
+  adapter: Pick<Adapter, 'customOperators' | 'customOperatorsFor'> & {
     getId(item: unknown): string | number | undefined
     isIdField?(serviceName: string, field: string): boolean
     matcher(
@@ -655,7 +665,13 @@ export class RelationalQueryRef<
     }
 
     if (this.#ast.kind === 'paginate') {
-      const { serviceName, matcherConfig, rootReasons, server } = this.#rootQueryContext()
+      const { serviceName, matcherConfig, rootReasons } = this.#rootQueryContext()
+      const operators = this.#schema.services[this.#ast.service]?.queryOperators
+      const localOperators = locallySupportedOperators(this.#host.adapter, serviceName)
+      const server =
+        rootReasons.length > 0 ||
+        explainQueryNode(this.#ast.query, { operators, localOperators }).class ===
+          'server-authoritative'
       const { pageSize, includeTotal } = this.#ast
       const pageSource = this.#host.adapter.pageSource?.(serviceName)
       const paginationPlan = planRootPagination(pageSource !== undefined, rootReasons)
@@ -665,7 +681,7 @@ export class RelationalQueryRef<
         pageSource?.cursorStability === 'ordering' &&
         !server &&
         !this.#ast.snapshot &&
-        cursorQueryCanKeepPrefix(this.#ast.query)
+        cursorQueryCanKeepPrefix(this.#ast.query, operators, localOperators)
           ? {
               subscribe: (fn: (event: ProcessedCacheEvent) => void) =>
                 this.#host.queryStore.subscribeToProcessedEvents(event => {
@@ -687,7 +703,6 @@ export class RelationalQueryRef<
                   if (event.serviceName === serviceName) fn()
                 }),
               canKeepPrefix: (event: ProcessedCacheEvent) =>
-                !server &&
                 (event.type === 'patched' || event.type === 'updated') &&
                 event.previousItem !== null &&
                 cursorQueryInputsUnchanged(this.#ast.query, event.previousItem, event.item),
@@ -700,11 +715,9 @@ export class RelationalQueryRef<
         sequential,
         realtime: this.#ast.snapshot
           ? 'manual'
-          : sequential && !cursorRealtime
+          : server || (sequential && !cursorRealtime)
             ? 'reconcile'
-            : server
-              ? 'reconcile'
-              : 'merge-or-reconcile',
+            : 'merge-or-reconcile',
         staleTime: this.#staleTime,
         ...(rootGraph ? { graph: rootGraph } : {}),
         holdsRetry: () => this.#lifetime.inUse,

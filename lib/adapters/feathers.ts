@@ -1,3 +1,5 @@
+import { isPlainGet } from '../core/queryTypes.js'
+import { matchOperators, type CustomOperator } from '../core/queryOperators.js'
 import { sameValue } from '../core/valueEquality.js'
 import type {
   Adapter,
@@ -194,16 +196,6 @@ interface PendingGet {
   reject(error: unknown): void
 }
 
-/** A get with no query and no other params: the only kind a find by ids can stand in for. */
-function isPlainGet(params: FeathersParams<unknown> | undefined): boolean {
-  if (params === undefined) return true
-  return Object.entries(params).every(([key, value]) =>
-    key === 'query'
-      ? value == null || Object.keys(value as object).length === 0
-      : value === undefined,
-  )
-}
-
 /** Upper bound on ids per `findByIds` request, keeping REST URLs under length limits. */
 const FIND_BY_IDS_CHUNK_SIZE = 100
 
@@ -352,21 +344,6 @@ export type TypedFeathersClient<S extends Schema> = {
   >
 }
 
-/**
- * A custom query operator implementation: receives the operand from the query
- * (`{ $asOf: '2026-07-06' }` → `'2026-07-06'`) and the resolved service path,
- * then returns an item predicate. Registered operators are matched at the top level
- * of the query.
- */
-export interface CustomOperatorContext {
-  serviceName: string
-}
-
-export type CustomOperator = (
-  operand: unknown,
-  context: CustomOperatorContext,
-) => (item: unknown) => boolean
-
 export type CustomOperatorRegistration =
   | CustomOperator
   | {
@@ -479,8 +456,9 @@ export interface FeathersAdapterOptions {
   defaultPageSize?: number
   defaultPageSizeWhenFetchingAll?: number
   /**
-   * Teach the client to evaluate custom query operators locally, so queries using
-   * them stay realtime-mergeable instead of classifying server-authoritative.
+   * Prefer service().operators() for new registrations. This adapter option remains
+   * available for shared or schema-less clients. Queries using
+   * these operators stay realtime-mergeable instead of classifying server-authoritative.
    *
    * This is a correctness contract: the predicate must reproduce the server's
    * membership semantics for the operator exactly — figbird will trust it to decide
@@ -1251,29 +1229,12 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     options?: PrepareQueryOptions,
     context?: MatcherContext,
   ): (item: unknown) => boolean {
-    // Registered custom operators are peeled off the top level of the query and
-    // composed as predicates around the sift-based matcher for the rest.
-    const q = query as Record<string, unknown> | undefined
-    const rest: Record<string, unknown> = {}
-    const predicates: Array<(item: unknown) => boolean> = []
-    const operatorContext = { serviceName: context?.serviceName ?? '' }
-
-    for (const [name, operand] of Object.entries(q ?? {})) {
-      // An undefined operand never reaches the server, so no operator applies.
-      if (operand === undefined) continue
-      const handler = this.#operatorFor(name, context)
-      if (handler) {
-        predicates.push(handler(operand, operatorContext))
-      } else {
-        rest[name] = operand
-      }
-    }
-
-    // Cast to Query type - the matcher function will validate and clean the query internally
-    if (predicates.length === 0) return matcher(query as Query | undefined, options)
-
-    const base = matcher(rest as Query, options)
-    return item => base(item) && predicates.every(predicate => predicate(item))
+    return matchOperators(
+      query as Record<string, unknown> | undefined,
+      context?.serviceName ?? '',
+      name => this.#operatorFor(name, context),
+      rest => matcher(rest as Query | undefined, options),
+    )
   }
 
   itemAdded(meta: FeathersFindMeta): FeathersFindMeta {

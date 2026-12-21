@@ -1,5 +1,10 @@
 # Figbird Changelog
 
+## 0.27.0
+
+- Gets with request parameters now fetch their own result and refetch on changes to that ID. You can remove `.server()` from these reads.
+- Declare local predicates and server-only find parameters once per service with `.operators()`, or use `service().server()` for all its reads.
+
 ## 0.26.2
 
 - TypeScript now preserves the query kind after `.snapshot()`, including single-record reads and pagination controls.

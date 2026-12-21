@@ -166,21 +166,21 @@ test('a cache-first read skips the request only for a row a query vouches for', 
   t.is(people.counts.get, 1)
 })
 
-test('a conditional get starts from the cache only when the cached row matches', async t => {
+test('a get with parameters needs its own answer even when cached fields match', async t => {
   const { figbird, people } = createApp()
   await load(t, figbird.query(q.people.limit(2)))
 
   const matching = figbird.query(q.people.get(1).where({ status: 'active' }))
   t.teardown(matching.subscribe(() => {}))
-  t.like(matching.getSnapshot(), { status: 'success', data: ada })
+  t.is(matching.getSnapshot().status, 'loading')
 
-  // A failing predicate is the server's error to report.
   const failing = figbird.query(q.people.get(2).where({ status: 'active' }))
   t.teardown(failing.subscribe(() => {}))
   t.is(failing.getSnapshot().status, 'loading')
 
-  await waitFor(() => failing.getSnapshot().status !== 'loading', 'the server answer')
-  t.is(people.counts.get, 1)
+  await Promise.all([matching.suspensePromise(), failing.suspensePromise()])
+  t.is(people.counts.get, 2)
+  t.deepEqual(matching.getSnapshot().data, ada)
 })
 
 test('gets that do not read the entity cache still load from the server', async t => {

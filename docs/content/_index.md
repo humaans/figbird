@@ -181,6 +181,7 @@ const schema = createSchema({
 
 - Only `item` is required. Omitted payloads default to `Partial<item>` for `create`/`patch` and `item` for `update`.
 - `.at(path)` maps a clean schema name (`people`) to a transport path (`api/people`). Builders (`q`, `m`, relations, `useMutating`) use schema names; low-level APIs (`useFeathers`, `queryDesc`, deprecated hooks) use transport paths.
+- [`.operators()`](#custom-query-operators) declares how to handle custom find parameters. Use `.server()` on the service when all its finds and gets need server answers.
 - If you already have a generated path-keyed catalog, select directly from it with `service.from`:
 
 ```ts
@@ -210,6 +211,7 @@ q.issues.where({ priority: { $gte: 50 } })      // comparison operators
 q.issues.orderBy('updatedAt', 'desc').limit(30) // sorted + windowed
 q.issues.get(id)                                // one record by id, GET /issues/:id when cold
 q.issues.related('comments')                    // with relations
+q.issues.get(id).where({ include: ['stats'] })  // ask the server again when this issue changes
 q.issues.get(id).snapshot()                     // ignore live events, keep normal freshness rules
 q.issues.where({ visibleTo: userId }).server()  // always refetch on realtime events
 q.locations.all()                               // drain all pages, kept current by events
@@ -217,7 +219,8 @@ q.locations.all()                               // drain all pages, kept current
 
 - **Build inline in render:** builders are immutable and keyed by a content hash, so `useQuery(q.issues.where({ status }))` needs no `useMemo` or dependency arrays.
 - **Chaining `.where()`:** multiple `.where()` calls AND together (same-field conditions combine with `$and`). Fields autocomplete from `item`, while dotted paths (`'creator.teamId'`) and server operators (`$regex`) are also allowed. Scalar values match array fields too (Feathers/Mongo semantics).
-- **`.get(id)` vs `.limit(1)`:** `.get(id)` expects the record to exist — a missing record errors, and realtime deletion transitions to `ItemRemovedError` (check with `isItemRemovedError(err)`). Its data is typed `Item | null`, so narrow it before use. Use `.where(...).limit(1)` if "zero or one match" is normal. Chain `.where()`, `.server()` or `.snapshot()` after `.get(id)`.
+- A plain `.get(id)` expects the record to exist. A missing record errors and a realtime deletion produces `ItemRemovedError`. Its data is typed `Item | null`. Use `.where(...).limit(1)` when zero matches are normal.
+- A get with parameters sends them to the server. A change to that ID refetches the same request, even when its parameters look like row fields. An empty `.where({})` or one containing only undefined values keeps the plain get behaviour.
 
 ## Relations
 
@@ -645,6 +648,7 @@ const prepared = figbird.prepare(allUsers) // at app startup
 | --- | --- |
 | `useQuery(q.users.all())` | Reuses the same list, including its membership and order |
 | `useQuery(q.users.get(7))` | Can show user 7 immediately if the list contains that row |
+| `useQuery(q.users.get(7).where({ include: ['reports'] }))` | Fetches its own answer and keeps it separate from the plain user |
 | `useQuery(q.users)` | Requests its own list, subject to the server's default page size |
 | `useQuery(q.users.where({ active: true }))` | Requests its own membership, even if all active users are cached |
 
@@ -662,7 +666,7 @@ Figbird subscribes once per active service. It evaluates the root and each relat
 - **`server-authoritative`** — the answer depends on server logic such as an unregistered `$regex`, a `$select` projection or an explicit `.server()`. Relevant events trigger a refetch.
 
 `figbird.explain(query)` describes the query before it runs. The response matters too.
-Even a plain find may return only one page. If a response includes a row the local
+Even a plain find may return only one page. If a complete `.all()` response includes a row the local
 filter rejects, Figbird defers to the server for that cached query. Use `figbird.inspect()`
 to see the running queries.
 
@@ -708,17 +712,51 @@ const figbird = new Figbird({
 
 ### Custom query operators
 
-Teach the client how to evaluate custom filters. A complete list can then merge matching changes locally. A paged query still follows the window rules.
+An ordinary find key describes a field on a row. Declare exceptions on the service,
+using exactly the keys the server accepts. An unfamiliar `$` operator already
+triggers a refetch. A plain key such as `include` needs an explicit declaration.
 
 ```ts
-const adapter = new FeathersAdapter(feathers, {
-  operators: {
-    $asOf: asOf => item => isEffectiveOn(item, asOf),
+type Person = { id: number; status: 'active' | 'archived'; name: string }
+type PeopleQuery = { status?: Person['status'] | 'all'; include?: string[] }
+
+const schema = createSchema({
+  services: {
+    people: service<{ item: Person; query: PeopleQuery }>()
+      .at('api/people')
+      .operators({
+        status: 'server',
+        include: 'server',
+        $prefix: prefix => person => person.name.startsWith(String(prefix)),
+      }),
+    reports: service<ReportService>().server(),
   },
 })
 ```
 
-Custom operators and `defaultSort` are correctness contracts: they must reproduce the server's filtering and ordering exactly, or realtime events merge rows into the wrong results until the next fetch. If an operator does more than filter (picks one row, orders, dedupes), leave it unregistered so refetching stays authoritative. Beware operators whose meaning shifts with time: "current as of today" changes at midnight with no event to trigger an update.
+- `q.people.where({ status: 'all' }).limit(0)` refetches its count on changes.
+  This works even if the query has never returned a row.
+- `q.people.where({ $prefix: 'A' }).all()` can add Ada from a create event.
+  Supply a predicate only when it reproduces the server's test exactly. Its first
+  argument is the operand, and its optional second argument gives the service
+  path as `{ serviceName }`. The returned predicate receives a row.
+- `q.reports.all()` and `q.reports.get(id)` refetch on relevant events.
+  Use a service-wide declaration for computed results or permission rules that apply
+  even without filters. A single query can still opt in with `q.people.server()`.
+
+Service rules apply to each node independently, including related queries. A local
+operator runs only at the top level. A custom key inside `$or` or `$and` defers to
+the server. Built-in keys such as `$select` and `$limit` keep their usual meanings.
+Snapshots still ignore events. Computed results need an event on their service when
+upstream data changes.
+
+**Upgrading to 0.27** — remove `.server()` from gets that always send parameters
+and `server: true` from equivalent legacy `useGet` calls. Keep it if the query can be
+empty and even the plain get requires the server. A parameterised get now needs its
+own request even when the cached row happens to match. Existing `FeathersAdapter`
+operators still work. To migrate a service, move its predicate from
+`operators.$asOf.byService['api/job-roles']` to `.operators({ $asOf: predicate })`
+on that service. A schema entry takes precedence over the adapter for that key.
 
 ### How Figbird compares versions of a row
 
@@ -1106,7 +1144,7 @@ const adapter = new FeathersAdapter(feathersClient, {
   defaultPageSizeWhenFetchingAll?, // default $limit on .all()
   defaultPagination?,              // cursorPagination(...) or offsetPagination()
   pagination?,                     // per-service-path pagination overrides
-  operators?,                      // custom local query operators
+  operators?,                      // adapter fallback for local operators
   isInvalidationEvent?,            // identify custom invalidation-only realtime payloads
   connectionEvents?,               // wrap or replace built-in socket connection detection
   transactions?,                   // feathersTransactions({ serviceName?, params? })

@@ -1,3 +1,4 @@
+import type { ServicePolicy } from './queryOperators.js'
 import { isPlainRecord, sameValue } from './valueEquality.js'
 
 /**
@@ -24,8 +25,18 @@ export function cursorQueryInputsUnchanged(
 }
 
 /** Whether the query shape can ever support the stable-update proof. */
-export function cursorQueryCanKeepPrefix(query: unknown): boolean {
-  return collectCursorQueryInputPaths(query) !== null
+export function cursorQueryCanKeepPrefix(
+  query: unknown,
+  operators?: ServicePolicy,
+  localOperators?: ReadonlySet<string>,
+): boolean {
+  const paths = collectCursorQueryInputPaths(query)
+  if (!paths || operators === 'server') return false
+  // A custom predicate can depend on fields other than the named key.
+  for (const key of paths) {
+    if (localOperators?.has(key) || (operators && Object.hasOwn(operators, key))) return false
+  }
+  return true
 }
 
 function collectCursorQueryInputPaths(query: unknown): Set<string> | null {

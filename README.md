@@ -100,6 +100,25 @@ the reader revalidates it in the background by default. To warm a screen ahead o
 and `useQuery`. For example, `q.users.all()` loads every page of users. A plain `q.users`
 is a separate request that can stop at the server's page limit.
 
+## When the server decides
+
+A plain `q.users.get(id)` can reuse a user from a list. Add request parameters,
+as in `q.users.get(id).where({ include: ['reports'] })`, and Figbird asks the
+server for that answer again when the user changes.
+
+For lists, declare custom query keys once in the schema. Here the server computes
+search results, while Figbird can check a title prefix on each incoming issue.
+
+```ts
+const issues = service<{ item: Issue }>().operators({
+  search: 'server',
+  $prefix: prefix => issue => issue.title.startsWith(String(prefix)),
+})
+```
+
+Use `service<ReportService>().server()` when every read depends on server logic.
+The same rules apply when a service appears in a relation.
+
 ## Features
 
 - **Relational queries** — declare relations once, `.related()` assembles live entity graphs

@@ -14,6 +14,7 @@
  *   always trigger a refetch.
  */
 
+import type { ServicePolicy } from './queryOperators.js'
 import { isPlainRecord } from './valueEquality.js'
 
 export type QueryNodeClass = 'local-exact' | 'server-window' | 'server-authoritative'
@@ -46,6 +47,7 @@ export const PROJECTION_QUERY_FILTERS = new Set(['$select'])
 export interface ClassificationReason {
   code:
     | 'server-flag'
+    | 'get-params'
     | 'native-pagination'
     | 'select-projection'
     | 'server-only-operator'
@@ -59,6 +61,9 @@ export interface ClassificationReason {
 }
 
 export interface ClassifyOptions {
+  /** A get with inputs beyond its id requires its own server answer. */
+  getParams?: boolean
+  operators?: ServicePolicy | undefined
   server?: boolean | undefined
   allPages?: boolean | undefined
   /**
@@ -90,6 +95,8 @@ export function explainQueryNode(
   query: unknown,
   {
     server,
+    getParams,
+    operators,
     serverReasons,
     allPages,
     localOperators,
@@ -104,8 +111,25 @@ export function explainQueryNode(
     )
   }
 
+  if (getParams) authoritative.push({ code: 'get-params' })
+  if (operators === 'server')
+    authoritative.push({ code: 'server-flag', detail: 'service().server()' })
+
   const window: ClassificationReason[] = []
-  walkQueryKeys(query, (key, top, value) => {
+  walkQueryKeys(query, (key, position, value) => {
+    const top = position === 'root'
+    // Custom predicates bind only at the root. In a logical branch the
+    // adapter would otherwise treat a custom bare key as a row field.
+    if (
+      position !== 'value' &&
+      operators &&
+      operators !== 'server' &&
+      Object.hasOwn(operators, key)
+    ) {
+      if (!top || operators[key] === 'server')
+        authoritative.push({ code: 'server-only-operator', detail: key })
+      return
+    }
     if (!key.startsWith('$')) {
       if (isEmptyCondition(value)) authoritative.push({ code: 'empty-condition', detail: key })
       return
@@ -152,20 +176,33 @@ export function explainQueryNode(
 }
 
 /**
- * The one traversal every query inspection shares: visit each object key
- * (before its children), recursing through nested objects and arrays. `top` is
- * true only for keys of the root object — the level the adapter matcher peels
- * custom operators from.
+ * Operators bind at the root. A key in a logical branch is still a predicate,
+ * whereas a field in a sort map or a nested data value is not.
  *
  * Keys whose value is undefined are skipped. They never reach the server and are
  * not part of the cache key, so `{ $limit: undefined }` must classify as `{}` does:
  * the two share one cache entry.
  */
-function walkQueryKeys(value: unknown, visit: QueryKeyVisitor): void {
-  walkQueryKeysAtDepth(value, visit, true)
-}
+type KeyPosition = 'root' | 'branch' | 'value'
+type QueryKeyVisitor = (key: string, position: KeyPosition, value: unknown) => void
 
-type QueryKeyVisitor = (key: string, top: boolean, value: unknown) => void
+function walkQueryKeys(
+  value: unknown,
+  visit: QueryKeyVisitor,
+  position: KeyPosition = 'root',
+): void {
+  if (!value || typeof value !== 'object') return
+  if (Array.isArray(value)) {
+    for (const item of value) walkQueryKeys(item, visit, position)
+    return
+  }
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (child === undefined) continue
+    visit(key, position, child)
+    const branch = position !== 'value' && (key === '$or' || key === '$and')
+    walkQueryKeys(child, visit, branch ? 'branch' : 'value')
+  }
+}
 
 /**
  * A condition with nothing in it: `{ rank: {} }`, an `$or` branch `{}`, or either
@@ -183,19 +220,6 @@ function isEmptyCondition(value: unknown): boolean {
         ((key === '$or' || key === '$and') && Array.isArray(item) && item.length === 0),
     )
   )
-}
-
-function walkQueryKeysAtDepth(value: unknown, visit: QueryKeyVisitor, top: boolean): void {
-  if (!value || typeof value !== 'object') return
-  if (Array.isArray(value)) {
-    for (const item of value) walkQueryKeysAtDepth(item, visit, false)
-    return
-  }
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (child === undefined) continue
-    visit(key, top, child)
-    walkQueryKeysAtDepth(child, visit, false)
-  }
 }
 
 /**
@@ -248,15 +272,15 @@ export function rootAllPages(kind: string): boolean {
 
 /**
  * A stored query's classification: `desc`/`config` are frozen at materialize time,
- * so this is computed once and carried on the `Query` record. `'get'` marks get
- * queries, which have no find classification.
+ * so this is computed once and carried on the `Query` record. `'get'` marks plain
+ * gets that can reuse an entity.
  */
 export type StoredQueryClass = QueryNodeClass | 'get'
 
 /**
  * A query the client must not merge realtime events into blindly. Server-window
  * queries merge the provable subset of events and refetch for the rest;
- * server-authoritative queries always refetch. Get queries always merge.
+ * server-authoritative queries always refetch. Plain gets merge.
  */
 export function isServerMaintained(classification: StoredQueryClass): boolean {
   return classification === 'server-window' || classification === 'server-authoritative'

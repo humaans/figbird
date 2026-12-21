@@ -5,8 +5,10 @@ import {
   usesFetchOwnedRows,
   type StoredQueryClass,
 } from './queryClassification.js'
+import { matchOperators, type ServicePolicy } from './queryOperators.js'
 import { buildComparator, type ValueComparator } from './sort.js'
 import {
+  isPlainGet,
   queryOfParams,
   type MatchResult,
   type PreviousRows,
@@ -81,18 +83,22 @@ export function compileQueryMaintenance({
   defaultSort,
   compare,
   localOperators,
-  matcher,
+  operators,
+  matcher: baseMatcher,
 }: {
   desc: QueryDescriptor
   config: QueryConfig
   defaultSort: Record<string, number> | undefined
   compare: ValueComparator
+  operators?: ServicePolicy | undefined
   localOperators: ReadonlySet<string>
   matcher: (query: Record<string, unknown> | undefined) => QueryMaintenance['matches']
 }): QueryMaintenance {
   const query = queryOfParams(desc.params)
   const explanation = explainQueryNode(query, {
     server: config.server,
+    getParams: desc.method === 'get' && !isPlainGet(desc.params),
+    operators,
     allPages: desc.method === 'get' || ('allPages' in config && config.allPages === true),
     localOperators,
     snapshot: config.realtime === 'disabled',
@@ -112,6 +118,21 @@ export function compileQueryMaintenance({
           : 'entity'
   const { filters, sort, limit, skip } = splitWindow(query)
   const effectiveSort = sort ?? defaultSort
+  const keys = Object.keys(filters ?? {})
+  const custom =
+    operators && operators !== 'server' && keys.some(key => Object.hasOwn(operators, key))
+  const matcher = (input: Record<string, unknown> | undefined) => {
+    if (!custom) return baseMatcher(input)
+    return matchOperators(
+      input,
+      desc.serviceName,
+      key => {
+        const entry = Object.hasOwn(operators, key) && operators[key]
+        return typeof entry === 'function' ? entry : undefined
+      },
+      baseMatcher,
+    )
+  }
   // Local reads also serve queries with realtime disabled. Find matchers receive
   // only predicates here, while realtime matchers retain the original query input.
   let localMatcher: ((item: unknown) => MatchResult) | undefined
@@ -121,16 +142,14 @@ export function compileQueryMaintenance({
       config.realtime === 'merge' && classification !== 'server-authoritative'
         ? matcher(query)
         : () => false,
-    matchesLocal: item =>
-      (localMatcher ??= matcher(desc.method === 'find' ? filters : query))(item),
+    matchesLocal: item => (localMatcher ??= matcher(filters))(item),
     compare: effectiveSort ? buildComparator(effectiveSort, compare) : undefined,
     limit,
     skip,
     isProjection,
   }
   policies.set(maintenance, {
-    filterKeys:
-      'matcher' in config && config.matcher !== undefined ? null : Object.keys(filters ?? {}),
+    filterKeys: config.matcher || custom ? null : keys,
     classificationReasons: Object.freeze(
       (classification !== 'get' ? explanation.reasons : []).map(reason => Object.freeze(reason)),
     ),

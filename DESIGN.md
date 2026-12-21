@@ -134,7 +134,19 @@ queries need server refill/refetch for correctness. Local merge alone is approxi
 
 ### Server Authoritative
 
-Membership or ordering depends on server-only logic.
+Membership, ordering or the returned fields depend on server-only logic.
+
+A plain get names a shared entity. A get with request parameters names an answer
+that can depend on a token, period or computed fields. Only the server can confirm
+that answer. It neither starts from a shared entity nor publishes its response as
+one. Events for its id trigger a fresh request with the same parameters.
+
+For finds, each service can declare query keys with `.operators()`. A predicate
+provides an exact local membership test. A `'server'` entry leaves the entire
+query to the server. The declaration follows the resolved path through root,
+relation and descriptor reads. `service().server()` applies even without filters.
+The adapter still handles transport and standard matching. Its existing custom
+operators serve as a fallback for keys the schema leaves undeclared.
 
 Examples include permission scopes, search ranking, custom SQL projections, virtual fields,
 reporting-chain logic, and derived visibility rules.
@@ -416,7 +428,7 @@ Supported automatically:
   node as server-maintained instead of building a local matcher.
 - Active-query reconciliation when the adapter reports a transport reconnect.
 
-Supported with explicit `.server()`:
+Supported with a schema declaration or an explicit `.server()`:
 
 - Server-maintained projections and views whose query fields look ordinary to the client but whose
   membership, ordering, or values depend on backend logic.
@@ -1065,7 +1077,7 @@ Expected behavior:
 - Reuse cached entities when present: a row a list or relation already loaded is the row the
   get would fetch, so the get starts from it with no loading state. It is as fresh as the query
   that fetched the row, and `staleTime` decides whether to revalidate in the background. Gets
-  that do not read the entity cache (`.server()`, `.snapshot()`, `$select`) still load.
+  with request parameters, `.server()` or `.snapshot()` still load their own answer.
 - Update labels from realtime patches.
 - This is a key ergonomic replacement for `peopleById[id]` from globally preloaded core data.
 

@@ -250,6 +250,16 @@ export interface ServiceState<TMeta = Record<string, unknown>> {
   droppedEntityIds?: Set<EntityKey>
 }
 
+// Only a plain get can reuse a full row or batch with a find by ids.
+export function isPlainGet(params: unknown): boolean {
+  if (params == null) return true
+  return Object.entries(params).every(([key, value]) =>
+    key === 'query'
+      ? value == null || Object.values(value).every(entry => entry === undefined)
+      : value === undefined,
+  )
+}
+
 /**
  * Query descriptor for get operations
  */

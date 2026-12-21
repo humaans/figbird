@@ -9,6 +9,7 @@ import {
   queryOfParams,
   type EntityKey,
   isFetchedValue,
+  isPlainGet,
   type ItemId,
   type ProcessedCacheEvent,
   type ProcessedProjectionEvent,
@@ -315,6 +316,8 @@ export function buildFetchCommit<TMeta>({
         if (!isItemStale(confirmed, item)) needsRefresh = true
         continue
       }
+      // Request-specific fields (such as includes) cannot replace the plain entity.
+      if (query.desc.method === 'get' && !isPlainGet(query.desc.params)) continue
       if (query.maintenance.isProjection || protectedIds.has(key)) continue
 
       // Even before dispatch we may have held a newer revision. Replacing

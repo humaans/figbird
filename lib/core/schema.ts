@@ -8,6 +8,12 @@ import {
   type QueryDeclarations,
   type DeclaredQueries,
 } from './queryDeclaration.js'
+import {
+  LOCAL_QUERY_OPERATORS,
+  PROJECTION_QUERY_FILTERS,
+  SERVER_WINDOW_QUERY_FILTERS,
+} from './queryClassification.js'
+import type { ServiceOperators, ServicePolicy } from './queryOperators.js'
 import { isQueryBuilderMember, type ReservedQueryName } from './queryBuilderMembers.js'
 
 // Unique symbol for phantom types - keeps internal typing machinery hidden
@@ -49,6 +55,7 @@ export interface Service<
   TPath extends string = string,
 > {
   readonly queryMethods?: QueryDeclarations
+  readonly queryOperators?: ServicePolicy
   readonly name: TName
   readonly path: TPath
   readonly [$phantom]?: TDef
@@ -100,6 +107,11 @@ export interface ServiceDeclaration<
 > {
   readonly path: TPath
   readonly [$phantom]?: TDef
+  readonly queryOperators: ServicePolicy | undefined
+  /** Declare the meaning of custom find keys. A predicate runs locally, 'server' refetches. */
+  operators(operators: ServiceOperators<TDef['item']>): ServiceDeclaration<TDef, TPath>
+  /** Keep all finds and gets on this service server-authoritative. */
+  server(): ServiceDeclaration<TDef, TPath>
   readonly queryMethods: QueryDeclarations
   /** Replace this service's complete set of custom read declarations. */
   queries<const Q extends QueryDeclarations>(
@@ -120,6 +132,11 @@ type WithQueries<TDef extends ResolvedServiceDef, Q extends QueryDeclarations> =
 
 /** A service definition whose transport path will default to its schema name. */
 export interface DefaultServiceDeclaration<TDef extends ResolvedServiceDef> {
+  readonly queryOperators: ServicePolicy | undefined
+  /** Declare the meaning of custom find keys. A predicate runs locally, 'server' refetches. */
+  operators(operators: ServiceOperators<TDef['item']>): DefaultServiceDeclaration<TDef>
+  /** Keep all finds and gets on this service server-authoritative. */
+  server(): DefaultServiceDeclaration<TDef>
   readonly queryMethods: QueryDeclarations
   /** Replace this service's complete set of custom read declarations. */
   queries<const Q extends QueryDeclarations>(
@@ -152,21 +169,43 @@ interface ServiceFactory {
   ) => ServiceDeclaration<ResolveDef<TDefinitions[TPath]>, TPath>
 }
 
+function addOperators<TItem>(
+  current: ServicePolicy | undefined,
+  entries: ServiceOperators<TItem>,
+): ServicePolicy {
+  if (current === 'server') return current
+  // Erase the item type only after binding the predicates to their service.
+  return { ...current, ...entries } as ServiceOperators
+}
+
 function defaultDeclaration<TDef extends ResolvedServiceDef>(
   queryMethods: QueryDeclarations = {},
+  queryOperators?: ServicePolicy,
 ): DefaultServiceDeclaration<TDef> {
   return {
     queryMethods,
-    at: path => pathDeclaration(path, queryMethods),
-    queries: definitions => defaultDeclaration(definitions),
+    queryOperators,
+    at: path => pathDeclaration(path, queryMethods, queryOperators),
+    queries: definitions => defaultDeclaration(definitions, queryOperators),
+    operators: entries => defaultDeclaration(queryMethods, addOperators(queryOperators, entries)),
+    server: () => defaultDeclaration(queryMethods, 'server'),
   }
 }
 
 function pathDeclaration<TDef extends ResolvedServiceDef, TPath extends string>(
   path: TPath,
   queryMethods: QueryDeclarations = {},
+  queryOperators?: ServicePolicy,
 ): ServiceDeclaration<TDef, TPath> {
-  return { path, queryMethods, queries: definitions => pathDeclaration(path, definitions) }
+  return {
+    path,
+    queryMethods,
+    queryOperators,
+    queries: definitions => pathDeclaration(path, definitions, queryOperators),
+    operators: entries =>
+      pathDeclaration(path, queryMethods, addOperators(queryOperators, entries)),
+    server: () => pathDeclaration(path, queryMethods, 'server'),
+  }
 }
 
 function declareService<TServiceDef extends ServiceTypeDefinition>(): DefaultServiceDeclaration<
@@ -566,6 +605,19 @@ export function createSchema<
       }
       paths.set(path, name)
 
+      const operators = declaration.queryOperators
+      if (operators && operators !== 'server') {
+        for (const [key, value] of Object.entries(operators)) {
+          if (
+            LOCAL_QUERY_OPERATORS.has(key) ||
+            PROJECTION_QUERY_FILTERS.has(key) ||
+            SERVER_WINDOW_QUERY_FILTERS.has(key)
+          )
+            throw new TypeError(`Cannot override built-in query operator "${key}" on "${name}"`)
+          if (value !== 'server' && typeof value !== 'function')
+            throw new TypeError(`Operator "${name}.${key}" must be a function or 'server'`)
+        }
+      }
       const queryMethods = declaration.queryMethods ?? {}
       for (const [method, marker] of Object.entries(queryMethods)) {
         if (isQueryBuilderMember(method))
@@ -577,9 +629,16 @@ export function createSchema<
       }
       return [
         name,
-        Object.defineProperty({ name, path }, 'queryMethods', {
-          value: Object.freeze({ ...queryMethods }),
-        }),
+        Object.defineProperties(
+          { name, path },
+          {
+            queryMethods: { value: Object.freeze({ ...queryMethods }) },
+            queryOperators: {
+              value:
+                operators && operators !== 'server' ? Object.freeze({ ...operators }) : operators,
+            },
+          },
+        ),
       ]
     }),
   ) as {

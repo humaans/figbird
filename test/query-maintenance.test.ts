@@ -4,8 +4,8 @@ import { compileQueryMaintenance, queryPolicy } from '../lib/core/queryMaintenan
 import type { QueryConfig, QueryDescriptor } from '../lib/core/queryTypes.js'
 import { compareValues } from '../lib/core/sort.js'
 
-// Preserve the rules that preceded the compiler as an independent equivalence oracle.
-test('compiled policies preserve the original rules in all 1,024 combinations', t => {
+// Exercise every combination of read, freshness and realtime policy.
+test('compiled policies agree across all 1,024 combinations', t => {
   const methods = ['get', 'find'] as const
   const realtimeModes: QueryConfig['realtime'][] = [undefined, 'merge', 'refetch', 'disabled']
   const fetchPolicies: QueryConfig['fetchPolicy'][] = [
@@ -50,6 +50,8 @@ test('compiled policies preserve the original rules in all 1,024 combinations', 
                 matcher: () => () => true,
               })
               const { classification, isProjection } = maintenance
+              const getParams = method === 'get' && Object.keys(query).length > 0
+              if (getParams) t.is(classification, 'server-authoritative')
               const serverMaintained =
                 classification === 'server-window' || classification === 'server-authoritative'
               const fetchOwned =
@@ -87,6 +89,7 @@ test('compiled policies preserve the original rules in all 1,024 combinations', 
                     classification !== 'get'
                       ? explainQueryNode(query, {
                           server,
+                          getParams,
                           allPages: method === 'get' || allPages,
                           localOperators: new Set(),
                           snapshot: realtime === 'disabled',
