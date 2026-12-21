@@ -100,33 +100,6 @@ the reader revalidates it in the background by default. To warm a screen ahead o
 and `useQuery`. For example, `q.users.all()` loads every page of users. A plain `q.users`
 is a separate request that can stop at the server's page limit.
 
-## When the server decides
-
-A plain `q.users.get(id)` can reuse a user from a list. Add request parameters,
-as in `q.users.get(id).where({ include: ['reports'] })`, and Figbird asks the
-server for that answer again when the user changes.
-
-For lists, declare custom query keys once in the schema. Here the server computes
-search results, while Figbird can check a title prefix on each incoming issue.
-
-```ts
-const issues = service<{ item: Issue }>().operators({
-  search: 'server',
-  $prefix: prefix => issue => issue.title.startsWith(String(prefix)),
-})
-```
-
-Use `service<ReportService>().server()` when every read depends on server logic.
-The same rules apply when a service appears in a relation.
-Keep predicates shared by all services on the adapter. In 0.27, move each
-`byService` entry to the corresponding service's `.operators()` declaration.
-
-Ordinary rows are shared by ID. A parameterised get, a `$select` projection, or
-a query with server-only inputs keeps its response to itself. For example, a
-list with computed fields cannot overwrite the user shown by `q.users.get(id)`.
-An optimistic edit updates the ordinary user immediately. The computed list
-keeps its own values until the server confirms the change.
-
 ## Features
 
 - **Relational queries** — declare relations once, `.related()` assembles live entity graphs
