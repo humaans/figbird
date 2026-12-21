@@ -13,9 +13,6 @@
 - Reading a related record now refreshes filters that depend on its server-computed fields.
 - Server-only reads and `$select` keep their last server answer during optimistic edits.
 - Live `network-only` lists now respond to realtime events.
-
-## 0.26.2
-
 - TypeScript now preserves the query kind after `.snapshot()`, including single-record reads and pagination controls.
 
 ## 0.26.1
