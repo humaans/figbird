@@ -498,8 +498,10 @@ those views can still roll back the edit even when the refresh also fails.
 
 Optimistic edits update ordinary records immediately. A parameterised get, a
 `$select` projection or a server-only list keeps its own server values until
-the next read. A confirmed deletion removes the identified row from a live list
-and updates its total, even if the refresh fails.
+the next read. A confirmed deletion removes the identified row from a live find
+and updates its total, even if the refresh fails. A `.paginate()` result spans
+several reads. If rebuilding it fails, later pages or the combined total can
+still reflect the previous result.
 
 ### `useAction` rules
 

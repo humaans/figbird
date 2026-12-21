@@ -96,9 +96,11 @@ as one opened earlier, even if the write and the next refresh both fail.
 Live reads drain pending events for their service before reading the journal.
 The server owns a projection's fields. A realtime removal, a successful remove
 and a verified omission from a complete read all establish the same fact about
-an ID. Live projected lists drop that ID and adjust their totals once, even if
+an ID. Each live projected find holding that ID drops it and adjusts its total once, even if
 an optimistic write already hid the ordinary record or the next refresh fails.
 A get or a projection without enough IDs must recheck before showing the response.
+An accumulated pagination result has a separate lifetime. Its total comes from
+the first page, and a cursor rebuild retains the previous prefix on failure.
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts
@@ -646,7 +648,9 @@ and cannot seed another query or establish freshness. A complete server row
 supersedes it. A later verified deletion clears it. A failed background read
 surfaces the error and leaves those facts intact. For example, if a rename fails
 while verification is offline, the list and detail view both show the accepted
-name again.
+name again. A list read that started before the create succeeded cannot erase
+that input with an older omission. Replay uses the current projection, so a
+patch whose base was deleted cannot bring back the old row.
 
 A row's pending writes can change the visible value of a fetch or realtime event. The event
 keeps its source, and the journal records the server change once. Confirmed writes publish each

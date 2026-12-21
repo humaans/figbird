@@ -1,6 +1,7 @@
 import { servedLimit } from '../adapters/queryPage.js'
 import { maintainWindow, type WindowDecision } from './windowDecision.js'
 import { commitQuery } from './queryRows.js'
+import { replicaOf } from './entityReplica.js'
 /** Apply entity changes and window decisions to queries before publishing effects. */
 
 import { queryPolicy } from './queryMaintenance.js'
@@ -147,14 +148,10 @@ function rememberHidden<TMeta>(
   hidden.positions.set(key, gap ? { index, gap: query.rows.data[index] } : { index })
 }
 
-function hiddenPosition<TMeta>(
-  query: Query<unknown, TMeta>,
-  event: ProcessedCacheEvent,
-  key = event.itemId,
-) {
+function hiddenPositions<TMeta>(query: Query<unknown, TMeta>, event: ProcessedCacheEvent) {
   if (event.mode !== 'optimistic') return undefined
   const hidden = event.hiddenMembers?.get(query.maintenance)
-  return hidden?.sentAt === query.membershipSentAt ? hidden?.positions.get(key) : undefined
+  return hidden?.sentAt === query.membershipSentAt ? hidden?.positions : undefined
 }
 
 interface QueryEventContext<TMeta> {
@@ -317,7 +314,7 @@ function decideQueryChange<TMeta>(
       return hasItem ? { type: 'replace' } : { type: 'ignore' }
     if (!hasItem && query.maintenance.matches(previousItem) !== false) return { type: 'ignore' }
   }
-  const position = !hasItem ? hiddenPosition(query, event) : undefined
+  const position = !hasItem ? hiddenPositions(query, event)?.get(event.itemId) : undefined
   const unprovenJoin = () =>
     position === undefined &&
     event.mode === 'optimistic' &&
@@ -485,7 +482,11 @@ function applyMergeEventToQuery<TMeta>(
       touch(queryId)
       // Independent edits may have shifted the remembered index. Restore
       // immediately, then ask the server to establish the unsorted order.
-      if (metaOp === 'added' && !query.maintenance.compare && hiddenPosition(query, event))
+      if (
+        metaOp === 'added' &&
+        !query.maintenance.compare &&
+        hiddenPositions(query, event)?.has(event.itemId)
+      )
         return 'reconcile'
       return 'applied'
     }
@@ -558,15 +559,32 @@ export function applyRelatedChange<TMeta>(
   })
   const returning: { index: number; item: unknown }[] = []
   let changed = data.length !== query.rows.data.length
+  const hidden = hiddenPositions(query, event)
+  // An acknowledged draft is private to existing readers. Only the list
+  // that actually hid it may restore it, using the current projection.
+  if (hidden) {
+    const replica = replicaOf(service)
+    for (const [key, { index }] of hidden) {
+      if (service.itemQueryIndex.get(key)?.has(queryId)) continue
+      const item = replica.getProjected(key)
+      if (item === undefined || !crossesFilter(item, false)) continue
+      returning.push({ index, item })
+      meta = itemAdded(meta)
+      changed = true
+    }
+  }
   for (const [key, item] of service.entities) {
-    if (service.itemQueryIndex.get(key)?.has(queryId) || !crossesFilter(item, false)) continue
-    const position = hiddenPosition(query, event, key)
-    if (position === undefined && confirmed && matches(item, confirmed) === true) {
+    if (
+      hidden?.has(key) ||
+      service.itemQueryIndex.get(key)?.has(queryId) ||
+      !crossesFilter(item, false)
+    )
+      continue
+    if (confirmed && matches(item, confirmed) === true) {
       undecided = true
       continue
     }
-    if (position) returning.push({ index: position.index, item })
-    else data.push(item)
+    data.push(item)
     meta = itemAdded(meta)
     changed = true
   }

@@ -1102,12 +1102,12 @@ export class QueryStore<
       replayFetchedQueryFromEvents(
         this.#eventContext(service, touch),
         queryId,
-        // A pending write was projected before this response rebased it: place its
-        // row by the value it has now, on top of what the server just said.
-        plan.replayEvents.map(event => {
+        // Replay the projection after the response rebased it. A verified
+        // deletion can leave a pending patch with no row to project.
+        plan.replayEvents.flatMap((event): ProcessedCacheEvent | [] => {
           if (event.mode !== 'optimistic' || event.type === 'removed') return event
-          const item = service.entities.get(event.itemId)
-          return item === undefined ? event : { ...event, item }
+          const item = replicaOf(service).getProjected(event.itemId)
+          return item === undefined ? [] : { ...event, item }
         }),
       )
     }

@@ -356,6 +356,9 @@ export function buildFetchCommit<TMeta>({
       const accepted = replica.accepted(key)
       if (!accepted) continue
       if (sentAt !== undefined && accepted.at > sentAt) {
+        // A partial create has no complete server event to replay. Committing
+        // the older list would erase the rollback point from this reader.
+        if (accepted.kind === 'acknowledged') return null
         needsRefresh = true
         continue
       }

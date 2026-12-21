@@ -8,7 +8,7 @@
 - Custom predicates wait for a complete row during optimistic writes. Pass `optimisticItem` to supply one immediately.
 - Writes with a nonempty `params.query` now refresh affected reads so partial replies cannot replace complete rows.
 - A failed edit after a successful create restores the created row even if the refresh fails.
-- Live projected lists drop confirmed deletions and update totals even when a refresh fails.
+- A projected find drops confirmed deletions and updates its total even when a refresh fails.
 - Server-only reads and `$select` keep their last server answer during optimistic edits.
 - Live `network-only` lists now respond to realtime events.
 

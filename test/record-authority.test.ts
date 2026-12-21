@@ -183,3 +183,91 @@ for (const verified of [false, true])
       t.not(detail.getSnapshot().error?.name, 'ItemRemovedError')
     }
   })
+
+for (const shape of ['single', 'batch', 'confirmed row'] as const)
+  for (const source of ['realtime', 'verified absence'] as const)
+    test(`${shape}: ${source} during an edit cannot replay the edit over a deletion`, async t => {
+      const confirmed = shape === 'confirmed row'
+      const { figbird, people } = app(confirmed ? { 1: ada } : {})
+      t.teardown(() => figbird.dispose())
+      const list = figbird.query(figbird.q.people.all())
+      t.teardown(list.subscribe(() => {}))
+      await list.suspensePromise()
+      const find = people.find.bind(people)
+      const draft = { id: 1, name: 'Ada' }
+      const edit = deferred<Person>()
+      Object.assign(people, {
+        create: async () => (shape === 'batch' ? [draft] : draft),
+        get: offline,
+        find: offline,
+        patch: () => edit.promise,
+      })
+      const opts = { params: { query: { $select: ['id', 'name'] } } }
+      const create = confirmed
+        ? undefined
+        : shape === 'batch'
+          ? figbird.m.people.create([draft], opts)
+          : figbird.m.people.create(draft, opts)
+      const detail = figbird.query(figbird.q.people.get(1))
+      t.teardown(detail.subscribe(() => {}))
+      await create
+      await flushTasks()
+      const rename = figbird.m.people.patch(1, { name: 'rejected' })
+      await flushTasks()
+      t.is(detail.getSnapshot().data?.name, 'rejected')
+      delete people.data[1]
+      if (source === 'verified absence') {
+        people.find = find
+        list.refetch()
+      } else people.emit('removed', { id: 1 })
+      await flushTasks()
+      const during = list.getSnapshot().data
+      Object.assign(people, { find: offline })
+      edit.reject(new Error('rejected'))
+      await t.throwsAsync(rename, { message: 'rejected' })
+      await flushTasks()
+      t.is(detail.getSnapshot().error?.name, 'ItemRemovedError')
+      t.deepEqual(list.getSnapshot().data, [])
+      t.is(list.rootMetadata().total, 0)
+      t.deepEqual(during, [])
+    })
+
+for (const batch of [false, true])
+  test(`a read sent before a partial create settles cannot drop it (batch=${batch})`, async t => {
+    const { figbird, people } = app()
+    t.teardown(() => figbird.dispose())
+    const list = figbird.query(figbird.q.people.all())
+    t.teardown(list.subscribe(() => {}))
+    await list.suspensePromise()
+    const draft = { id: 1, name: 'Ada' }
+    const gate = deferred<void>()
+    const read = deferred<void>()
+    Object.assign(people, {
+      create: async () => {
+        await gate.promise
+        return batch ? [draft] : draft
+      },
+    })
+    const opts = { params: { query: { $select: ['id', 'name'] } } }
+    const create = batch
+      ? figbird.m.people.create([draft], opts)
+      : figbird.m.people.create(draft, opts)
+    await flushTasks()
+    t.deepEqual(list.getSnapshot().data, [draft])
+    let reads = 0
+    people.find = async () => {
+      if (++reads > 1) return offline()
+      await read.promise
+      return { data: [], total: 0, skip: 0, limit: 10 }
+    }
+    list.refetch()
+    await flushTasks()
+    t.is(reads, 1)
+    gate.resolve()
+    await create
+    read.resolve()
+    await flushTasks()
+    t.deepEqual(list.getSnapshot().data, [draft])
+    t.is(list.rootMetadata().total, 1)
+    t.is(list.getSnapshot().error?.message, 'offline')
+  })
