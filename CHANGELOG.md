@@ -1,5 +1,9 @@
 # Figbird Changelog
 
+## 0.26.2
+
+- TypeScript now preserves the query kind after `.snapshot()`, including single-record reads and pagination controls.
+
 ## 0.26.1
 
 - Filtered counts and page totals now refresh when a removal event omits filter fields.

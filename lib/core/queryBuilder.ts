@@ -312,9 +312,7 @@ export class QueryBuilder<
    * Use `staleTime: Infinity` to skip age-based refreshes. Historical reads
    * require a backend that can return a specific version.
    */
-  snapshot(
-    this: QueryBuilder<S, TService, TItem, TRelated, TCardinality, 'find'>,
-  ): QueryBuilder<S, TService, TItem, TRelated, TCardinality, 'find'> {
+  snapshot(): QueryBuilder<S, TService, TItem, TRelated, TCardinality, TKind> {
     return new QueryBuilder(this[queryBuilderSchema], this.#state.service, {
       ...this.#state,
       snapshot: true,
@@ -328,8 +326,8 @@ export class QueryBuilder<
    * removal reports `ItemRemovedError`. Narrow the nullable result before use.
    * For an optional match use `.where(...).limit(1)`.
    *
-   * Start from the service builder, then add `.where()`, `.related()` or
-   * `.server()` as needed. Filters travel as `params.query` to the get endpoint.
+   * Start with `.get(id)`, then add `.where()`, `.related()`, `.server()` or
+   * `.snapshot()` as needed. Filters travel as `params.query` to the get endpoint.
    */
   get(
     this: QueryBuilder<S, TService, TItem, TRelated, TCardinality, 'find'>,
