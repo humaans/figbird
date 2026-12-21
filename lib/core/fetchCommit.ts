@@ -9,7 +9,6 @@ import {
   queryOfParams,
   type EntityKey,
   isFetchedValue,
-  isPlainGet,
   type ItemId,
   type ProcessedCacheEvent,
   type ProcessedProjectionEvent,
@@ -230,8 +229,10 @@ export function buildFetchCommit<TMeta>({
       ? events.filter(event => event.mode !== 'server' || event.source !== 'realtime')
       : events
 
+  // Request-specific rows can show pending edits, never a whole replica row.
   const latestEventById = new Map<EntityKey, ProcessedCacheEvent>()
-  for (const event of applicable) latestEventById.set(event.itemId, event)
+  for (const event of mode === 'projection' ? overlayReplayEvents : applicable)
+    latestEventById.set(event.itemId, event)
   // Only a server change protects a row from replacement. Pending writes
   // still need the fetched value as the base for a possible rollback.
   const protectedIds = new Set<EntityKey>()
@@ -283,7 +284,8 @@ export function buildFetchCommit<TMeta>({
       if (id === undefined) continue
       const key = entityKey(id)
       const change = latestEventById.get(key)
-      if (mode === 'projection' && change) rows[index] = overlayProjectionItem(item, change)
+      if (mode === 'projection' && change?.mode === 'optimistic')
+        rows[index] = overlayProjectionItem(item, change)
 
       const confirmed = replica.getSynced(key)
       if (
@@ -316,8 +318,6 @@ export function buildFetchCommit<TMeta>({
         if (!isItemStale(confirmed, item)) needsRefresh = true
         continue
       }
-      // Request-specific fields (such as includes) cannot replace the plain entity.
-      if (query.desc.method === 'get' && !isPlainGet(query.desc.params)) continue
       if (query.maintenance.isProjection || protectedIds.has(key)) continue
 
       // Even before dispatch we may have held a newer revision. Replacing

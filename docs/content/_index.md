@@ -652,10 +652,16 @@ const prepared = figbird.prepare(allUsers) // at app startup
 | `useQuery(q.users)` | Requests its own list, subject to the server's default page size |
 | `useQuery(q.users.where({ active: true }))` | Requests its own membership, even if all active users are cached |
 
-A plain `.get(id)` or an exhaustive lookup by a fixed set of ids can start from cached full rows.
-A `$select` result keeps its own fields and cannot supply a full row. A `.server()`
-or `.snapshot()` read also keeps its own result. If two versions of a record must
-coexist, give them distinct identities or request a versioned result from the server.
+A plain `.get(id)` or an exhaustive lookup by a fixed set of ids can start from cached
+full rows. Ordinary filters, local predicates and pagination still return full rows.
+If a custom operator changes the meaning of the id filter, Figbird asks the server
+for the matching rows.
+
+Parameterised gets, `$select`, `.server()` and finds with server-only keys keep
+their fields private to the query. For example, a list with `include: ['reports']`
+declared as a server input cannot overwrite or preload a plain get. This also
+applies when a server filter only changes which rows match. A `.snapshot()` read
+keeps its result fixed until you refresh it.
 
 ### What changes after an event?
 

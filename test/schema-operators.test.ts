@@ -72,6 +72,82 @@ test('a declared server operator protects empty lists, pages and counts from the
   )
 })
 
+test('server-only find results cannot overwrite an ordinary get', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  people.data[1] = person
+  const plain = figbird.query(figbird.q.people.get(1))
+  t.teardown(plain.subscribe(() => {}))
+  await plain.suspensePromise()
+  const computed = { ...person, name: 'computed Ada', reports: 2 }
+  people.data[1] = computed
+  const list = figbird.query(figbird.q.people.where({ include: ['reports'] }))
+  t.teardown(list.subscribe(() => {}))
+  await list.suspensePromise()
+  t.deepEqual(list.getSnapshot().data, [computed])
+  t.deepEqual(plain.getSnapshot().data, person)
+})
+
+test('a server-computed .all() cannot remove ordinary rows or fill holes from a plain lookup', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  people.data[1] = person
+  const plain = figbird.query(figbird.q.people.get(1))
+  t.teardown(plain.subscribe(() => {}))
+  await plain.suspensePromise()
+  const list = figbird.query(figbird.q.people.server().all())
+  t.teardown(list.subscribe(() => {}))
+  await list.suspensePromise()
+  t.deepEqual(list.getSnapshot().data, [person])
+  delete people.data[1]
+  await list.refetch()
+  await flushTasks()
+  t.deepEqual(list.getSnapshot().data, [])
+  t.deepEqual(plain.getSnapshot().data, person)
+  t.is(people.counts.find, 2)
+})
+
+test('a network-only find still refetches a declared server key on events', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.queryDesc(
+    { serviceName: 'api/people', method: 'find', params: { query: { status: 'all' } } },
+    { fetchPolicy: 'network-only' },
+  )
+  t.teardown(ref.subscribe(() => {}))
+  await flushTasks()
+  t.is(figbird.inspect()[0]?.realtimeStrategy, 'refetch')
+  t.deepEqual(ref.getSnapshot()?.data, [])
+  people.data[1] = person
+  people.emit('created', person)
+  await flushTasks()
+  t.is(people.counts.find, 2)
+  t.deepEqual(ref.getSnapshot()?.data, [person])
+})
+
+test('a custom id predicate can match more than the cached id', async t => {
+  const child = { ...person, id: 2, parentId: 1 }
+  const { figbird, feathers } = createTestApp(
+    createSchema({
+      services: {
+        people: service<{ item: Person & { parentId?: number } }>().operators({
+          id: id => row => row.id === id || row.parentId === id,
+        }),
+      },
+    }),
+    { people: { data: { 1: person, 2: child } } },
+  )
+  t.teardown(() => figbird.dispose())
+  const plain = figbird.query(figbird.q.people.get(1))
+  t.teardown(plain.subscribe(() => {}))
+  await plain.suspensePromise()
+  const list = figbird.query(figbird.q.people.where({ id: 1 }).all())
+  t.teardown(list.subscribe(() => {}, { staleTime: Infinity }))
+  await flushTasks()
+  t.is(feathers.service('people').counts.find, 1)
+  t.deepEqual(list.getSnapshot().data, [person, child])
+})
+
 test('offset pagination describes the same server policy that its pages use', async t => {
   const { figbird, people } = fixture()
   t.teardown(() => figbird.dispose())

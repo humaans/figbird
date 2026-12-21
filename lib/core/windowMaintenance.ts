@@ -50,6 +50,7 @@ export function isCompleteSetQuery<TMeta>(query: Query<unknown, TMeta, unknown>)
   const q = queryOfParams(query.desc.params)
   return (
     query.desc.method === 'find' &&
+    !query.maintenance.isProjection &&
     !query.desc.page &&
     'allPages' in query.config &&
     query.config.allPages === true &&

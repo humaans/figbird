@@ -931,7 +931,13 @@ export class QueryStore<
     service: serviceName => this.#state.get(serviceName),
     hasOptimisticCreate: (serviceName, id) =>
       this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
-    isIdField: (serviceName, field) => this.#adapter.isIdField?.(serviceName, field) ?? false,
+    isIdField: (serviceName, field) => {
+      if (!this.#adapter.isIdField?.(serviceName, field)) return false
+      // A custom predicate can match rows outside the requested set of ids.
+      const operators = this.#operators.get(serviceName)
+      if (operators && (operators === 'server' || Object.hasOwn(operators, field))) return false
+      return !locallySupportedOperators(this.#adapter, serviceName).has(field)
+    },
     now: () => this.#clock.now(),
     findMeta: window => this.#adapter.findMeta(window),
   }

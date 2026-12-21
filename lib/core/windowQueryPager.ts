@@ -482,7 +482,6 @@ export class CursorWindowPager implements WindowPager {
         realtime: start === 0 && !ast.snapshot ? 'refetch' : 'disabled',
         fetchPolicy: 'swr',
         gcOnUnsubscribe: true,
-        server: true,
         // A follow-up page is a query of the chain generation that produced its cursor.
         ...(start === 0
           ? {}

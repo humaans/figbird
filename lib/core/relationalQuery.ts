@@ -17,12 +17,7 @@ import {
 import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMaintenance.js'
 import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
-import {
-  explainQueryNode,
-  planRootPagination,
-  rootAllPages,
-  rootServerReasons,
-} from './queryClassification.js'
+import { explainQueryNode, rootAllPages, rootServerReasons } from './queryClassification.js'
 import type { QueryRef } from './queryRef.js'
 import { queryIdentityKey, type QueryLifecycleConfig } from './queryIdentity.js'
 import type {
@@ -674,8 +669,7 @@ export class RelationalQueryRef<
           'server-authoritative'
       const { pageSize, includeTotal } = this.#ast
       const pageSource = this.#host.adapter.pageSource?.(serviceName)
-      const paginationPlan = planRootPagination(pageSource !== undefined, rootReasons)
-      const sequential = paginationPlan.kind === 'sequential'
+      const sequential = pageSource !== undefined
       const cursorRealtime =
         sequential &&
         pageSource?.cursorStability === 'ordering' &&
@@ -746,7 +740,7 @@ export class RelationalQueryRef<
                     : 'disabled'
                 : this.#realtimeMode,
               fetchPolicy: 'swr',
-              ...(paginationPlan.server ? { server: true } : {}),
+              ...(rootReasons.length > 0 ? { server: true } : {}),
               ...matcherConfig,
               // A follow-up cursor page belongs to the page-zero response its cursor
               // descends from: another response starts another chain of queries.

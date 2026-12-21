@@ -1,4 +1,4 @@
-import type { ServicePolicy } from './queryOperators.js'
+import type { ServiceOperators, ServicePolicy } from './queryOperators.js'
 import { isPlainRecord, sameValue } from './valueEquality.js'
 
 /**
@@ -30,16 +30,17 @@ export function cursorQueryCanKeepPrefix(
   operators?: ServicePolicy,
   localOperators?: ReadonlySet<string>,
 ): boolean {
-  const paths = collectCursorQueryInputPaths(query)
-  if (!paths || operators === 'server') return false
-  // A custom predicate can depend on fields other than the named key.
-  for (const key of paths) {
-    if (localOperators?.has(key) || (operators && Object.hasOwn(operators, key))) return false
-  }
-  return true
+  return (
+    operators !== 'server' &&
+    collectCursorQueryInputPaths(query, operators, localOperators) !== null
+  )
 }
 
-function collectCursorQueryInputPaths(query: unknown): Set<string> | null {
+function collectCursorQueryInputPaths(
+  query: unknown,
+  operators?: ServiceOperators,
+  localOperators?: ReadonlySet<string>,
+): Set<string> | null {
   if (!isPlainRecord(query)) return null
   const paths = new Set<string>()
   let hasExplicitSort = false
@@ -61,6 +62,9 @@ function collectCursorQueryInputPaths(query: unknown): Set<string> | null {
         // which this traversal intentionally treats as opaque.
         return false
       } else {
+        // A custom predicate may read other fields. Sorting by its name still
+        // uses the ordinary row field checked above.
+        if (localOperators?.has(key) || (operators && Object.hasOwn(operators, key))) return false
         paths.add(key)
       }
     }

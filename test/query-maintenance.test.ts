@@ -52,6 +52,10 @@ test('compiled policies agree across all 1,024 combinations', t => {
               const { classification, isProjection } = maintenance
               const getParams = method === 'get' && Object.keys(query).length > 0
               if (getParams) t.is(classification, 'server-authoritative')
+              t.is(
+                isProjection,
+                server || getParams || '$select' in query || '$unknown' in query || '$or' in query,
+              )
               const serverMaintained =
                 classification === 'server-window' || classification === 'server-authoritative'
               const fetchOwned =
@@ -97,8 +101,7 @@ test('compiled policies agree across all 1,024 combinations', t => {
                       : [],
                   responseMode,
                   rowSource: ownsValues ? 'values' : 'entities',
-                  mergeEvents:
-                    realtime === 'merge' && !(method === 'find' && fetchPolicy === 'network-only'),
+                  mergeEvents: realtime === 'merge',
                   replayVisibleEvents:
                     realtime === 'refetch' || fetchPolicy === 'network-only' || serverMaintained,
                   refetchEvents: realtime === 'refetch',

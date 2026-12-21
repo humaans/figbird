@@ -4,6 +4,8 @@
 
 - Gets with request parameters now fetch their own result and refetch on changes to that ID. You can remove `.server()` from these reads.
 - Declare local predicates and server-only find parameters once per service with `.operators()`, or use `service().server()` for all its reads.
+- Server-only reads keep computed fields separate from ordinary cached records.
+- Live `network-only` lists now respond to realtime events.
 
 ## 0.26.2
 

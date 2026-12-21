@@ -521,6 +521,30 @@ it('cursor paginate: without a cursor stability contract, visible updates rebuil
   unmount()
 })
 
+test('a custom operator used only as a sort field preserves cursor reuse', async t => {
+  const initial = { id: 1, rank: 1, title: 'First' }
+  const app = createCursorApp([initial], 3, {
+    schema: createSchema({
+      services: {
+        items: service<ItemService>().operators({
+          rank: limit => row => row.rank >= Number(limit),
+        }),
+      },
+    }),
+  })
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.query(app.figbird.q.items.orderBy('rank').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  const renamed = { ...initial, title: 'Renamed' }
+  app.replaceRows([renamed])
+  app.emit('patched', renamed)
+  await new Promise(resolve => setImmediate(resolve))
+  t.deepEqual(ref.getSnapshot().data, [renamed])
+  t.is(app.calls.length, 1)
+  t.is(app.figbird.inspectRelational()[0]?.pagination?.realtime, 'merge-or-reconcile')
+})
+
 test('a declared server key prevents cursor reuse even if a field of the same name is unchanged', async t => {
   const initial = { id: 1, rank: 1, virtualStatus: 'visible' }
   const app = createCursorApp([initial], 3, {

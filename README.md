@@ -119,6 +119,10 @@ const issues = service<{ item: Issue }>().operators({
 Use `service<ReportService>().server()` when every read depends on server logic.
 The same rules apply when a service appears in a relation.
 
+Ordinary rows are shared by ID. A parameterised get, a `$select` projection, or
+a query with server-only inputs keeps its response to itself. For example, a
+list with computed fields cannot overwrite the user shown by `q.users.get(id)`.
+
 ## Features
 
 - **Relational queries** — declare relations once, `.related()` assembles live entity graphs

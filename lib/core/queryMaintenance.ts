@@ -25,6 +25,7 @@ export interface QueryMaintenance {
   compare: ((a: unknown, b: unknown) => number) | undefined
   limit: number | undefined
   skip: number
+  /** The server may return request-specific fields. Never publish these rows as entities. */
   isProjection: boolean
 }
 
@@ -97,17 +98,15 @@ export function compileQueryMaintenance({
   const query = queryOfParams(desc.params)
   const explanation = explainQueryNode(query, {
     server: config.server,
+    nativePage: desc.method === 'find' && desc.page !== undefined,
     getParams: desc.method === 'get' && !isPlainGet(desc.params),
     operators,
     allPages: desc.method === 'get' || ('allPages' in config && config.allPages === true),
     localOperators,
     snapshot: config.realtime === 'disabled',
   })
-  const classification =
-    desc.method === 'get' && explanation.class !== 'server-authoritative'
-      ? 'get'
-      : explanation.class
-  const isProjection = explanation.reasons.some(reason => reason.code === 'select-projection')
+  const { isProjection } = explanation
+  const classification = desc.method === 'get' && !isProjection ? 'get' : explanation.class
   const responseMode: FetchResponseMode =
     config.realtime === 'disabled'
       ? 'snapshot'
@@ -156,9 +155,7 @@ export function compileQueryMaintenance({
     responseMode,
     rowSource:
       responseMode !== 'entity' || config.fetchPolicy === 'network-only' ? 'values' : 'entities',
-    mergeEvents:
-      config.realtime === 'merge' &&
-      !(desc.method === 'find' && config.fetchPolicy === 'network-only'),
+    mergeEvents: config.realtime === 'merge',
     replayVisibleEvents:
       config.realtime === 'refetch' ||
       config.fetchPolicy === 'network-only' ||

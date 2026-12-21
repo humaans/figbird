@@ -77,6 +77,8 @@ export interface ClassifyOptions {
 
 /** Explain-only affordances layered on top of classification. */
 export interface ExplainNodeOptions extends ClassifyOptions {
+  /** The adapter owns cursor membership and ordering, independently of the row shape. */
+  nativePage?: boolean
   /** Override the default `.server()` reason when another plan owns server authority. */
   serverReasons?: readonly ClassificationReason[] | undefined
   /** `.snapshot()` — appends the snapshot reason (class is unaffected; realtime is manual). */
@@ -102,8 +104,9 @@ export function explainQueryNode(
     localOperators,
     snapshot,
     paginatedRoot,
+    nativePage,
   }: ExplainNodeOptions = {},
-): { class: QueryNodeClass; reasons: ClassificationReason[] } {
+): { class: QueryNodeClass; reasons: ClassificationReason[]; isProjection: boolean } {
   const authoritative: ClassificationReason[] = []
   if (server) {
     authoritative.push(
@@ -151,28 +154,27 @@ export function explainQueryNode(
     }
   })
 
-  let result: { class: QueryNodeClass; reasons: ClassificationReason[] }
-  if (authoritative.length > 0) {
-    result = { class: 'server-authoritative', reasons: [...authoritative, ...window] }
-  } else if (window.length > 0) {
-    result = { class: 'server-window', reasons: window }
-  } else {
-    result = { class: 'local-exact', reasons: [] }
+  // Server-only inputs may change the fields of a row. Pagination alone cannot.
+  const isProjection = authoritative.length > 0
+  if (nativePage)
+    authoritative.unshift({
+      code: 'native-pagination',
+      detail: 'adapter-native sequential pagination',
+    })
+  const reasons = [...authoritative, ...window]
+  if (snapshot) reasons.push({ code: 'snapshot', detail: '.snapshot()' })
+  if (authoritative.length) return { class: 'server-authoritative', reasons, isProjection }
+  if (paginatedRoot && !window.length) {
+    reasons.push({
+      code: 'window-filter',
+      detail: 'paginate() — each page is a $limit/$skip window',
+    })
   }
-
-  if (snapshot) {
-    result.reasons = [...result.reasons, { code: 'snapshot', detail: '.snapshot()' }]
+  return {
+    class: paginatedRoot || window.length ? 'server-window' : 'local-exact',
+    reasons,
+    isProjection,
   }
-  if (paginatedRoot && result.class === 'local-exact') {
-    result = {
-      class: 'server-window',
-      reasons: [
-        ...result.reasons,
-        { code: 'window-filter', detail: 'paginate() — each page is a $limit/$skip window' },
-      ],
-    }
-  }
-  return result
 }
 
 /**
@@ -235,34 +237,6 @@ export function rootServerReasons(
     ...(explicitServer ? [{ code: 'server-flag' as const, detail: '.server()' }] : []),
     ...relationalFilterReasons,
   ]
-}
-
-/** One plan shared by paginated-root execution and static explanation. */
-export interface RootPaginationPlan {
-  kind: 'offset' | 'sequential'
-  /** Sequential continuations and server-authoritative roots are server-authoritative. */
-  server: boolean
-  /** Structured reasons used by `figbird.explain()`. */
-  serverReasons: ClassificationReason[]
-}
-
-export function planRootPagination(
-  nativeSequential: boolean,
-  rootReasons: readonly ClassificationReason[],
-): RootPaginationPlan {
-  const serverReasons: ClassificationReason[] = []
-  if (nativeSequential) {
-    serverReasons.push({
-      code: 'native-pagination',
-      detail: 'adapter-native sequential pagination',
-    })
-  }
-  serverReasons.push(...rootReasons)
-  return {
-    kind: nativeSequential ? 'sequential' : 'offset',
-    server: serverReasons.length > 0,
-    serverReasons,
-  }
 }
 
 /** allPages for a root node: `.all()` drains every page; everything else is one page. */

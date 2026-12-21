@@ -1,6 +1,8 @@
 import test from 'ava'
 import { FeathersAdapter, Figbird, createSchema, service } from '../lib'
 import { mockFeathers, waitFor, type TestItem } from './helpers'
+import { deferred } from './mutation-test-helpers'
+import { flushTasks } from './clock.js'
 
 interface Person extends TestItem {
   id: number
@@ -158,6 +160,36 @@ test('a parameterised response cannot replace the ordinary row for that id', asy
   await detail.suspensePromise()
   t.deepEqual(detail.getSnapshot().data, { ...person, reports: 2 })
   t.deepEqual(plain.getSnapshot().data, person)
+})
+
+test('a pending patch overlays only edited fields on a parameterised get', async t => {
+  const { figbird, people } = createApp()
+  t.teardown(() => figbird.dispose())
+  const plain = figbird.query(figbird.q.people.get(1))
+  t.teardown(plain.subscribe(() => {}))
+  await plain.suspensePromise()
+  const gate = deferred<Person>()
+  people.patch = () => gate.promise
+  const write = figbird.m.people.patch(1, { name: 'Grace' })
+  await flushTasks()
+  const get = people.get.bind(people)
+  people.get = async (id, params) => ({ ...(await get(id, params)), status: 'computed' })
+  const detail = figbird.query(figbird.q.people.get(1).where(serverParams))
+  t.teardown(detail.subscribe(() => {}))
+  await detail.suspensePromise()
+  const during = detail.getSnapshot().data
+  people.data[1] = { ...person, name: 'Grace H.' }
+  gate.resolve({ ...person, name: 'Grace H.' })
+  await write
+  await flushTasks()
+  t.deepEqual(during, { ...person, name: 'Grace', status: 'computed', reports: 2 })
+  t.deepEqual(detail.getSnapshot().data, {
+    ...person,
+    name: 'Grace H.',
+    status: 'computed',
+    reports: 2,
+  })
+  t.deepEqual(plain.getSnapshot().data, { ...person, name: 'Grace H.' })
 })
 
 test('descriptor gets treat query parameters as server inputs even when a field matches', async t => {

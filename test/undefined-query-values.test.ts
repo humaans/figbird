@@ -293,11 +293,17 @@ test('a condition left empty has no agreed wire form, so the server decides', t 
   const reasons = [{ code: 'empty-condition', detail: 'rank' }]
   t.deepEqual(explainQueryNode({ rank: { $gt: undefined } }), {
     class: 'server-authoritative',
+    isProjection: true,
     reasons,
   })
-  t.deepEqual(explainQueryNode({ rank: {} }), { class: 'server-authoritative', reasons })
+  t.deepEqual(explainQueryNode({ rank: {} }), {
+    class: 'server-authoritative',
+    isProjection: true,
+    reasons,
+  })
   t.deepEqual(explainQueryNode({ $or: [{ tag: undefined }, { rank: 1 }] }), {
     class: 'server-authoritative',
+    isProjection: true,
     reasons: [{ code: 'empty-condition', detail: '$or' }],
   })
   // The root itself may be empty: that is simply an unfiltered query.
@@ -322,6 +328,7 @@ test('a query with an emptied condition refetches on events instead of matching'
 test('classification handles nested empty $or/$and and does not flag $in array objects', t => {
   t.deepEqual(explainQueryNode({ $or: [{ $and: [] }, { rank: 1 }] }), {
     class: 'server-authoritative',
+    isProjection: true,
     reasons: [{ code: 'empty-condition', detail: '$or' }],
   })
   t.is(classOf({ meta: { $in: [{}] } }), 'local-exact')

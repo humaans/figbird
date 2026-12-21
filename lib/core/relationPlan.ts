@@ -1,7 +1,6 @@
 import type { QueryAST } from './queryBuilder.js'
 import {
   explainQueryNode,
-  planRootPagination,
   rootAllPages,
   rootServerReasons,
   type ClassificationReason,
@@ -218,20 +217,17 @@ export function explainQuery(
     Boolean(ast.server),
     relationalFilterServerReasons(schema, ast),
   )
-  const pagination =
-    ast.kind === 'paginate'
-      ? planRootPagination(hasNativePagination(ast.service), rootReasons)
-      : null
-  const serverReasons = pagination?.serverReasons ?? rootReasons
+  const nativePage = ast.kind === 'paginate' && hasNativePagination(ast.service)
   const root = explainQueryNode(ast.query, {
-    server: serverReasons.length > 0,
+    server: rootReasons.length > 0,
     getParams: ast.kind === 'get' && !isPlainGet({ query: ast.query }),
     operators: schema.services[ast.service]?.queryOperators,
-    serverReasons,
+    serverReasons: rootReasons,
     allPages: ast.kind === 'get' || rootAllPages(ast.kind),
     localOperators: localOperatorsFor(ast.service),
     snapshot,
-    paginatedRoot: pagination?.kind === 'offset',
+    nativePage,
+    paginatedRoot: ast.kind === 'paginate' && !nativePage,
   })
   const nodes: ExplainNode[] = [
     {

@@ -83,10 +83,15 @@ Rules that repeatedly decided API questions; new surface should be tested agains
   and server-computed results keep their own values. Relations assemble their rows from
   the corresponding query results.
 
-Every query owns its own server answer. A response updates the values of rows other queries
-already show, but it never adds a row to another query's list, and no list answers another
-query: a find that narrows a loaded list, or asks for a page of it, is its own query and fetches
-from the server.
+Every query owns its own server answer. An ordinary response updates shared rows
+that other queries already show. It never adds a row to another query's list.
+A find that narrows a loaded list or asks for a page of it fetches its own answer.
+
+Only publish a row by ID when the request is known to return the ordinary record.
+Pagination and local predicates constrain membership or ordering. Server-only inputs
+can also change the returned fields, so Figbird treats these reads as projections.
+They cannot confirm or delete shared rows. A pending edit can overlay changed fields
+already present in the response while the query waits for its next server answer.
 
 A query result may still start from the entity cache when it names its rows by id. A plain get whose
 row some query already loaded can do this, including a row the client just created
