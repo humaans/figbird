@@ -28,9 +28,9 @@ interface PendingWrite {
  * Dual-layer entity store for one service.
  *
  * Invariants:
- * - `#synced` is written ONLY by confirmed server data
- *   (realtime events, fetch responses, confirmed mutation acks, and unmasked
- *   DevTools local edits). Optimistic mutations never touch `#synced`.
+ * - `#synced` is the base for per-ID writes. A bulk create can supply a
+ *   temporary base for a subsequent edit. It has no confirmation and cannot
+ *   establish freshness until a server answer replaces it.
  * - `#visible` (`service.entities`) always equals
  *   `rebase(#synced, #overlay)`.
  */
@@ -137,6 +137,12 @@ export class EntityReplica {
   /** Write a confirmed server row and refresh the visible view. */
   writeSynced(key: EntityKey, item: unknown): void {
     this.#confirm(key, item)
+    this.#syncVisible(key)
+  }
+
+  /** A batch draft may support a dependent patch but has no server stamp. */
+  stageBatchCreate(key: EntityKey, item: unknown): void {
+    this.#synced.set(key, item)
     this.#syncVisible(key)
   }
 

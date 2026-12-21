@@ -1547,6 +1547,8 @@ export class QueryStore<
           entityKey(query.desc.resourceId) !== event.itemId
         )
           continue
+        if (event.itemId !== undefined)
+          this.#mutationExecutor.rechecking(serviceName, event.itemId, query.queryId)
         this.#planRefresh(requests, query.queryId, event.cause)
       }
     }

@@ -46,6 +46,67 @@ function includes(params: { query?: Record<string, unknown> } | undefined, name:
 
 const serverParams = { status: 'all', include: ['reports'] }
 
+for (const echo of [true, false]) {
+  test(`a rejected duplicate batch create cannot delete a projected row (realtime confirmation ${echo})`, async t => {
+    const { figbird, people } = createApp()
+    t.teardown(() => figbird.dispose())
+    let offline = false
+    const find = people.find.bind(people)
+    people.find = async params => {
+      if (offline) throw new Error('offline')
+      return find(params)
+    }
+    const list = figbird.query(figbird.q.people.where({ $select: ['id', 'name', 'status'] }))
+    t.teardown(list.subscribe(() => {}))
+    await list.suspensePromise()
+    const gate = deferred<Person[]>()
+    Object.assign(people, { create: () => gate.promise })
+    const write = figbird.m.people.create([{ id: 1, name: 'draft' }])
+    await flushTasks()
+    if (echo) {
+      people.emit('created', person)
+      await flushTasks()
+    }
+    offline = true
+    gate.reject(Object.assign(new Error('duplicate'), { code: 409 }))
+    await t.throwsAsync(write, { message: 'duplicate' })
+    await flushTasks()
+    t.deepEqual(list.getSnapshot().data, [person])
+    t.is(list.rootMetadata().total, 1)
+    if (echo) t.deepEqual(figbird.getState().get('people')?.entities.get('1'), person)
+  })
+}
+
+test('a projected patch and its deferred reconciliation share one refresh', async t => {
+  const { figbird, people } = createApp()
+  t.teardown(() => figbird.dispose())
+  const detail = figbird.query(figbird.q.people.get(1))
+  const list = figbird.query(figbird.q.people.server())
+  t.teardown(detail.subscribe(() => {}))
+  t.teardown(list.subscribe(() => {}))
+  await flushTasks()
+  const changed = { ...person, name: 'Grace' }
+  people.patch = async () => {
+    people.data[1] = changed
+    return changed
+  }
+  let finds = 0
+  const find = people.find.bind(people)
+  people.find = async params => {
+    if (++finds > 1) throw new Error('duplicate refresh')
+    return find(params)
+  }
+  await figbird.m.people.patch(
+    1,
+    { name: 'Grace' },
+    { params: { query: { $select: ['id', 'name'] } } },
+  )
+  await flushTasks()
+  t.is(finds, 1)
+  t.deepEqual(list.getSnapshot().data, [changed])
+  t.is(list.getSnapshot().error, null)
+})
+
 test('a failed optimistic patch cannot mask a removal from a server list', async t => {
   const { figbird, people } = createApp()
   t.teardown(() => figbird.dispose())

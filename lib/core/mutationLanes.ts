@@ -89,13 +89,13 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   }
 
   get(serviceName: string, id: ItemId): MutationLane | undefined {
-    return this.#lanes.get(this.#key(serviceName, id))
+    return this.#lanes.get(this.keyFor(serviceName, id))
   }
 
   hasOptimisticCreate(serviceName: string, id: ItemId): boolean {
     return (
       this.#lanes
-        .get(this.#key(serviceName, id))
+        .get(this.keyFor(serviceName, id))
         ?.entries.some(entry => entry.optimistic && entry.desc.method === 'create') ?? false
     )
   }
@@ -106,7 +106,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   }
 
   ensure(serviceName: string, id: ItemId): MutationLane {
-    const key = this.#key(serviceName, id)
+    const key = this.keyFor(serviceName, id)
     let lane = this.#lanes.get(key)
     if (lane) return lane
 
@@ -339,7 +339,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   /** A server change retains its origin even when pending edits mask some of its fields. */
   rebase(event: ProcessedServerEvent, previous: unknown): ProcessedServerEvent | null {
     if (this.#lanes.size === 0) return event
-    const state = this.#lanes.get(this.#key(event.serviceName, event.itemId))
+    const state = this.#lanes.get(this.keyFor(event.serviceName, event.itemId))
     if (!state) return event
     // Patches and updates target an existing row even when it was never cached.
     // During a create, a removal with no confirmed row can echo the prior lifetime.
@@ -382,6 +382,13 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       item: next ?? previous,
       previousItem: previous ?? null,
     }
+  }
+
+  /** A refresh already planned for the last acknowledgement also satisfies
+   * that row's deferred refresh. Later writes still need their own check. */
+  rechecking(serviceName: string, id: ItemId, queryId: string): void {
+    const state = this.#lanes.get(this.keyFor(serviceName, id))
+    if (state && !state.entries.length) state.deferredQueryIds.delete(queryId)
   }
 
   deferQueryIds(laneKey: string, queryIds: Iterable<string>): boolean {
@@ -506,7 +513,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     return state
   }
 
-  #key(serviceName: string, id: ItemId): string {
+  keyFor(serviceName: string, id: ItemId): string {
     return JSON.stringify([serviceName, entityKey(id)])
   }
 }

@@ -174,6 +174,10 @@ export class MutationExecutor {
     return this.#mutationLanes.overlayEvents(serviceName)
   }
 
+  rechecking(serviceName: string, id: ItemId, queryId: string): void {
+    this.#mutationLanes.rechecking(serviceName, id, queryId)
+  }
+
   deferQueryIds(laneKey: string, queryIds: Iterable<string>): boolean {
     return this.#mutationLanes.deferQueryIds(laneKey, queryIds)
   }
@@ -409,11 +413,49 @@ export class MutationExecutor {
     const optimisticItem = optimistic
       ? this.#cache.replica(desc.serviceName).optimisticData(desc).data
       : undefined
+    // A batch has no single lane. Publish its drafts as optimistic events
+    // so rollback can never establish a server deletion in a projection.
+    const project = (type: 'created' | 'removed', cause?: MutationTraceCause) => {
+      if (!Array.isArray(optimisticItem)) return
+      // A rollback can be part of its parent's still-open settlement.
+      if (type === 'created') this.#applyReceivedEvents()
+      const serviceName = desc.serviceName
+      const replica = this.#cache.replica(serviceName)
+      for (const item of optimisticItem) {
+        const id = this.#peekId(item)
+        if (id === undefined) continue
+        const itemId = entityKey(id)
+        const previousItem = replica.getSynced(itemId) ?? null
+        const previousSource = replica.sourceOf(itemId)
+        if (type === 'created') {
+          if (previousItem !== null) continue
+          replica.stageBatchCreate(itemId, item)
+        } else {
+          if (previousItem !== item) continue
+          replica.deleteSynced(itemId)
+        }
+        this.#cache.project(
+          {
+            mode: 'optimistic',
+            serviceName,
+            type,
+            itemId,
+            item,
+            previousItem,
+            previousSource,
+            mutationLaneKey: this.#mutationLanes.keyFor(serviceName, id),
+          },
+          false,
+          cause,
+        )
+      }
+      this.#cache.flush()
+    }
     let rolledBack = false
     const rollback = (cause?: MutationTraceCause) => {
       if (rolledBack) return
       rolledBack = true
-      this.#cache.ingest(desc.serviceName, { type: 'removed', item: optimisticItem }, cause)
+      project('removed', cause)
     }
     return this.#registerUnkeyedMutation({
       tracking: {
@@ -426,12 +468,7 @@ export class MutationExecutor {
       hold: attempt => this.#holdUnkeyed(desc, attempt, optimistic ? rollback : undefined),
       ...(optimistic
         ? {
-            project: (cause?: MutationTraceCause) =>
-              this.#cache.ingest(
-                desc.serviceName,
-                { type: 'created', item: optimisticItem },
-                cause,
-              ),
+            project: (cause?: MutationTraceCause) => project('created', cause),
           }
         : {}),
       run: () => this.#adapter.mutate(desc.serviceName, desc.method, [...args]),
@@ -485,7 +522,22 @@ export class MutationExecutor {
     drafts?: unknown,
   ): void {
     const items = Array.isArray(item) ? item : [item]
-    if (!items.length || items.some(row => needsMutationRead(desc, row, this.#peekId))) {
+    // Only narrow the refresh to returned IDs if they account for the
+    // whole batch. An omitted result can have a server-assigned ID.
+    const batch = desc.method === 'create' && Array.isArray(desc.data) ? desc.data : undefined
+    const ids = items.map(this.#peekId)
+    const known = ids.filter(id => id !== undefined)
+    const returned = new Set(known.map(entityKey))
+    const identified =
+      known.length > 0 &&
+      known.length === items.length &&
+      (!batch ||
+        (batch.length === returned.size &&
+          batch.every(row => {
+            const id = this.#peekId(row)
+            return id === undefined || returned.has(entityKey(id))
+          })))
+    if (!identified || items.some(row => needsMutationRead(desc, row, this.#peekId))) {
       // Batch creates have no per-ID lane to retire the drafts. Drop only
       // those exact objects so a realtime confirmation always wins.
       if (Array.isArray(drafts)) {
@@ -496,13 +548,7 @@ export class MutationExecutor {
             replica.deleteSynced(entityKey(id))
         }
       }
-      const ids = items.map(this.#peekId)
-      const known = ids.filter(id => id !== undefined)
-      this.#cache.invalidate(
-        desc.serviceName,
-        known.length && known.length === ids.length ? known : undefined,
-        cause,
-      )
+      this.#cache.invalidate(desc.serviceName, identified ? known : undefined, cause)
       return
     }
     this.#cache.ingest(desc.serviceName, { type: MUTATION_EVENT_TYPE[desc.method], item }, cause)

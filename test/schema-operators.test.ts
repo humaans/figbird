@@ -167,6 +167,31 @@ for (const batch of [false, true]) {
   })
 }
 
+test('a short batch reply refreshes a detail omitted from the response', async t => {
+  const { figbird, people } = fixture()
+  t.teardown(() => figbird.dispose())
+  const second = { ...person, id: 2, name: 'Ann' }
+  const gate = deferred<void>()
+  Object.assign(people, {
+    create: async () => {
+      await gate.promise
+      people.data[1] = person
+      people.data[2] = second
+      return [{ id: 1 }]
+    },
+  })
+  const write = figbird.m.people.create([{ id: 1 }, { id: 2 }], {
+    params: { query: { $select: ['id'] } },
+  })
+  const detail = figbird.query(figbird.q.people.get(2))
+  t.teardown(detail.subscribe(() => {}))
+  await flushTasks()
+  gate.resolve()
+  await write
+  await flushTasks()
+  t.deepEqual(detail.getSnapshot().data, second)
+})
+
 test('a full fetch equal to a batch draft enables immediate filtering of the next edit', async t => {
   const { figbird, people } = fixture()
   t.teardown(() => figbird.dispose())
