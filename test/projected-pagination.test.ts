@@ -529,3 +529,47 @@ for (const cursor of [false, true])
     t.is(state.total, 3)
     t.is(state.error?.message, 'offline')
   })
+
+test('an older offset page cannot overwrite a newer server total when its retry fails', async t => {
+  const feathers = mockFeathers({ items: { data: {} } })
+  const items = feathers.service('items')
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+    eventBatchInterval: 0,
+    reconcileCooldown: 0,
+    retry: false,
+  })
+  t.teardown(() => figbird.dispose())
+  const gate = deferred<void>()
+  let rows = [1, 2, 3, 4].map(id => ({ id, name: String(id) }))
+  let tailReads = 0
+  items.find = async ({ query: q = {} } = {}) => {
+    const skip = Number(q.$skip)
+    const result = { data: rows.slice(skip, skip + 2), total: rows.length, limit: 2, skip }
+    if (skip) {
+      if (++tailReads === 1) await gate.promise
+      else throw new Error('offline')
+    }
+    return result
+  }
+  const ref = figbird.window(figbird.q.items.server(), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  t.teardown(ref.subscribe(() => {}, { range }))
+  await flushTasks()
+  t.is(tailReads, 1)
+  rows = rows.filter(row => row.id !== 3)
+  items.emit('removed', { id: 3 })
+  await flushTasks()
+  t.is(ref.getSnapshot(range).total, 3)
+  gate.resolve()
+  await flushTasks()
+  const state = ref.getSnapshot(range)
+  t.is(state.error?.message, 'offline')
+  t.deepEqual([...state.data.values()], rows)
+  t.is(state.total, 3)
+})

@@ -19,7 +19,7 @@ export interface RootSnapshot {
 }
 
 /** Adapter-neutral metadata attached to the relational root query. */
-export type RootMetadata = Pick<QueryPage, 'continuation' | 'total' | 'hiddenRows'>
+export type RootMetadata = Omit<QueryPage, 'rows'>
 
 /** Common lifecycle for a single-query root and an accumulating page root. */
 export interface RootSource {
@@ -141,8 +141,13 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
   }
 
   metadata(): RootMetadata {
-    const { continuation, total, hiddenRows } = this.#queryRef.getPage()
-    return { continuation, total, ...(hiddenRows ? { hiddenRows } : {}) }
+    const { continuation, total, sentAt, hiddenRows } = this.#queryRef.getPage()
+    return {
+      continuation,
+      total,
+      ...(sentAt === undefined ? {} : { sentAt }),
+      ...(hiddenRows ? { hiddenRows } : {}),
+    }
   }
 
   ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void {

@@ -168,6 +168,7 @@ export class WindowQueryRef<
   #pagerEpoch = 0
   #data: ReadonlyMap<number, T> = EMPTY_DATA
   #total: number | undefined
+  #totalSentAt = 0
   // Set while a cursor chain rebuild replaces retired pages: their rows by index,
   // shown until the rebuild settles. The pages it creates are new queries of the new
   // chain generation, so nothing fetched along the old chain reaches them.
@@ -673,7 +674,7 @@ export class WindowQueryRef<
         },
         this.#pagerView,
       )
-      this.#applyPageSuccessEffect(start, effect)
+      this.#applyPageSuccessEffect(start, effect, metadata.sentAt)
     }
     this.#rebuildData()
     this.#version += 1
@@ -684,7 +685,7 @@ export class WindowQueryRef<
     this.#scheduleNotify()
   }
 
-  #applyPageSuccessEffect(start: number, effect: PagerSuccessEffect): void {
+  #applyPageSuccessEffect(start: number, effect: PagerSuccessEffect, sentAt = 0): void {
     if (effect.retire) {
       for (const retiredStart of effect.retire) this.#retirePage(retiredStart)
       this.#pagerEpoch += 1
@@ -693,7 +694,9 @@ export class WindowQueryRef<
       for (const droppedStart of effect.drop) this.#dropPage(droppedStart)
       this.#pagerEpoch += 1
     }
-    if (effect.updateTotal) {
+    // A slower page can still supply rows after a newer request supplied the total.
+    if (effect.updateTotal && sentAt >= this.#totalSentAt) {
+      this.#totalSentAt = sentAt
       this.#total = effect.total
       this.#pagerEpoch += 1
     }
@@ -934,6 +937,7 @@ export class WindowQueryRef<
     this.#retired = null
     this.#data = EMPTY_DATA
     this.#total = undefined
+    this.#totalSentAt = 0
     this.#snapshotCache.clear()
     this.#hasUnclaimedColdRead = false
     this.#cleanupFromOwnerUnmount = false
