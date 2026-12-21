@@ -96,6 +96,7 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   readonly clock: Clock
   readonly telemetry: QueryTelemetry
   readonly fetchEventJournal: FetchEventJournal
+  flushPendingEvents(serviceName: string): void
   getExecution(queryId: string): FetchExecution | undefined
   getQuery(queryId: string): Query<unknown, TMeta, unknown> | undefined
   getService(serviceName: string): ServiceState<TMeta> | undefined
@@ -273,6 +274,10 @@ export class QueryFetchRunner<
       const answered = await (local?.response ?? this.#fetch(queryId))
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt
+      // A live detail response must see removals already received, including
+      // those waiting for the batch timer. Flushing can release the query.
+      if (trace.method === 'get' && query.config.realtime !== 'disabled')
+        this.#host.flushPendingEvents(trace.serviceName)
       const current = this.#host.getQuery(queryId)
       // A local answer is read again at commit: the pending create it came from may
       // have settled or failed meanwhile. The re-read already reflects every event

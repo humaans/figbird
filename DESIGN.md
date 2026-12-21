@@ -92,8 +92,11 @@ Pagination and local predicates constrain membership or ordering. Server-only in
 can also change the returned fields, so Figbird treats these reads as projections.
 They cannot confirm or delete shared rows. A pending edit can overlay changed fields
 already present in the response while the query waits for its next server answer.
-A confirmed removal can still invalidate a pending detail response. A dotted
-filter that reads a computed relation must ask the server about parent membership.
+A live get drains pending events for its service before reading the journal, so
+a removal already received can invalidate the response. A dotted filter can
+follow a plain foreign key locally. When a related query computes fields or
+filters the joined rows, the server decides parent membership even if the
+child query can apply its own predicate locally.
 
 Three optimizations require an ordinary ID filter. Seeding an ID lookup from cache,
 batching gets and verifying rows omitted from a page walk all use the same check.

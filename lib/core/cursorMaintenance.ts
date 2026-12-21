@@ -1,4 +1,4 @@
-import type { ServiceOperators, ServicePolicy } from './queryOperators.js'
+import { isCustomOperator, type ServiceOperators, type ServicePolicy } from './queryOperators.js'
 import { isPlainRecord, sameValue } from './valueEquality.js'
 
 /**
@@ -64,7 +64,7 @@ function collectCursorQueryInputPaths(
       } else {
         // A custom predicate may read other fields. Sorting by its name still
         // uses the ordinary row field checked above.
-        if (localOperators?.has(key) || (operators && Object.hasOwn(operators, key))) return false
+        if (isCustomOperator(key, operators, localOperators)) return false
         paths.add(key)
       }
     }

@@ -2,7 +2,7 @@ import test from 'ava'
 import { FeathersAdapter, Figbird, createSchema, service } from '../lib'
 import { mockFeathers, waitFor, type TestItem } from './helpers'
 import { deferred } from './mutation-test-helpers'
-import { flushTasks } from './clock.js'
+import { flushTasks, TestClock } from './clock.js'
 
 interface Person extends TestItem {
   id: number
@@ -19,7 +19,7 @@ const schema = createSchema({
 
 const person: Person = { id: 1, name: 'Ada', status: 'active' }
 
-function createApp() {
+function createApp(eventBatchInterval = 0, clock?: TestClock) {
   const feathers = mockFeathers({ people: { data: { 1: person } } })
   const people = feathers.service('people')
   const get = people.get.bind(people)
@@ -31,7 +31,8 @@ function createApp() {
   const figbird = new Figbird({
     schema,
     adapter: new FeathersAdapter(feathers),
-    eventBatchInterval: 0,
+    eventBatchInterval,
+    ...(clock ? { clock } : {}),
     reconcileCooldown: 0,
     retry: false,
   })
@@ -120,30 +121,33 @@ test('skipped reads stay idle while a sibling listens for realtime changes', asy
     t.is(query.realtimeStrategy, 'manual')
 })
 
-test('a cold projected get never shows a response overtaken by a removal', async t => {
-  const { figbird, people } = createApp()
-  t.teardown(() => figbird.dispose())
-  const gate = deferred<Person>()
-  let attempts = 0
-  people.get = async () => {
-    if (++attempts === 1) return gate.promise
-    throw Object.assign(new Error('gone'), { code: 404 })
-  }
-  const ref = figbird.query(figbird.q.people.get(1).where({ $select: ['id', 'name'] }))
-  const seen: unknown[] = []
-  t.teardown(
-    ref.subscribe(state => {
-      if (state.data) seen.push(state.data)
-    }),
-  )
-  await flushTasks()
-  people.emit('removed', person)
-  gate.resolve(person)
-  await flushTasks()
-  t.is(attempts, 2)
-  t.deepEqual(seen, [])
-  t.like(ref.getSnapshot(), { data: null, error: { message: 'gone' } })
-})
+for (const interval of [0, 100]) {
+  test(`a cold projected get never shows a response overtaken by a removal (batch ${interval}ms)`, async t => {
+    const clock = new TestClock()
+    const { figbird, people } = createApp(interval, clock)
+    t.teardown(() => figbird.dispose())
+    const gate = deferred<Person>()
+    let attempts = 0
+    people.get = async () => {
+      if (++attempts === 1) return gate.promise
+      throw Object.assign(new Error('gone'), { code: 404 })
+    }
+    const ref = figbird.query(figbird.q.people.get(1).where({ $select: ['id', 'name'] }))
+    const seen: unknown[] = []
+    t.teardown(
+      ref.subscribe(state => {
+        if (state.data) seen.push(state.data)
+      }),
+    )
+    await flushTasks()
+    people.emit('removed', person)
+    gate.resolve(person)
+    await clock.advance(interval)
+    t.is(attempts, 2)
+    t.deepEqual(seen, [])
+    t.like(ref.getSnapshot(), { data: null, error: { message: 'gone' } })
+  })
+}
 
 test('a get with request parameters refetches on updates without an explicit server flag', async t => {
   const { figbird, people } = createApp()

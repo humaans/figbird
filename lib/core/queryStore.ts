@@ -336,6 +336,9 @@ export class QueryStore<
         clock: this.#clock,
         telemetry: this.#telemetry,
         fetchEventJournal: this.#fetchEventJournal,
+        flushPendingEvents: serviceName => {
+          if (this.#batch.has(serviceName)) this.#flushEvents()
+        },
         getExecution: queryId => this.#executions.get(queryId),
         getQuery: queryId => this.#getQuery(queryId),
         getService: serviceName => this.#state.get(serviceName),

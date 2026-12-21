@@ -200,6 +200,47 @@ for (const policy of ['service', 'relation', 'parameter'] as const) {
   })
 }
 
+test('a local predicate can change which related row a dotted filter sees', async t => {
+  const { figbird, feathers } = createTestApp(
+    createSchema({
+      services: {
+        people: api('api/people'),
+        roles: service<{
+          item: { id: number; personId: number; title: string; active: boolean }
+        }>().operators({ $current: value => role => role.active === value }),
+      },
+      relationships: {
+        people: ({ one }) => ({
+          currentRole: one({
+            sourceField: 'id',
+            destService: 'roles',
+            destField: 'personId',
+            query: { $current: true },
+          }),
+        }),
+      },
+    }),
+    {
+      'api/people': { data: { 1: person } },
+      roles: { data: { 2: { id: 2, personId: 1, title: 'Engineer', active: true } } },
+    },
+  )
+  t.teardown(() => figbird.dispose())
+  const query = figbird.q.people.where({ 'currentRole.title': 'Engineer' }).related('currentRole')
+  const ref = figbird.query(query)
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  t.is(ref.getSnapshot().data?.[0]?.currentRole?.title, 'Engineer')
+  delete feathers.service('api/people').data[1]
+  const roles = feathers.service('roles')
+  roles.data[2] = { ...roles.data[2], active: false }
+  roles.emit('patched', roles.data[2])
+  await flushTasks()
+  t.deepEqual(ref.getSnapshot().data, [])
+  t.is(figbird.explain(query).nodes[0]?.class, 'server-authoritative')
+  t.is(roles.counts.find, 1)
+})
+
 test('computed dependencies refresh both child filters and junction filters', async t => {
   const { figbird, feathers } = createTestApp(
     createSchema({
@@ -409,6 +450,8 @@ test('only defined predicate keys apply, including logical branches', t => {
   t.is(figbird.explain(people.orderBy('status')).nodes[0]?.class, 'server-window')
   t.is(figbird.explain(other.where({ include: true })).nodes[0]?.class, 'local-exact')
   t.is(figbird.explain(people.where({ $or: [{ status: 'all' }] })).nodes[0]?.realtime, 'refetch')
+  // The same bare key is registered only on the adapter for this service.
+  t.is(figbird.explain(other.where({ $or: [{ status: 'all' }] })).nodes[0]?.realtime, 'refetch')
   t.is(
     figbird.explain(people.where({ $and: [{ $startsWith: 'A' }] })).nodes[0]?.realtime,
     'refetch',

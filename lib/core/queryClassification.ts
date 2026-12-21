@@ -14,7 +14,7 @@
  *   always trigger a refetch.
  */
 
-import type { ServicePolicy } from './queryOperators.js'
+import { isCustomOperator, type ServicePolicy } from './queryOperators.js'
 import { isPlainRecord } from './valueEquality.js'
 
 export type QueryNodeClass = 'local-exact' | 'server-window' | 'server-authoritative'
@@ -38,6 +38,14 @@ export const LOCAL_QUERY_OPERATORS = new Set([
 export const SERVER_WINDOW_QUERY_FILTERS = new Set(['$limit', '$skip', '$sort'])
 /** Filters that change returned row shape, so their results are not canonical entities. */
 export const PROJECTION_QUERY_FILTERS = new Set(['$select'])
+
+export function isBuiltInQueryOperator(key: string): boolean {
+  return (
+    LOCAL_QUERY_OPERATORS.has(key) ||
+    PROJECTION_QUERY_FILTERS.has(key) ||
+    SERVER_WINDOW_QUERY_FILTERS.has(key)
+  )
+}
 
 /**
  * A single structured reason contributing to a query node's classification.
@@ -125,11 +133,10 @@ export function explainQueryNode(
     // adapter would otherwise treat a custom bare key as a row field.
     if (
       position !== 'value' &&
-      operators &&
-      operators !== 'server' &&
-      Object.hasOwn(operators, key)
+      !isBuiltInQueryOperator(key) &&
+      isCustomOperator(key, operators, localOperators)
     ) {
-      if (!top || operators[key] === 'server')
+      if (!top || (operators && operators !== 'server' && operators[key] === 'server'))
         authoritative.push({ code: 'server-only-operator', detail: key })
       return
     }
@@ -143,7 +150,7 @@ export function explainQueryNode(
       // allPages neutralizes windows: the full result set is fetched, so
       // membership is locally provable regardless of $limit/$skip/$sort.
       if (!allPages) window.push({ code: 'window-filter', detail: key })
-    } else if (!LOCAL_QUERY_OPERATORS.has(key) && !(top && localOperators?.has(key))) {
+    } else if (!LOCAL_QUERY_OPERATORS.has(key)) {
       authoritative.push({ code: 'server-only-operator', detail: key })
     } else if (
       (key === '$or' || key === '$and') &&

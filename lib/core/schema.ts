@@ -8,11 +8,7 @@ import {
   type QueryDeclarations,
   type DeclaredQueries,
 } from './queryDeclaration.js'
-import {
-  LOCAL_QUERY_OPERATORS,
-  PROJECTION_QUERY_FILTERS,
-  SERVER_WINDOW_QUERY_FILTERS,
-} from './queryClassification.js'
+import { isBuiltInQueryOperator } from './queryClassification.js'
 import type { ServiceOperators, ServicePolicy } from './queryOperators.js'
 import { isQueryBuilderMember, type ReservedQueryName } from './queryBuilderMembers.js'
 
@@ -608,11 +604,7 @@ export function createSchema<
       const operators = declaration.queryOperators
       if (operators && operators !== 'server') {
         for (const [key, value] of Object.entries(operators)) {
-          if (
-            LOCAL_QUERY_OPERATORS.has(key) ||
-            PROJECTION_QUERY_FILTERS.has(key) ||
-            SERVER_WINDOW_QUERY_FILTERS.has(key)
-          )
+          if (isBuiltInQueryOperator(key))
             throw new TypeError(`Cannot override built-in query operator "${key}" on "${name}"`)
           if (value !== 'server' && typeof value !== 'function')
             throw new TypeError(`Operator "${name}.${key}" must be a function or 'server'`)

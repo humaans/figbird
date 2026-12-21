@@ -4,6 +4,12 @@ import { compileQueryMaintenance, queryPolicy } from '../lib/core/queryMaintenan
 import type { QueryConfig, QueryDescriptor } from '../lib/core/queryTypes.js'
 import { compareValues } from '../lib/core/sort.js'
 
+test('adapter operator names cannot turn built-in projections or windows into ordinary reads', t => {
+  const options = { localOperators: new Set(['$select', '$limit']) }
+  t.true(explainQueryNode({ $select: ['id'] }, options).isProjection)
+  t.is(explainQueryNode({ $limit: 1 }, options).class, 'server-window')
+})
+
 // Exercise every combination of read, freshness and realtime policy.
 test('compiled policies agree across all 1,024 combinations', t => {
   const methods = ['get', 'find'] as const

@@ -1,5 +1,6 @@
 import { replicaOf } from './entityReplica.js'
 import type { QueryAST } from './queryBuilder.js'
+import { isCustomOperator } from './queryOperators.js'
 import { explainQueryNode, type ClassificationReason } from './queryClassification.js'
 import type { RelationPlan, RelationQueryPlan } from './relationPlan.js'
 import type { RelationshipDef, Schema } from './schema.js'
@@ -32,8 +33,8 @@ export interface RelationalFilterPath {
 
 export interface RelationalFilterDependency {
   serviceName: string
-  /** Computed fields can change even if the raw value on the event did not. */
-  projected?: boolean
+  /** The raw join and filter fields alone do not determine the related result. */
+  opaque?: boolean
   /** Every field of the service that the filter paths read. */
   fields: Set<string>
   /**
@@ -280,14 +281,24 @@ export function planRelationalFilters(
     const { destService, destField } = hop
     // A filter can traverse a relation without requesting it for display.
     const query = plan?.query ?? { [destField]: { $in: [] }, ...hop.query }
+    const operators = schema.services[destService]?.queryOperators
+    const localOperators = localOperatorsFor(destService)
     const { isProjection } = explainQueryNode(query, {
       server: plan?.config.server,
-      operators: schema.services[destService]?.queryOperators,
-      localOperators: localOperatorsFor(destService),
+      operators,
+      localOperators,
     })
+    // The parent matcher follows a foreign key. It neither applies a second
+    // predicate to the related row nor knows which fields that predicate reads.
+    const opaque =
+      isProjection ||
+      isCustomOperator(destField, operators, localOperators) ||
+      Object.keys(query).some(
+        key => key !== destField && key !== '$sort' && query[key] !== undefined,
+      )
     const dependency = add(destService, [destField, ...fields], true)
-    if (isProjection) dependency.projected = true
-    return isProjection
+    if (opaque) dependency.opaque = true
+    return opaque
   }
   const paths = collectRelationalFilterPaths(schema, ast.service, ast.query)
   for (const { path, field } of paths) {
@@ -305,8 +316,8 @@ export function planRelationalFilters(
         addHop(relDef.via, junction, [relDef.sourceField])
       }
       const fields = index === path.length - 1 ? [field] : []
-      const projected = addHop(relDef, relation?.destination, fields)
-      if (projected || !isLocalRelation(relDef)) local = false
+      const opaque = addHop(relDef, relation?.destination, fields)
+      if (opaque || !isLocalRelation(relDef)) local = false
       currentService = relDef.destService
       children = relation?.children ?? []
     }
@@ -366,7 +377,7 @@ export function shouldRefetchRelationalFilterQuery(
   // `manager.status` on users, the row is also a related row of other root rows, and
   // only the fields read off related rows can move those.
   const isRootEvent = event.serviceName === servicePath
-  if (!isRootEvent && dep.projected && !(event.mode === 'server' && event.source === 'fetch'))
+  if (!isRootEvent && dep.opaque && !(event.mode === 'server' && event.source === 'fetch'))
     return true
   const fields = isRootEvent ? dep.relatedFields : dep.fields
   if (fields.size === 0) return false

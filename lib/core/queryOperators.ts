@@ -17,6 +17,18 @@ export type ServiceOperators<TItem = unknown> = Readonly<
 
 export type ServicePolicy = 'server' | ServiceOperators
 
+/** A predicate key registered in either place can read arbitrary fields. */
+export function isCustomOperator(
+  key: string,
+  operators: ServicePolicy | undefined,
+  localOperators: ReadonlySet<string> | undefined,
+): boolean {
+  return (
+    localOperators?.has(key) === true ||
+    (operators !== undefined && operators !== 'server' && Object.hasOwn(operators, key))
+  )
+}
+
 type Matcher<R> = (item: unknown, before?: PreviousRows) => R
 
 /** The schema and adapter registrations share the same AND semantics. */
