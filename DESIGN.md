@@ -94,16 +94,18 @@ They cannot confirm or delete shared rows. Conversely, pending edits only change
 ordinary records. A projection opened during a write keeps the same server fields
 as one opened earlier, even if the write and the next refresh both fail.
 Live reads drain pending events for their service before reading the journal.
-The server owns a projection's fields, but a confirmed deletion still rules
-out its ID. A list drops that ID and adjusts its total even if the write already
-hid the ordinary record. A get or a projection without enough IDs must recheck
-before showing the response.
+The server owns a projection's fields. A realtime removal, a successful remove
+and a verified omission from a complete read all establish the same fact about
+an ID. Live projected lists drop that ID and adjust their totals once, even if
+an optimistic write already hid the ordinary record or the next refresh fails.
+A get or a projection without enough IDs must recheck before showing the response.
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts
 by object identity so queued edits, previous values and journal replay retain
 the distinction. A patch over a complete record or an explicit `optimisticItem`
-can be matched immediately. A draft yields unknown membership until settlement.
+can be matched immediately. A draft leaves membership unknown until Figbird
+receives the complete record.
 
 A dotted filter can follow a plain foreign key locally. When a related query computes fields or
 filters the joined rows, the server decides parent membership even if the
@@ -622,9 +624,9 @@ They project and roll back together. Use an explicit mutation queue for ordered 
 
 **Per-record mutation lanes.** Keyed CRUD calls for one `(service, id)` apply their optimistic
 intents immediately but reach the adapter one at a time. A lane owns the ordered intents and their
-transport. The service's entity replica owns both the confirmed row and the visible row. Each
-ordinary fetch, realtime change or full acknowledgement updates the confirmed row before the replica projects
-the remaining intents over it. Rejection drops the failed intent, so rollback preserves newer
+transport. The service's entity replica projects pending intents over one base per ID.
+An ordinary fetch, realtime change or full acknowledgement supplies a confirmed base.
+Rejection drops the failed intent, so rollback preserves newer
 fields even when the write began before the last fetch. A failed
 create cancels the queued writes that depended on the identity. Different records stay parallel,
 except that a write whose data references a record with a pending create (through a direct `one`
@@ -637,11 +639,14 @@ query can select fields or request computed values. Its reply goes to the caller
 and live reads recheck membership and values. Empty, ID-only and ID-less replies
 require the same recheck. A keyed removal confirms deletion even without a body.
 If a direct write has no identifiable result, recheck the service's live reads.
-After a successful create with a partial reply, retire the draft from the
-shared cache. Existing readers keep their last snapshot during verification.
-An absent confirmation cannot establish a deletion. A failed background
-refresh retains the snapshot and surfaces the error, including for a get
-or a list without enough IDs to repair its membership.
+
+After a successful optimistic create with a partial reply, the accepted input
+becomes the rollback point for existing readers. It excludes later pending edits
+and cannot seed another query or establish freshness. A complete server row
+supersedes it. A later verified deletion clears it. A failed background read
+surfaces the error and leaves those facts intact. For example, if a rename fails
+while verification is offline, the list and detail view both show the accepted
+name again.
 
 A row's pending writes can change the visible value of a fetch or realtime event. The event
 keeps its source, and the journal records the server change once. Confirmed writes publish each

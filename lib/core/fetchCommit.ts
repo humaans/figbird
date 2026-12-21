@@ -353,9 +353,9 @@ export function buildFetchCommit<TMeta>({
   if (result.omissions) {
     for (const key of result.omissions.ids) {
       if (protectedIds.has(key)) continue
-      const item = replica.getSynced(key)
-      if (item === undefined) continue
-      if (sentAt !== undefined && replica.confirmedSince(key, sentAt)) {
+      const accepted = replica.accepted(key)
+      if (!accepted) continue
+      if (sentAt !== undefined && accepted.at > sentAt) {
         needsRefresh = true
         continue
       }
@@ -371,7 +371,7 @@ export function buildFetchCommit<TMeta>({
         source: 'fetch',
         serviceName: query.desc.serviceName,
         type: 'removed',
-        item,
+        item: accepted.item,
         ...(cause === undefined ? {} : { cause }),
       })
     }

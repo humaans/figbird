@@ -1,0 +1,185 @@
+// Exercise the same user-visible invariants across the independent ways a
+// write or a removal can reach a reader. Failed repair reads are deliberate.
+import test from 'ava'
+import { createSchema, service } from '../lib'
+import { flushTasks } from './clock.js'
+import { createTestApp } from './helpers.js'
+import { deferred } from './mutation-test-helpers.js'
+
+type Person = { id: number; name: string; status: string }
+const ada = { id: 1, name: 'Ada', status: 'active' }
+const peer = { id: 2, name: 'Bea', status: 'active' }
+const schema = createSchema({
+  services: { people: service<{ item: Person }>().operators({ status: 'server' }) },
+})
+
+function app(data: Record<number, Person> = {}) {
+  const { figbird, feathers } = createTestApp(
+    schema,
+    { people: { data } },
+    { queryAwareFind: true },
+  )
+  return { figbird, people: feathers.service('people') }
+}
+
+const offline = async () => {
+  throw new Error('offline')
+}
+
+// A create establishes a rollback point. Only a full record can supersede
+// it. Rejecting a later edit cannot erase the create or keep the edit.
+for (const shape of ['single', 'batch'] as const)
+  for (const timing of ['before', 'after'] as const)
+    for (const evidence of [
+      'full reply',
+      'selected reply',
+      'ID only',
+      'verified read',
+      'realtime',
+    ] as const)
+      test(`${shape} create, edit ${timing} acknowledgement, ${evidence}: rollback survives offline`, async t => {
+        const { figbird, people } = app()
+        t.teardown(() => figbird.dispose())
+        const list = figbird.query(figbird.q.people.all())
+        t.teardown(list.subscribe(() => {}))
+        await list.suspensePromise()
+        const created = deferred<void>()
+        const renamed = deferred<Person>()
+        const verified = { ...ada, name: 'Ada L.' }
+        const draft = { id: 1, name: 'Ada' }
+        const full = evidence === 'full reply'
+        const response = full ? verified : evidence === 'selected reply' ? draft : { id: 1 }
+        Object.assign(people, {
+          create: async () => {
+            await created.promise
+            return shape === 'batch' ? [response] : response
+          },
+          patch: () => renamed.promise,
+        })
+        const params = full ? {} : { params: { query: { $select: Object.keys(response) } } }
+        const create =
+          shape === 'batch'
+            ? figbird.m.people.create([draft], params)
+            : figbird.m.people.create(draft, params)
+        const detail = figbird.query(figbird.q.people.get(1))
+        const errors: string[] = []
+        t.teardown(
+          detail.subscribe(s => {
+            if (s.error) errors.push(s.error.name)
+          }),
+        )
+        await flushTasks()
+        t.deepEqual(detail.getSnapshot().data, draft)
+        const rename = () => figbird.m.people.patch(1, { name: 'rejected' })
+        let write = timing === 'before' ? rename() : undefined
+        if (evidence === 'verified read') people.data[1] = verified
+        else Object.assign(people, { find: offline, get: offline })
+        if (evidence === 'realtime') people.emit('created', verified)
+        created.resolve()
+        await create
+        await flushTasks()
+        Object.assign(people, { find: offline, get: offline })
+        write ??= rename()
+        await flushTasks()
+        const during = detail.getSnapshot().data?.name
+        renamed.reject(new Error('rejected'))
+        await t.throwsAsync(write, { message: 'rejected' })
+        await flushTasks()
+        const expected =
+          full || evidence === 'verified read' || evidence === 'realtime' ? verified : draft
+        t.deepEqual(detail.getSnapshot().data, expected)
+        t.deepEqual(list.getSnapshot().data, [expected])
+        t.is(list.rootMetadata().total, 1)
+        t.false(errors.includes('ItemRemovedError'))
+        t.is(during, 'rejected')
+        t.deepEqual(figbird.mutating.getSnapshot(), [])
+      })
+
+// With identical server evidence the source of a deletion makes no difference.
+// A snapshot stays frozen. A server-owned survivor keeps its computed value.
+for (const source of ['realtime', 'confirmed', 'optimistic', 'verified absence'] as const)
+  for (const kind of ['schema', 'select', 'explicit'] as const)
+    for (const recovery of ['offline', 'success'] as const)
+      test(`${source} deletion, ${kind} list, ${recovery}: remove once and retain other values`, async t => {
+        const { figbird, people } = app({ 1: ada, 2: peer })
+        t.teardown(() => figbird.dispose())
+        const q = figbird.q.people
+        const all = figbird.query(q.all())
+        const detail = figbird.query(q.get(1))
+        const frozen = figbird.query(q.all().snapshot())
+        for (const ref of [all, detail, frozen]) t.teardown(ref.subscribe(() => {}))
+        await flushTasks()
+        const computed = { ...peer, name: 'Bea (manager)' }
+        const find = people.find.bind(people)
+        let reads = 0
+        people.find = async params => {
+          const filter = params?.query ?? {}
+          if (!filter.$select && !filter.status && !filter.title) return find(params)
+          if (++reads > 1 && recovery === 'offline') return offline()
+          const data = people.data[1] ? [ada, computed] : [computed]
+          return { data, total: data.length, limit: 10, skip: 0 }
+        }
+        const projected = figbird.query(
+          kind === 'schema'
+            ? q.where({ status: 'active' })
+            : kind === 'select'
+              ? q.where({ $select: ['id', 'name'] })
+              : q.where({ title: 'computed' }).server(),
+        )
+        t.teardown(projected.subscribe(() => {}))
+        await projected.suspensePromise()
+        t.deepEqual(projected.getSnapshot().data, [ada, computed])
+        delete people.data[1]
+        people.remove = async () => ada
+        if (source === 'verified absence') all.refetch()
+        else if (source === 'realtime') people.emit('removed', { id: 1 })
+        else
+          await (source === 'confirmed' ? figbird.m.people.confirmed : figbird.m.people).remove(1)
+        await flushTasks()
+        t.deepEqual(all.getSnapshot().data, [peer])
+        t.deepEqual(frozen.getSnapshot().data, [ada, peer])
+        t.is(detail.getSnapshot().error?.name, 'ItemRemovedError')
+        t.deepEqual(projected.getSnapshot().data, [computed])
+        t.is(projected.rootMetadata().total, 1)
+        t.is(projected.getSnapshot().error?.message, recovery === 'offline' ? 'offline' : undefined)
+        t.is(reads, 2)
+      })
+
+for (const verified of [false, true])
+  test(`a later omission only retires an accepted draft after verification (verified=${verified})`, async t => {
+    const { figbird, people } = app()
+    t.teardown(() => figbird.dispose())
+    const list = figbird.query(figbird.q.people.all())
+    t.teardown(list.subscribe(() => {}))
+    await list.suspensePromise()
+    const find = people.find.bind(people)
+    const draft = { id: 1, name: 'Ada' }
+    Object.assign(people, { create: async () => draft, find: offline, get: offline })
+    const create = figbird.m.people.create(draft, {
+      params: { query: { $select: ['id', 'name'] } },
+    })
+    const detail = figbird.query(figbird.q.people.get(1))
+    t.teardown(detail.subscribe(() => {}))
+    await create
+    await flushTasks()
+    t.deepEqual(detail.getSnapshot().data, draft)
+    t.deepEqual(list.getSnapshot().data, [draft])
+    let checked = false
+    people.find = async params => {
+      if (params?.query?.id) {
+        checked = true
+        if (!verified) return offline()
+      }
+      return find(params)
+    }
+    list.refetch()
+    await flushTasks()
+    t.true(checked)
+    if (verified) {
+      t.is(detail.getSnapshot().error?.name, 'ItemRemovedError')
+      t.deepEqual(list.getSnapshot().data, [])
+    } else {
+      t.deepEqual(detail.getSnapshot().data, draft)
+      t.not(detail.getSnapshot().error?.name, 'ItemRemovedError')
+    }
+  })

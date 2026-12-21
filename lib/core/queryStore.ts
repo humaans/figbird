@@ -95,6 +95,10 @@ interface ServiceBatch {
   invalidations: RealtimeInvalidation[]
 }
 
+function serviceChanges(incoming: QueuedEvent[] = []): ServiceBatch {
+  return { incoming, applied: [], confirmed: [], invalidations: [] }
+}
+
 /** A transaction projects all its writes before any filter runs. Save the
  * first value of each changed row, even across services and repeated writes. */
 function rowsBeforeBatch(batch: ReadonlyMap<string, ServiceBatch>): PreviousRows | undefined {
@@ -1085,7 +1089,12 @@ export class QueryStore<
     for (const laneKey of plan.deferredMutationLaneKeys) {
       this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
     }
-    const visibleChanges = this.#applyEntityEvents(service, serviceName, plan.entityEvents)
+    const visibleChanges = this.#applyEntityEvents(
+      service,
+      serviceName,
+      serviceChanges(plan.entityEvents),
+      touch,
+    )
     commitQuery(service, plan.query, 'fetch')
     execution.fetchedRevision = ++this.#fetchRevision
     // Replay changes that arrived while the request was in flight.
@@ -1262,7 +1271,7 @@ export class QueryStore<
   #eventsFor(serviceName: string): ServiceBatch {
     let events = this.#batch.get(serviceName)
     if (!events) {
-      events = { incoming: [], applied: [], confirmed: [], invalidations: [] }
+      events = serviceChanges()
       this.#batch.set(serviceName, events)
     }
     return events
@@ -1303,15 +1312,15 @@ export class QueryStore<
   #applyEntityEvents(
     service: ServiceState<TMeta>,
     serviceName: string,
-    events: QueuedEvent[],
-    batch?: ServiceBatch,
+    batch: ServiceBatch,
+    touch: (id: string) => void,
   ): ProcessedCacheEvent[] {
     const processedEvents: ProcessedCacheEvent[] = []
     replicaOf(service).applyEvents({
       serviceName,
-      events,
+      events: batch.incoming,
       isInvalidation: (event, itemId, current) => {
-        if (!batch || event.source !== 'realtime' || event.type === 'removed') return false
+        if (event.source !== 'realtime' || event.type === 'removed') return false
         const { type, item, cause } = event
         if (
           !isIdOnlyPayload(item) &&
@@ -1330,11 +1339,24 @@ export class QueryStore<
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       rebase: (confirmed, previous) => {
         this.#fetchEventJournal.record([confirmed])
-        batch?.confirmed.push(confirmed)
+        batch.confirmed.push(confirmed)
         return this.#mutationExecutor.rebase(confirmed, previous)
       },
       processedEvents,
     })
+    // An overlay can hide a deletion from the visible event stream. Use
+    // confirmed identity for every source, including verified omissions.
+    const context = this.#eventContext(service, touch)
+    for (const event of confirmedRemovals(batch.confirmed)) {
+      for (const id of service.itemQueryIndex.get(event.itemId) ?? []) {
+        const query = service.queries.get(id)
+        if (
+          query?.desc.method === 'find' &&
+          queryPolicy(query.maintenance).responseMode === 'projection'
+        )
+          applyVisibleEventToQuery(context, id, event)
+      }
+    }
     return processedEvents
   }
 
@@ -1466,22 +1488,11 @@ export class QueryStore<
     // Commit all services before a subscriber can read across a relationship.
     const touched = new Set<string>()
     const changes = Array.from(batch, ([serviceName, serviceBatch]) => {
-      const { incoming, applied, invalidations, confirmed } = serviceBatch
+      const { applied, invalidations } = serviceBatch
       const service = this.#ensureService(serviceName)
-      const events = this.#applyEntityEvents(service, serviceName, incoming, serviceBatch)
-      // An optimistic removal may already have hidden the ordinary row.
-      // A projected list retains its own answer until deletion is confirmed.
-      const context = this.#eventContext(service, id => touched.add(id))
-      for (const event of confirmedRemovals(confirmed)) {
-        for (const id of service.itemQueryIndex.get(event.itemId) ?? []) {
-          const query = service.queries.get(id)
-          if (
-            query?.desc.method === 'find' &&
-            queryPolicy(query.maintenance).responseMode === 'projection'
-          )
-            applyVisibleEventToQuery(context, id, event)
-        }
-      }
+      const events = this.#applyEntityEvents(service, serviceName, serviceBatch, id =>
+        touched.add(id),
+      )
       // A removal carries the old row's timestamp. Apply it, but verify
       // whether a newer copy belongs to a subsequent lifetime of that ID.
       for (const event of events) {
@@ -1832,15 +1843,15 @@ export class QueryStore<
       const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
       const spared: EntityKey[] = []
       const replica = replicaOf(service)
-      for (const key of replica.synced.keys()) {
+      for (const key of replica.bases.keys()) {
         if (this.#isUnreferenced(service, serviceName, key)) {
           if (journaled.has(key)) spared.push(key)
-          else replica.deleteSynced(key)
+          else replica.forget(key)
         }
       }
       service.droppedEntityIds?.clear()
       if (spared.length > 0) this.#trimUnreferencedEntities(serviceName, spared)
-      if (service.queries.size > 0 || service.entities.size > 0 || replica.synced.size > 0) return
+      if (service.queries.size > 0 || service.entities.size > 0 || replica.bases.size > 0) return
       this.#state.delete(serviceName)
       this.#sync.deleteService(serviceName)
     }
@@ -1884,7 +1895,7 @@ export class QueryStore<
       if (keys.size <= MAX_RETAINED_UNREFERENCED_ENTITIES) break
       if (journaled.has(key)) continue
       keys.delete(key)
-      if (this.#isUnreferenced(service, serviceName, key)) replicaOf(service).deleteSynced(key)
+      if (this.#isUnreferenced(service, serviceName, key)) replicaOf(service).forget(key)
     }
   }
 
@@ -1902,9 +1913,9 @@ export class QueryStore<
     const replica = replicaOf(service)
     replica.invalidate()
     const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
-    for (const key of replica.synced.keys()) {
+    for (const key of replica.bases.keys()) {
       if (this.#isUnreferenced(service, serviceName, key) && !journaled.has(key)) {
-        replica.deleteSynced(key)
+        replica.forget(key)
       }
     }
     this.#unreferencedEntities.delete(serviceName)
@@ -1912,7 +1923,7 @@ export class QueryStore<
 
   #isUnreferenced(service: ServiceState<TMeta>, serviceName: string, key: EntityKey): boolean {
     return (
-      (replicaOf(service).hasSynced(key) || service.entities.has(key)) &&
+      (replicaOf(service).bases.has(key) || service.entities.has(key)) &&
       !service.itemQueryIndex.has(key) &&
       !this.#mutationExecutor.hasPending(serviceName, key)
     )

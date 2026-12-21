@@ -438,7 +438,7 @@ export class QueryFetchRunner<
     for (const key of new Set([...query.rows.ids, ...replica.overlay.keys()])) {
       const entity = listed.has(key)
         ? undefined
-        : (replica.getSynced(key) ?? service.entities.get(key))
+        : (replica.getBase(key) ?? service.entities.get(key))
       const id = entity === undefined ? undefined : this.#host.adapter.getId(entity)
       if (id !== undefined) unlisted.set(key, id)
     }

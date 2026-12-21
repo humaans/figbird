@@ -25,7 +25,7 @@ function assertReplicaInvariants(
   replica: EntityReplica,
 ) {
   const keys = new Set([
-    ...replica.synced.keys(),
+    ...replica.bases.keys(),
     ...replica.overlay.keys(),
     ...replica.visible.keys(),
   ])
@@ -35,10 +35,38 @@ function assertReplicaInvariants(
       ? overlay.kind === 'delete'
         ? undefined
         : overlay.item
-      : replica.synced.get(key)
-    t.is(replica.visible.get(key), expected, `visible[${key}] must equal rebase(synced, overlay)`)
+      : replica.getBase(key)
+    t.is(replica.getProjected(key), expected, `projection for ${key}`)
+    const shared = replica.bases.get(key)?.kind !== 'acknowledged'
+    t.is(replica.visible.get(key), shared ? expected : undefined, `shared value for ${key}`)
   }
 }
+
+test('EntityReplica: only a confirmed record establishes freshness and supersedes an accepted input', t => {
+  const replica = new EntityReplica()
+  const draft = { id: 1, title: 'Draft' }
+  const complete = { ...draft, count: 0, updatedAt: 1 }
+  t.true(replica.stageBatchCreate('1', draft))
+  t.is(replica.accepted('1'), undefined)
+  assertReplicaInvariants(t, replica)
+  const sentAt = replica.stamp()
+  t.true(replica.settleBatchCreate('1', draft, 'accepted'))
+  t.true(replica.accepted('1')!.at > sentAt)
+  t.false(replica.confirmedSince('1', sentAt))
+  t.false(replica.isCurrent('1'))
+  t.is(replica.getSynced('1'), undefined)
+  t.is(replica.getProjected('1'), draft)
+  assertReplicaInvariants(t, replica)
+  replica.writeSynced('1', complete)
+  t.false(replica.settleBatchCreate('1', draft, 'rejected'))
+  t.true(replica.isCurrent('1'))
+  t.is(replica.getSynced('1'), complete)
+  assertReplicaInvariants(t, replica)
+  replica.forget('1')
+  t.is(replica.getProjected('1'), undefined)
+  t.is(replica.accepted('1'), undefined)
+  assertReplicaInvariants(t, replica)
+})
 
 test('EntityReplica: optimistic overlays never mutate synced entities and roll back to latest confirmed row', t => {
   const replica = new EntityReplica()
@@ -51,18 +79,18 @@ test('EntityReplica: optimistic overlays never mutate synced entities and roll b
 
   replica.setOverlay('1', { kind: 'upsert', item: opt })
   t.is(replica.getSynced('1'), v1, 'I1: synced is never overwritten by optimistic upsert')
-  t.is(replica.getVisible('1'), opt, 'I3: visible reflects optimistic overlay')
+  t.is(replica.getProjected('1'), opt, 'I3: visible reflects optimistic overlay')
   assertReplicaInvariants(t, replica)
 
   // A newer confirmed server row arrives while the optimistic overlay is still active.
   replica.writeSynced('1', v2)
   t.is(replica.getSynced('1'), v2)
-  t.is(replica.getVisible('1'), opt, 'active overlay stays masked until rebased/cleared')
+  t.is(replica.getProjected('1'), opt, 'active overlay stays masked until rebased/cleared')
   assertReplicaInvariants(t, replica)
 
   // Rolling back the optimistic overlay restores v2, never stale v1.
   replica.setOverlay('1', null)
-  t.is(replica.getVisible('1'), v2)
+  t.is(replica.getProjected('1'), v2)
   assertReplicaInvariants(t, replica)
 })
 
@@ -92,7 +120,7 @@ test('EntityReplica: stale server events compare against synced, never against o
     'stale server event rejected against synced updatedAt=2 despite overlay updatedAt=0',
   )
   t.is(replica.getSynced('1'), v2)
-  t.is(replica.getVisible('1'), opt)
+  t.is(replica.getProjected('1'), opt)
   assertReplicaInvariants(t, replica)
 })
 
@@ -109,13 +137,13 @@ test('EntityReplica: optimistic delete hides row without deleting synced; unrefe
 
   // Rollback of delete restores confirmed row immediately.
   replica.setOverlay('1', null)
-  t.is(replica.getVisible('1'), row)
+  t.is(replica.getProjected('1'), row)
   assertReplicaInvariants(t, replica)
 
   // Unreferenced eviction never drops an active optimistic create.
   replica.setOverlay('2', { kind: 'upsert', item: created })
-  replica.deleteSynced('2')
-  t.is(replica.getVisible('2'), created)
+  replica.forget('2')
+  t.is(replica.getProjected('2'), created)
   assertReplicaInvariants(t, replica)
 })
 

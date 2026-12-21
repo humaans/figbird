@@ -425,15 +425,11 @@ export class MutationExecutor {
         const id = this.#peekId(item)
         if (id === undefined) continue
         const itemId = entityKey(id)
-        const previousItem = replica.getSynced(itemId) ?? null
+        const previousItem = replica.getBase(itemId) ?? null
         const previousSource = replica.sourceOf(itemId)
         if (type === 'created') {
-          if (previousItem !== null) continue
-          replica.stageBatchCreate(itemId, item)
-        } else {
-          if (previousItem !== item) continue
-          replica.deleteSynced(itemId)
-        }
+          if (!replica.stageBatchCreate(itemId, item)) continue
+        } else if (!replica.settleBatchCreate(itemId, item, 'rejected')) continue
         this.#cache.project(
           {
             mode: 'optimistic',
@@ -538,14 +534,12 @@ export class MutationExecutor {
             return id === undefined || returned.has(entityKey(id))
           })))
     if (!identified || items.some(row => needsMutationRead(desc, row, this.#peekId))) {
-      // Batch creates have no per-ID lane to retire the drafts. Drop only
-      // those exact objects so a realtime confirmation always wins.
+      // Existing readers can roll back to the accepted input until verification.
       if (Array.isArray(drafts)) {
         const replica = this.#cache.replica(desc.serviceName)
         for (const draft of drafts) {
           const id = this.#peekId(draft)
-          if (id !== undefined && replica.getSynced(entityKey(id)) === draft)
-            replica.deleteSynced(entityKey(id))
+          if (id !== undefined) replica.settleBatchCreate(entityKey(id), draft, 'accepted')
         }
       }
       this.#cache.invalidate(desc.serviceName, identified ? known : undefined, cause)

@@ -110,7 +110,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     let lane = this.#lanes.get(key)
     if (lane) return lane
 
-    const cached = this.#replica(serviceName).getSynced(entityKey(id))
+    const cached = this.#replica(serviceName).getBase(entityKey(id))
     lane = {
       key,
       serviceName,
@@ -133,7 +133,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     state.entries.push(entry)
     const change = this.#reproject(
       state,
-      this.#replica(state.serviceName).getVisible(entityKey(state.id)),
+      this.#replica(state.serviceName).getProjected(entityKey(state.id)),
     )
     if (entry.optimistic && change) {
       this.#projectedEntries.add(entry)
@@ -161,7 +161,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     entry.desc = desc
     const change = this.#reproject(
       state,
-      this.#replica(state.serviceName).getVisible(entityKey(state.id)),
+      this.#replica(state.serviceName).getProjected(entityKey(state.id)),
     )
     if (entry.optimistic && change) {
       this.#projectedEntries.add(entry)
@@ -265,7 +265,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     let authoritativeEvent: ProcessedServerEvent | null = null
 
     const hadOverlay = replica.hasOverlay(key)
-    const previous = replica.getVisible(key)
+    const previous = replica.getProjected(key)
     const previousSource = replica.sourceOf(key)
     const superseded =
       entry.desc.method === 'remove' ? replaced : removedDuring || older || ambiguous
@@ -278,11 +278,12 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     if (outcome.ok && !superseded) {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
       const eventItem = entry.desc.method === 'remove' ? (reply ?? state.lastPresent) : reply
-      if (type !== 'removed' && eventItem == null) {
+      if (entry.desc.method !== 'remove' && eventItem == null) {
+        if (entry.optimistic) replica.acknowledgeWrite(key, entry.desc, this.#getId)
         replica.invalidateRow(key)
         recheck = true
       } else {
-        if (type === 'removed') replica.deleteSynced(key)
+        if (type === 'removed') replica.forget(key)
         else replica.writeSynced(key, eventItem)
         authoritativeEvent = {
           mode: 'server',
@@ -307,16 +308,6 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       if (current !== undefined) state.lastPresent = current
     } else {
       visibleEvent = this.#reproject(state, previous, authoritativeEvent, entry)
-      // Retiring a draft after a successful write is not a deletion. Existing
-      // readers keep their last snapshot while the full row is on its way.
-      if (
-        outcome.ok &&
-        recheck &&
-        !superseded &&
-        !authoritativeEvent &&
-        visibleEvent?.type === 'removed'
-      )
-        visibleEvent = null
       // A patch without a cached base can have no visible optimistic value.
       // Its first visible row is still a patch, never proof of a new member.
       if (
@@ -436,7 +427,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       const replica = this.#replica(serviceName)
       const itemId = entityKey(lane.id)
       const previousItem = replica.getSynced(itemId) ?? null
-      const visible = replica.getVisible(itemId)
+      const visible = replica.getProjected(itemId)
       const cause = [...lane.entries].reverse().find(entry => entry.optimistic)?.cause
       const item = visible ?? lane.lastPresent
       if (item == null) continue
