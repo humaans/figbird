@@ -734,6 +734,11 @@ const schema = createSchema({
 })
 ```
 
+Each key takes either `'server'` or a function. Both leave the request unchanged.
+With `status: 'server'`, Figbird asks the server to refresh any live find that
+filters on `status`, whether the value is `'all'` or `'active'`. A find using only
+`name` still matches rows locally.
+
 - `q.people.where({ status: 'all' }).limit(0)` refetches its count on changes.
   This works even if the query has never returned a row.
 - `q.people.where({ $prefix: 'A' }).all()` can add Ada from a create event.
@@ -750,13 +755,24 @@ the server. Built-in keys such as `$select` and `$limit` keep their usual meanin
 Snapshots still ignore events. Computed results need an event on their service when
 upstream data changes.
 
-**Upgrading to 0.27** — remove `.server()` from gets that always send parameters
+#### Upgrading to 0.27
+
+You can remove `.server()` from gets that always send parameters
 and `server: true` from equivalent legacy `useGet` calls. Keep it if the query can be
 empty and even the plain get requires the server. A parameterised get now needs its
-own request even when the cached row happens to match. Existing `FeathersAdapter`
-operators still work. To migrate a service, move its predicate from
-`operators.$asOf.byService['api/job-roles']` to `.operators({ $asOf: predicate })`
-on that service. A schema entry takes precedence over the adapter for that key.
+own request even when the cached row happens to match.
+
+Keep operators shared by all services on `FeathersAdapter`. Its `byService` option
+also remains supported. You can move service-specific predicates into the schema
+one service at a time, reusing the same functions.
+
+```ts
+const apiService = service.from<ApiSchemaTypes>()
+const jobRoles = apiService('api/job-roles').operators({ $asOf: jobRoleAsOf })
+```
+
+The schema takes precedence for that service and key. You can now remove
+`operators.$asOf.byService['api/job-roles']` and leave the other entries in place.
 
 ### How Figbird compares versions of a row
 

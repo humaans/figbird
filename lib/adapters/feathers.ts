@@ -456,9 +456,9 @@ export interface FeathersAdapterOptions {
   defaultPageSize?: number
   defaultPageSizeWhenFetchingAll?: number
   /**
-   * Prefer service().operators() for new registrations. This adapter option remains
-   * available for shared or schema-less clients. Queries using
-   * these operators stay realtime-mergeable instead of classifying server-authoritative.
+   * Register predicates shared by all services here. For service-specific rules,
+   * use service().operators() in the schema or supply a byService map here.
+   * The schema takes precedence for the same service and key.
    *
    * This is a correctness contract: the predicate must reproduce the server's
    * membership semantics for the operator exactly — figbird will trust it to decide

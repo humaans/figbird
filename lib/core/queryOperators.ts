@@ -19,7 +19,7 @@ export type ServicePolicy = 'server' | ServiceOperators
 
 type Matcher<R> = (item: unknown, before?: PreviousRows) => R
 
-/** The schema and legacy adapter registrations share the same AND semantics. */
+/** The schema and adapter registrations share the same AND semantics. */
 export function matchOperators<R extends MatchResult>(
   query: Record<string, unknown> | undefined,
   serviceName: string,
