@@ -210,13 +210,16 @@ export function buildFetchCommit<TMeta>({
     getId,
     isItemStale,
   )
-  // A projection cannot take fields from the replica, but a confirmed removal
-  // still invalidates an in-flight detail response, even if it omitted its ID.
+  // A server-owned row has private fields but shares identity. Replay only
+  // confirmed removals. A get or an unidentifiable list needs a new answer.
+  const projectionRemovals =
+    mode === 'projection'
+      ? changes.filter(event => event.mode === 'server' && event.type === 'removed')
+      : []
   if (
-    mode === 'projection' &&
-    ownKey !== undefined &&
-    data != null &&
-    changes.some(event => event.mode === 'server' && event.type === 'removed')
+    projectionRemovals.length &&
+    rows.length &&
+    (ownKey !== undefined || rows.some(row => getId(row) === undefined))
   )
     return null
 
@@ -411,7 +414,7 @@ export function buildFetchCommit<TMeta>({
     },
     entityEvents,
     recheck,
-    replayEvents: mode === 'entity' || mode === 'fetch-owned' ? applicable : [],
+    replayEvents: mode === 'entity' || mode === 'fetch-owned' ? applicable : projectionRemovals,
     deferredMutationLaneKeys: queryMutationEvents.map(event => event.mutationLaneKey),
   }
 }

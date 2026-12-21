@@ -274,9 +274,9 @@ export class QueryFetchRunner<
       const answered = await (local?.response ?? this.#fetch(queryId))
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt
-      // A live detail response must see removals already received, including
-      // those waiting for the batch timer. Flushing can release the query.
-      if (trace.method === 'get' && query.config.realtime !== 'disabled')
+      // A live answer must see removals already received, including those
+      // waiting for the batch timer. Flushing can release the query.
+      if (queryPolicy(query.maintenance).responseMode !== 'snapshot')
         this.#host.flushPendingEvents(trace.serviceName)
       const current = this.#host.getQuery(queryId)
       // A local answer is read again at commit: the pending create it came from may

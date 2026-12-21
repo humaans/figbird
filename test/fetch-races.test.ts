@@ -771,6 +771,78 @@ test('snapshot fetches ignore pending mutations while protecting their canonical
   t.is(notes.counts.find, 1, 'snapshot queries are not deferred for settlement refetches')
 })
 
+for (const source of ['mutation', 'realtime'] as const) {
+  for (const projection of ['select', 'server'] as const) {
+    test(`a ${source} removal survives a stale ${projection} list and a failed retry`, async t => {
+      const clock = new TestClock()
+      const original = { id: 1, content: 'deleted', rank: 1 }
+      const kept = { id: 2, content: 'computed', rank: 2 }
+      const { figbird, notes } = createApp(
+        { 1: original },
+        { clock, eventBatchInterval: 100, retry: false },
+      )
+      t.teardown(() => figbird.dispose())
+      const gate = deferred<void>()
+      let attempts = 0
+      notes.find = async () => {
+        if (++attempts > 1) throw new Error('refresh failed')
+        await gate.promise
+        return { data: [original, kept], total: 2, limit: 10, skip: 0 }
+      }
+      const ref = figbird.query(
+        projection === 'select'
+          ? figbird.q.notes.where({ $select: ['id', 'content', 'rank'] })
+          : figbird.q.notes.server(),
+      )
+      const seen: number[] = []
+      t.teardown(
+        ref.subscribe(state => {
+          if (state.data) seen.push(...state.data.map(row => row.id))
+        }),
+      )
+      await flushTasks()
+      if (source === 'mutation') {
+        notes.remove = async () => original
+        await figbird.m.notes.confirmed.remove(1)
+      } else notes.emit('removed', { id: 1 })
+      notes.emit('patched', { ...kept, content: 'raw' })
+      gate.resolve()
+      await clock.advance(100)
+      t.is(attempts, 2)
+      t.false(seen.includes(1))
+      t.deepEqual(ref.getSnapshot().data, [kept])
+      t.is(ref.rootMetadata().total, 1)
+      t.is(ref.getSnapshot().error?.message, 'refresh failed')
+    })
+  }
+}
+
+test('an overlapping deletion makes an ID-less projection wait for a fresh list', async t => {
+  const { figbird, notes } = createApp({}, { retry: false })
+  t.teardown(() => figbird.dispose())
+  const gate = deferred<void>()
+  let attempts = 0
+  notes.find = async () => {
+    if (++attempts > 1) return { data: [], total: 0, limit: 10, skip: 0 }
+    await gate.promise
+    return { data: [{ content: 'deleted' }], total: 1, limit: 10, skip: 0 }
+  }
+  const ref = figbird.query(figbird.q.notes.where({ $select: ['content'] }))
+  const seen: unknown[] = []
+  t.teardown(
+    ref.subscribe(state => {
+      if (state.data) seen.push(...state.data)
+    }),
+  )
+  await flushTasks()
+  notes.emit('removed', { id: 1 })
+  gate.resolve()
+  await flushTasks()
+  t.deepEqual(seen, [])
+  t.deepEqual(ref.getSnapshot().data, [])
+  t.is(attempts, 2)
+})
+
 test('snapshot and fetch-owned queries retain their own fetched rows', async t => {
   const original = { id: 1, content: 'original', rank: 1, updatedAt: 1 }
   const { figbird, notes } = createApp({ 1: original })
@@ -821,11 +893,10 @@ test('snapshot and fetch-owned queries retain their own fetched rows', async t =
       notes.emit(event, { id: 1 })
       pending.shift()!([original])
       await flushTasks()
-      t.deepEqual(
-        ref.getSnapshot()!.data,
-        [original],
-        `${strategy}: ${event} must not replace fetched rows`,
-      )
+      // A projected row owns its fields, but a confirmed removal still
+      // excludes its ID. Explicit refetch mode keeps the last whole response.
+      const deleted = strategy === 'server-authoritative' && event === 'removed'
+      t.deepEqual(ref.getSnapshot()!.data, deleted ? [] : [original])
 
       const finalRows = event === 'removed' ? [] : [original]
       t.is(pending.length, 1, `${strategy}: the race schedules a trailing reconciliation`)
