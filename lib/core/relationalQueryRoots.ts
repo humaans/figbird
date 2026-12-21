@@ -1,7 +1,8 @@
 import type { PageCursor } from '../adapters/adapter.js'
-import type { PageContinuation } from '../adapters/queryPage.js'
+import type { QueryPage } from '../adapters/queryPage.js'
 import type { QueryRef } from './queryRef.js'
 import type {
+  PageRemovalListener,
   ProcessedCacheEvent,
   QueryExecutionOptions,
   QueryGraphRef,
@@ -18,12 +19,7 @@ export interface RootSnapshot {
 }
 
 /** Adapter-neutral metadata attached to the relational root query. */
-export interface RootMetadata {
-  /** Normalized native continuation metadata, when the root is page-backed. */
-  continuation: PageContinuation
-  /** Server-reported result-set size, when the adapter supplied one. */
-  total: number | undefined
-}
+export type RootMetadata = Omit<QueryPage, 'rows'>
 
 /** Common lifecycle for a single-query root and an accumulating page root. */
 export interface RootSource {
@@ -145,8 +141,13 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
   }
 
   metadata(): RootMetadata {
-    const { continuation, total } = this.#queryRef.getPage()
-    return { continuation, total }
+    const { continuation, total, sentAt, hiddenRows } = this.#queryRef.getPage()
+    return {
+      continuation,
+      total,
+      ...(sentAt === undefined ? {} : { sentAt }),
+      ...(hiddenRows ? { hiddenRows } : {}),
+    }
   }
 
   ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void {
@@ -226,6 +227,9 @@ export class PagedQueryRoot<
   #cursorEventUnsub: (() => void) | null = null
   #cursorInvalidationUnsub: (() => void) | null = null
   #cursorReconnectUnsub: (() => void) | null = null
+  #removalUnsub?: () => void
+  // Avoid combining an old offset page with a new one after a deletion.
+  #retained: { rows: unknown[]; removedAt: number } | undefined
 
   constructor({
     pageSize,
@@ -235,6 +239,7 @@ export class PagedQueryRoot<
     onRows,
     onChange,
     cursorRealtime,
+    subscribeToRemovals,
     realtime,
     staleTime = 0,
     graph,
@@ -254,6 +259,7 @@ export class PagedQueryRoot<
     ) => QueryRef<unknown[], unknown, TMeta>
     onRows: (rows: unknown[]) => void
     onChange: () => void
+    subscribeToRemovals?: (fn: PageRemovalListener) => () => void
     cursorRealtime?: {
       subscribe(fn: (event: ProcessedCacheEvent) => void): () => void
       subscribeToInvalidations(fn: () => void): () => void
@@ -274,6 +280,14 @@ export class PagedQueryRoot<
     this.#staleTime = staleTime
     this.#holdsRetry = holdsRetry
     this.#setupPage(0, undefined, undefined, graph)
+    if (subscribeToRemovals)
+      this.#removalUnsub = subscribeToRemovals((isRemoved, removedAt) => {
+        const previous = this.#allPagesData()
+        const rows = previous.filter(row => !isRemoved(row))
+        if (rows.length === previous.length) return
+        this.#retained = { rows, removedAt }
+        return this.#pages[0]?.ref.hash()
+      })
     if (cursorRealtime) {
       this.#cursorReconnectUnsub = this.#pages[0]?.ref.registerReconnectReconciliation() ?? null
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
@@ -374,7 +388,7 @@ export class PagedQueryRoot<
         onError(terminalError)
         // Re-sync relation queries after popping a failed follow-up page whose
         // cached rows may have already been exposed on attach.
-        this.#onRows(this.#allPagesData())
+        this.#publishPages()
         return
       }
       if (this.#reconcile.phase === 'running') {
@@ -398,7 +412,7 @@ export class PagedQueryRoot<
       }
     }
 
-    this.#onRows(this.#allPagesData())
+    this.#publishPages()
     if (
       !terminalError &&
       !state.isFetching &&
@@ -410,6 +424,15 @@ export class PagedQueryRoot<
   }
 
   loadMore(graph?: QueryGraphRef): void {
+    if (
+      this.#reconcile.phase === 'idle' &&
+      (this.#retained || this.#pages.some(page => page.ref.getPage().hiddenRows))
+    ) {
+      // An offset based on a short page would skip a survivor. Repair the
+      // loaded pages before using their continuations again.
+      for (const page of this.#pages) page.ref.refetch({ graph })
+      return
+    }
     if (this.#reconcile.phase === 'failed') {
       // Retry the failed rebuild: page zero fetching restarts it at the depth
       // it was rebuilding.
@@ -487,8 +510,12 @@ export class PagedQueryRoot<
   }
 
   metadata(): RootMetadata {
+    // A pending loadMore has no continuation yet. The previous page
+    // still describes the prefix the reader can see and retry.
+    const tail = this.#pages.at(-1)
+    const last = tail?.ref.getSnapshot()?.status === 'success' ? tail : this.#pages.at(-2)
     return {
-      continuation: this.#pages.at(-1)?.ref.getPage().continuation ?? { kind: 'done' },
+      continuation: last?.ref.getPage().continuation ?? { kind: 'done' },
       total: this.#computeTotal(),
     }
   }
@@ -561,6 +588,8 @@ export class PagedQueryRoot<
   }
 
   teardown(): void {
+    this.#removalUnsub?.()
+    this.#retained = undefined
     this.#cursorEventUnsub?.()
     this.#cursorEventUnsub = null
     this.#cursorInvalidationUnsub?.()
@@ -610,7 +639,7 @@ export class PagedQueryRoot<
 
     this.#reconcile = { phase: 'idle' }
     this.#hasMoreSticky = continuation.kind !== 'done'
-    this.#onRows(this.#allPagesData())
+    this.#publishPages()
     this.#onChange()
   }
 
@@ -637,8 +666,20 @@ export class PagedQueryRoot<
     this.#pages.length = Math.min(1, this.#pages.length)
   }
 
+  #publishPages(): void {
+    const retained = this.#retained
+    if (
+      retained &&
+      this.#reconcile.phase === 'idle' &&
+      this.#pages.every(page => (page.ref.getPage().sentAt ?? 0) > retained.removedAt)
+    )
+      this.#retained = undefined
+    this.#onRows(this.#allPagesData())
+  }
+
   /** Concatenate all settled pages, preserving identity until a page ref changes. */
   #allPagesData(): unknown[] {
+    if (this.#retained) return this.#retained.rows
     if (this.#reconcile.phase !== 'idle') return this.#reconcile.rows
 
     const refs: unknown[] = []

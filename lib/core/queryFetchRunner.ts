@@ -6,6 +6,7 @@ import type { FetchReason, TraceCause } from './events.js'
 import type { StoreResponse } from './fetchCommit.js'
 import type { FetchEventJournal } from './fetchRebase.js'
 import type { LocalAnswer } from './localQueryRead.js'
+import { queryPolicy } from './queryMaintenance.js'
 import type { QueryTelemetry } from './queryTelemetry.js'
 import {
   entityKey,
@@ -95,6 +96,7 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   readonly clock: Clock
   readonly telemetry: QueryTelemetry
   readonly fetchEventJournal: FetchEventJournal
+  flushPendingEvents(serviceName: string): void
   getExecution(queryId: string): FetchExecution | undefined
   getQuery(queryId: string): Query<unknown, TMeta, unknown> | undefined
   getService(serviceName: string): ServiceState<TMeta> | undefined
@@ -272,6 +274,10 @@ export class QueryFetchRunner<
       const answered = await (local?.response ?? this.#fetch(queryId))
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt
+      // A live answer must see removals already received, including those
+      // waiting for the batch timer. Flushing can release the query.
+      if (queryPolicy(query.maintenance).responseMode !== 'snapshot')
+        this.#host.flushPendingEvents(trace.serviceName)
       const current = this.#host.getQuery(queryId)
       // A local answer is read again at commit: the pending create it came from may
       // have settled or failed meanwhile. The re-read already reflects every event
@@ -377,7 +383,9 @@ export class QueryFetchRunner<
     const { desc, config } = query
 
     if (desc.method === 'get') {
-      return this.#host.adapter.get(desc.serviceName, desc.resourceId, desc.params as TParams)
+      return this.#host.adapter.get(desc.serviceName, desc.resourceId, desc.params as TParams, {
+        allowFindByIds: queryPolicy(query.maintenance).canUseIdFilter,
+      })
     }
     if (desc.page) {
       const pageSource = this.#host.adapter.pageSource?.(desc.serviceName)
@@ -430,13 +438,15 @@ export class QueryFetchRunner<
     for (const key of new Set([...query.rows.ids, ...replica.overlay.keys()])) {
       const entity = listed.has(key)
         ? undefined
-        : (replica.getSynced(key) ?? service.entities.get(key))
+        : (replica.getBase(key) ?? service.entities.get(key))
       const id = entity === undefined ? undefined : this.#host.adapter.getId(entity)
       if (id !== undefined) unlisted.set(key, id)
     }
     if (unlisted.size === 0) return result
 
     const missing = () => new Set(unlisted.keys())
+    if (!queryPolicy(query.maintenance).canUseIdFilter)
+      return { ...result, omissions: { kind: 'unknown', ids: missing() } }
     if (!this.#host.adapter.findByIds)
       return { ...result, omissions: { kind: 'removed', ids: missing() } }
     let found: unknown[]

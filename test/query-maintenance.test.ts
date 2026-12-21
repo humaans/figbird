@@ -4,8 +4,14 @@ import { compileQueryMaintenance, queryPolicy } from '../lib/core/queryMaintenan
 import type { QueryConfig, QueryDescriptor } from '../lib/core/queryTypes.js'
 import { compareValues } from '../lib/core/sort.js'
 
-// Preserve the rules that preceded the compiler as an independent equivalence oracle.
-test('compiled policies preserve the original rules in all 1,024 combinations', t => {
+test('adapter operator names cannot turn built-in projections or windows into ordinary reads', t => {
+  const options = { localOperators: new Set(['$select', '$limit']) }
+  t.true(explainQueryNode({ $select: ['id'] }, options).isProjection)
+  t.is(explainQueryNode({ $limit: 1 }, options).class, 'server-window')
+})
+
+// Exercise every combination of read, freshness and realtime policy.
+test('compiled policies agree across all 1,024 combinations', t => {
   const methods = ['get', 'find'] as const
   const realtimeModes: QueryConfig['realtime'][] = [undefined, 'merge', 'refetch', 'disabled']
   const fetchPolicies: QueryConfig['fetchPolicy'][] = [
@@ -47,9 +53,17 @@ test('compiled policies preserve the original rules in all 1,024 combinations', 
                 defaultSort: undefined,
                 compare: compareValues,
                 localOperators: new Set(),
+                isDraft: () => false,
+                isIdField: field => field === 'id',
                 matcher: () => () => true,
               })
               const { classification, isProjection } = maintenance
+              const getParams = method === 'get' && Object.keys(query).length > 0
+              if (getParams) t.is(classification, 'server-authoritative')
+              t.is(
+                isProjection,
+                server || getParams || '$select' in query || '$unknown' in query || '$or' in query,
+              )
               const serverMaintained =
                 classification === 'server-window' || classification === 'server-authoritative'
               const fetchOwned =
@@ -80,6 +94,7 @@ test('compiled policies preserve the original rules in all 1,024 combinations', 
               t.deepEqual(
                 queryPolicy(maintenance),
                 {
+                  canUseIdFilter: !isProjection,
                   filterKeys: Object.keys(query).filter(
                     key => !['$limit', '$skip', '$sort'].includes(key),
                   ),
@@ -87,6 +102,7 @@ test('compiled policies preserve the original rules in all 1,024 combinations', 
                     classification !== 'get'
                       ? explainQueryNode(query, {
                           server,
+                          getParams,
                           allPages: method === 'get' || allPages,
                           localOperators: new Set(),
                           snapshot: realtime === 'disabled',
@@ -94,8 +110,7 @@ test('compiled policies preserve the original rules in all 1,024 combinations', 
                       : [],
                   responseMode,
                   rowSource: ownsValues ? 'values' : 'entities',
-                  mergeEvents:
-                    realtime === 'merge' && !(method === 'find' && fetchPolicy === 'network-only'),
+                  mergeEvents: realtime === 'merge',
                   replayVisibleEvents:
                     realtime === 'refetch' || fetchPolicy === 'network-only' || serverMaintained,
                   refetchEvents: realtime === 'refetch',

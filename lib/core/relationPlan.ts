@@ -1,19 +1,15 @@
 import type { QueryAST } from './queryBuilder.js'
 import {
   explainQueryNode,
-  planRootPagination,
   rootAllPages,
   rootServerReasons,
   type ClassificationReason,
   type ExplainNode,
   type QueryNodeClass,
 } from './queryClassification.js'
-import {
-  relationalFilterServerReasons,
-  relationRefinementServerReasons,
-} from './relationalFilters.js'
+import { planRelationalFilters, relationRefinementServerReasons } from './relationalFilters.js'
 import { resolveServicePath, type RelationshipDef, type Schema } from './schema.js'
-import type { FindDescriptor, FindQueryConfig } from './queryTypes.js'
+import { isPlainGet, type FindDescriptor, type FindQueryConfig } from './queryTypes.js'
 
 type RelationValue = string | number
 
@@ -210,26 +206,26 @@ export function compileRelations(
 export function explainQuery(
   ast: QueryAST,
   schema: Schema,
-  localOperatorsFor: (serviceName: string) => ReadonlySet<string>,
+  localOperators: ReadonlySet<string>,
   hasNativePagination: (serviceName: string) => boolean,
 ): ExplainNode[] {
   const snapshot = Boolean(ast.snapshot)
+  const relations = compileRelations(ast, schema, snapshot ? 'disabled' : 'merge')
   const rootReasons = rootServerReasons(
     Boolean(ast.server),
-    relationalFilterServerReasons(schema, ast),
+    planRelationalFilters(schema, ast, relations, localOperators).reasons,
   )
-  const pagination =
-    ast.kind === 'paginate'
-      ? planRootPagination(hasNativePagination(ast.service), rootReasons)
-      : null
-  const serverReasons = pagination?.serverReasons ?? rootReasons
+  const nativePage = ast.kind === 'paginate' && hasNativePagination(ast.service)
   const root = explainQueryNode(ast.query, {
-    server: serverReasons.length > 0,
-    serverReasons,
-    allPages: rootAllPages(ast.kind),
-    localOperators: localOperatorsFor(ast.service),
+    server: rootReasons.length > 0,
+    getParams: ast.kind === 'get' && !isPlainGet({ query: ast.query }),
+    operators: schema.services[ast.service]?.queryOperators,
+    serverReasons: rootReasons,
+    allPages: ast.kind === 'get' || rootAllPages(ast.kind),
+    localOperators,
     snapshot,
-    paginatedRoot: pagination?.kind === 'offset',
+    nativePage,
+    paginatedRoot: ast.kind === 'paginate' && !nativePage,
   })
   const nodes: ExplainNode[] = [
     {
@@ -241,7 +237,7 @@ export function explainQuery(
       realtime: realtime(root.class),
     },
   ]
-  visit(compileRelations(ast, schema, snapshot ? 'disabled' : 'merge'))
+  visit(relations)
   return nodes
 
   function realtime(classification: QueryNodeClass): ExplainNode['realtime'] {
@@ -251,9 +247,10 @@ export function explainQuery(
   function explain(plan: RelationQueryPlan) {
     return explainQueryNode(plan.query, {
       server: plan.config.server,
+      operators: schema.services[plan.service]?.queryOperators,
       serverReasons: plan.serverReasons,
       allPages: plan.config.allPages,
-      localOperators: localOperatorsFor(plan.service),
+      localOperators,
     })
   }
 

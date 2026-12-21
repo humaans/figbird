@@ -1,5 +1,19 @@
 # Figbird Changelog
 
+## 0.27.0
+
+- Gets with request parameters now fetch their own result and refetch on changes to that ID. You can remove `.server()` from these reads.
+- Declare local predicates and server-only find parameters once per service with `.operators()`, or use `service().server()` for all its reads.
+- **Breaking** — Move adapter `byService` entries to `service().operators()`. Global operator functions stay on the adapter.
+- Custom predicates wait for a complete row during optimistic writes. Pass `optimisticItem` to supply one immediately.
+- Writes with a nonempty `params.query` now refresh affected reads so partial replies cannot replace complete rows.
+- Existing views keep successful optimistic edits when verification returns stale data or a later write fails.
+- Batch creates apply complete results even when other rows need a refresh.
+- Projected lists and windows hide confirmed deletions even when a refresh fails.
+- Reading a related record now refreshes filters that depend on its server-computed fields.
+- Server-only reads and `$select` keep their last server answer during optimistic edits.
+- Live `network-only` lists now respond to realtime events.
+
 ## 0.26.2
 
 - TypeScript now preserves the query kind after `.snapshot()`, including single-record reads and pagination controls.

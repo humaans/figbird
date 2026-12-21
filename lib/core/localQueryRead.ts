@@ -46,8 +46,7 @@ export interface CacheSeed<TMeta> {
 
 /**
  * The cached row a get would return, when local state can decide that. Null
- * whenever the local answer would be an error (missing row or failed predicate)
- * so the server's real error shape is preserved.
+ * for a missing row or a request that needs its own server answer.
  */
 function cachedGetRow<TMeta extends Record<string, unknown>>(
   query: ReadableQuery<TMeta>,
@@ -64,10 +63,6 @@ function cachedGetRow<TMeta extends Record<string, unknown>>(
   const entity = service?.entities.get(entityKey(desc.resourceId))
   if (!service || entity === undefined) return null
 
-  const q = queryOfParams(desc.params)
-  if (q && Object.keys(q).length > 0 && query.maintenance.matchesLocal(entity) !== true) {
-    return null
-  }
   return { service, id: desc.resourceId, entity }
 }
 
@@ -233,6 +228,7 @@ function pinnedIds<TMeta extends Record<string, unknown>>(
   query: ReadableQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
 ): { field: string; ids: ItemId[] } | null {
+  if (!queryPolicy(query.maintenance).canUseIdFilter) return null
   const isId = (value: unknown): value is ItemId =>
     typeof value === 'string' || typeof value === 'number'
   for (const [field, value] of Object.entries(queryOfParams(query.desc.params) ?? {})) {

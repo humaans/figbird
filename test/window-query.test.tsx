@@ -23,7 +23,7 @@ import {
   type PagerPage,
   type PagerView,
 } from '../lib/core/windowQueryPager.js'
-import { TestClock } from './clock.js'
+import { flushTasks, TestClock } from './clock.js'
 import { dom, it } from './dom.js'
 import { createTestApp } from './helpers.js'
 
@@ -2273,4 +2273,236 @@ test('window query: a relation failing during cursor revalidation keeps the reva
     [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
     [99, 1, 2, 3],
   )
+})
+
+test('a locally removed cursor row leaves a gap while the server refills the page', async t => {
+  const rows = makeRows(4)
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.window(app.figbird.q.items.server(), {
+    pageSize: 1,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 1 }
+  const read = readSettledWindow(ref, range)
+  t.teardown(read.unsubscribe)
+  t.is((await read.promise).data.get(0)?.id, 1)
+  const release = app.holdNextCursor(null)
+  app.replaceRows(rows.slice(1))
+  app.emit('removed', rows[0]!)
+  const pending = ref.getSnapshot(range)
+  app.failWith(new Error('offline'))
+  release()
+  await flushTasks()
+  const failed = ref.getSnapshot(range)
+  t.is(pending.status, 'success')
+  t.false(pending.data.has(0))
+  t.is(failed.status, 'success')
+  t.is(failed.error?.message, 'offline')
+  app.failWith(null)
+  ref.refetch()
+  await flushTasks()
+  t.is(ref.getSnapshot(range).data.get(0)?.id, 2)
+})
+
+for (const index of [0, 1, 2, 3])
+  test(`a projected window hides the deleted row at index ${index} offline`, async t => {
+    const rows = makeRows(6)
+    const app = createCursorWindowApp(rows)
+    t.teardown(() => app.figbird.dispose())
+    const ref = app.figbird.window(app.figbird.q.items.server(), {
+      pageSize: 2,
+      preloadPages: 0,
+      maxPages: 3,
+    })
+    const range = { start: 0, end: 4 }
+    const read = readSettledWindow(ref, range)
+    t.teardown(read.unsubscribe)
+    t.is((await read.promise).data.get(3)?.id, 4)
+    app.failWith(new Error('offline'))
+    const next = rows.filter((_, i) => i !== index)
+    app.replaceRows(next)
+    app.emit('removed', rows[index]!)
+    await flushTasks()
+    const state = ref.getSnapshot(range)
+    t.is(state.total, 6)
+    t.deepEqual(
+      [...state.data.values()],
+      rows.slice(0, 4).filter((_, i) => i !== index),
+    )
+    app.failWith(null)
+    ref.refetch()
+    await flushTasks()
+    t.deepEqual([...ref.getSnapshot(range).data.values()], next.slice(0, 4))
+    t.is(ref.getSnapshot(range).total, 5)
+  })
+
+test('a projected offset window uses the server total across repeated deletions', async t => {
+  const rows = makeRows(6)
+  const { figbird, feathers } = createTestApp(
+    schema,
+    { items: { data: keyed(rows) } },
+    { queryAwareFind: true },
+  )
+  t.teardown(() => figbird.dispose())
+  const items = feathers.service('items')
+  const live = figbird.window(figbird.q.items.server(), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const snapshot = figbird.window(figbird.q.items.server().snapshot(), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  for (const ref of [live, snapshot]) {
+    const read = readSettledWindow(ref, range)
+    t.teardown(read.unsubscribe)
+    t.is((await read.promise).total, 6)
+  }
+  const find = items.find.bind(items)
+  items.find = async () => {
+    throw new Error('offline')
+  }
+  for (const id of [1, 3, 1]) {
+    delete items.data[id]
+    items.emit('removed', { id })
+    await flushTasks()
+  }
+  t.deepEqual(
+    [...live.getSnapshot(range).data.values()].map(row => row.id),
+    [2, 4],
+  )
+  t.is(live.getSnapshot(range).total, 6)
+  t.is(snapshot.getSnapshot(range).total, 6)
+  t.deepEqual([...snapshot.getSnapshot(range).data.keys()], [0, 1, 2, 3])
+  items.find = find
+  live.refetch()
+  await flushTasks()
+  t.is(live.getSnapshot(range).total, 4)
+  t.deepEqual(
+    [...live.getSnapshot(range).data.values()].map(row => row.id),
+    [2, 4, 5, 6],
+  )
+})
+
+test('a projected window with a failed refill keeps relations live across pages', async t => {
+  const { figbird, feathers } = createTestApp(
+    schema,
+    {
+      items: { data: keyed(makeRows(5)) },
+      owners: { data: { 1: { id: 1, name: 'Ada' }, 2: { id: 2, name: 'Bea' } } },
+    },
+    { queryAwareFind: true },
+  )
+  t.teardown(() => figbird.dispose())
+  const items = feathers.service('items')
+  const owners = feathers.service('owners')
+  const ref = figbird.window(figbird.q.items.server().related('owner'), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  const read = readSettledWindow(ref, range)
+  t.teardown(read.unsubscribe)
+  t.is((await read.promise).data.get(3)?.owner?.name, 'Bea')
+  items.find = async () => {
+    throw new Error('offline')
+  }
+  items.emit('removed', { id: 1 })
+  await flushTasks()
+  owners.emit('patched', { id: 2, name: 'Cara' })
+  await flushTasks()
+  const data = ref.getSnapshot(range).data
+  t.deepEqual(
+    [...data.values()].map(row => [row.id, row.owner?.name]),
+    [
+      [2, 'Cara'],
+      [3, 'Ada'],
+      [4, 'Cara'],
+    ],
+  )
+})
+
+test('a projected window shows a moved row once when only its new page refreshes', async t => {
+  const { figbird, feathers } = createTestApp(
+    schema,
+    { items: { data: keyed(makeRows(6)) } },
+    { queryAwareFind: true },
+  )
+  t.teardown(() => figbird.dispose())
+  const items = feathers.service('items')
+  const ref = figbird.window(figbird.q.items.server(), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  const read = readSettledWindow(ref, range)
+  t.teardown(read.unsubscribe)
+  await read.promise
+  const find = items.find.bind(items)
+  items.find = async params => {
+    if (params?.query?.$skip) throw new Error('second page offline')
+    return find(params)
+  }
+  delete items.data[1]
+  items.emit('removed', { id: 1 })
+  await flushTasks()
+  const state = ref.getSnapshot(range)
+  t.is(state.total, 5)
+  t.deepEqual(
+    [...state.data].map(([index, item]) => [index, item.id]),
+    [
+      [0, 2],
+      [1, 3],
+      [3, 4],
+    ],
+  )
+  items.find = find
+  ref.refetch()
+  await flushTasks()
+  t.deepEqual(
+    [...ref.getSnapshot(range).data.values()].map(row => row.id),
+    [2, 3, 4, 5],
+  )
+})
+
+test('a deletion follows a moved ID across both cursor generations during a rebuild', async t => {
+  const rows = makeRows(6)
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.window(app.figbird.q.items.server(), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  const read = readSettledWindow(ref, range)
+  t.teardown(read.unsubscribe)
+  t.is((await read.promise).data.get(2)?.id, 3)
+  const releaseTail = app.holdNextCursor('cursor:2')
+  const moved = rows[2]!
+  const rest = rows.filter(row => row.id !== moved.id)
+  app.replaceRows([moved, ...rest])
+  ref.refetch()
+  await flushTasks()
+  t.is(ref.getSnapshot(range).data.get(0)?.id, 3)
+  const releaseRoot = app.holdNextCursor(null)
+  app.replaceRows(rest)
+  app.emit('removed', moved)
+  await flushTasks()
+  const pending = ref.getSnapshot(range)
+  releaseRoot()
+  releaseTail()
+  await flushTasks()
+  t.false([...pending.data.values()].some(row => row.id === 3))
+  t.is(pending.data.get(3)?.id, 4)
+  t.is(pending.total, 6)
+  t.deepEqual([...ref.getSnapshot(range).data.values()], rest.slice(0, 4))
+  t.is(ref.getSnapshot(range).total, 5)
 })

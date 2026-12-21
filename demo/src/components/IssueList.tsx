@@ -110,7 +110,7 @@ export function IssueListPane() {
           <button
             className={`chip${highPriority ? ' active' : ''}`}
             onClick={toggleHighPriority}
-            title='Custom $priorityBand operator (priority ≥ 70) registered on FeathersAdapter'
+            title='Custom $priorityBand operator (priority ≥ 70) declared on the issues service'
           >
             high priority
           </button>
@@ -137,8 +137,8 @@ export function IssueListPane() {
             Team chips filter by <code>'assignee.teamId'</code> — a field on the <em>related</em>{' '}
             user, resolved with a join on the server and evaluated against the entity cache locally.{' '}
             <strong>high priority</strong> sends <code>$priorityBand: 'high'</code>, a custom filter
-            registered on the adapter. Figbird can check the score locally. A full page may still
-            need the server to tell it which issue belongs at the boundary.
+            declared in the issues schema. Figbird can check the score locally. A full page may
+            still need the server to tell it which issue belongs at the boundary.
           </Explain>
         </div>
       </div>
@@ -343,7 +343,7 @@ function formatFilterSnippet(filters: ListFilters, teams: readonly Team[]): stri
         ]
       : []),
     ...(filters.highPriority
-      ? [`  $priorityBand: 'high', // custom operator registered on FeathersAdapter`]
+      ? [`  $priorityBand: 'high', // custom operator declared on the issues service`]
       : []),
   ]
   return lines.length > 0

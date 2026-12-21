@@ -1,5 +1,7 @@
 import {
   entityKey,
+  isIdOnlyPayload,
+  queryOfParams,
   type EventType,
   type ItemId,
   type MutationDescriptor,
@@ -27,8 +29,8 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
   lastPresent: unknown | null
   entries: TEntry[]
   running: boolean
-  /** Confirmed row at dispatch. Null while waiting for transport, including transaction peers. */
-  inFlight: { base: unknown; sentAt: number } | null
+  /** Confirmed row and rollback point at dispatch. Null while waiting for transport, including transaction peers. */
+  inFlight: { confirmed: unknown; base: unknown; sentAt: number } | null
   /** The running entry during which realtime reported the row removed. */
   removedDuring: TEntry | undefined
   hiddenMembers: NonNullable<ProcessedProjectionEvent['hiddenMembers']>
@@ -37,6 +39,21 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
 }
 
 export type MutationOutcome = { ok: true; item: unknown } | { ok: false; error: Error }
+
+/** A write may succeed without returning an ordinary record. Keep the
+ * transport result for its caller and recheck the cache independently. */
+export function needsMutationRead(
+  desc: MutationDescriptor,
+  item: unknown,
+  getId: (item: unknown) => ItemId | undefined,
+): boolean {
+  if (desc.method === 'remove') return false
+  return (
+    getId(item) === undefined ||
+    isIdOnlyPayload(item) ||
+    Object.values(queryOfParams(desc.params) ?? {}).some(value => value !== undefined)
+  )
+}
 
 export interface LaneSettlement<TEntry extends MutationLaneEntry> {
   visibleEvent: ProcessedServerEvent | ProcessedProjectionEvent | null
@@ -72,13 +89,21 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   }
 
   get(serviceName: string, id: ItemId): MutationLane | undefined {
-    return this.#lanes.get(this.#key(serviceName, id))
+    return this.#lanes.get(this.keyFor(serviceName, id))
+  }
+
+  /** A rejected batch removes the base of any overlapping patch. */
+  rebaseAfterRejectedCreate(serviceName: string, id: ItemId): void {
+    const lane = this.#lanes.get(this.keyFor(serviceName, id))
+    if (!lane) return
+    lane.lastPresent =
+      this.#replica(serviceName).project(entityKey(id), lane.entries, this.#getId) ?? null
   }
 
   hasOptimisticCreate(serviceName: string, id: ItemId): boolean {
     return (
       this.#lanes
-        .get(this.#key(serviceName, id))
+        .get(this.keyFor(serviceName, id))
         ?.entries.some(entry => entry.optimistic && entry.desc.method === 'create') ?? false
     )
   }
@@ -89,11 +114,11 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   }
 
   ensure(serviceName: string, id: ItemId): MutationLane {
-    const key = this.#key(serviceName, id)
+    const key = this.keyFor(serviceName, id)
     let lane = this.#lanes.get(key)
     if (lane) return lane
 
-    const cached = this.#replica(serviceName).getSynced(entityKey(id))
+    const cached = this.#replica(serviceName).getBase(entityKey(id))
     lane = {
       key,
       serviceName,
@@ -116,7 +141,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     state.entries.push(entry)
     const change = this.#reproject(
       state,
-      this.#replica(state.serviceName).getVisible(entityKey(state.id)),
+      this.#replica(state.serviceName).getProjected(entityKey(state.id)),
     )
     if (entry.optimistic && change) {
       this.#projectedEntries.add(entry)
@@ -144,7 +169,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     entry.desc = desc
     const change = this.#reproject(
       state,
-      this.#replica(state.serviceName).getVisible(entityKey(state.id)),
+      this.#replica(state.serviceName).getProjected(entityKey(state.id)),
     )
     if (entry.optimistic && change) {
       this.#projectedEntries.add(entry)
@@ -165,7 +190,12 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const state = this.#lanes.get(lane.key)
     if (state === lane && state.entries[0] === entry && state.running) {
       const replica = this.#replica(state.serviceName)
-      state.inFlight = { base: replica.getSynced(entityKey(state.id)), sentAt: replica.stamp() }
+      const key = entityKey(state.id)
+      state.inFlight = {
+        confirmed: replica.getSynced(key),
+        base: replica.getBase(key),
+        sentAt: replica.stamp(),
+      }
     }
   }
 
@@ -209,19 +239,30 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const previousItem = replica.getSynced(key) ?? null
     const removedDuring = state.removedDuring === entry
     if (removedDuring) state.removedDuring = undefined
+    // A selected reply can order the write against a full row without
+    // supplying any of that row's fields.
     const reply = outcome.ok ? outcome.item : null
-    const comparable = previousItem !== null && reply != null
-    const older = comparable && this.#isItemStale(previousItem, reply)
+    const partial = outcome.ok && needsMutationRead(entry.desc, reply, this.#getId)
+    const replyId = partial && reply != null ? this.#getId(reply) : undefined
+    const selected = replyId !== undefined && entityKey(replyId) === key && !isIdOnlyPayload(reply)
+    const comparable = previousItem !== null && reply != null && (!partial || selected)
+    const older =
+      (comparable && this.#isItemStale(previousItem, reply)) ||
+      (!partial &&
+        reply != null &&
+        entry.desc.method !== 'remove' &&
+        replica.predatesAcceptedWrite(key, reply, this.#isItemStale))
     // A conflicting event can change the row or just invalidate it. Even
     // a reply matching our own echo cannot settle a later invalidation.
     const ambiguous =
+      !partial &&
       comparable &&
       !older &&
       !removedDuring &&
       entry.desc.method !== 'remove' &&
       inFlight !== null &&
       (replica.pendingInvalidation(key) > inFlight.sentAt ||
-        (!sameValue(inFlight.base, previousItem) &&
+        (!sameValue(inFlight.confirmed, previousItem) &&
           !this.#isItemStale(reply, previousItem) &&
           !sameValue(previousItem, reply)))
     if (ambiguous) replica.invalidateRow(key)
@@ -247,23 +288,32 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     let authoritativeEvent: ProcessedServerEvent | null = null
 
     const hadOverlay = replica.hasOverlay(key)
-    const previous = replica.getVisible(key)
+    const previous = replica.getProjected(key)
     const previousSource = replica.sourceOf(key)
     const superseded =
       entry.desc.method === 'remove' ? replaced : removedDuring || older || ambiguous
     // A create might also be an old echo, and clocks can restart with an ID.
     // Confirm membership from the server after settling the delete.
     const recheck =
+      (partial && !removedDuring) ||
       ambiguous ||
       (outcome.ok && entry.desc.method === 'remove' && (recreation !== undefined || replaced))
 
     if (outcome.ok && !superseded) {
-      const type = MUTATION_EVENT_TYPE[entry.desc.method]
-      const eventItem =
-        entry.desc.method === 'remove' ? (outcome.item ?? state.lastPresent) : outcome.item
-      if (type === 'removed') replica.deleteSynced(key)
-      else replica.writeSynced(key, outcome.item)
-      if (eventItem !== null && eventItem !== undefined) {
+      if (partial) {
+        if (selected) replica.rememberReply(key, reply, this.#isItemStale)
+        if (entry.optimistic) {
+          // Only fall back to comparing overlapping fields when the
+          // confirmed row could be an echo of this write.
+          const newer = comparable && this.#isItemStale(reply, previousItem)
+          replica.acknowledgeWrite(key, entry.desc, this.#getId, newer ? null : inFlight)
+        }
+        replica.invalidateRow(key)
+      } else {
+        const type = MUTATION_EVENT_TYPE[entry.desc.method]
+        const eventItem = entry.desc.method === 'remove' ? (reply ?? state.lastPresent) : reply
+        if (type === 'removed') replica.forget(key)
+        else replica.writeSynced(key, eventItem)
         authoritativeEvent = {
           mode: 'server',
           source: 'mutation',
@@ -309,7 +359,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
   /** A server change retains its origin even when pending edits mask some of its fields. */
   rebase(event: ProcessedServerEvent, previous: unknown): ProcessedServerEvent | null {
     if (this.#lanes.size === 0) return event
-    const state = this.#lanes.get(this.#key(event.serviceName, event.itemId))
+    const state = this.#lanes.get(this.keyFor(event.serviceName, event.itemId))
     if (!state) return event
     // Patches and updates target an existing row even when it was never cached.
     // During a create, a removal with no confirmed row can echo the prior lifetime.
@@ -341,7 +391,10 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     }
     const next = replica.project(event.itemId, state.entries, this.#getId)
     if (next !== undefined) state.lastPresent = next
-    if (next === undefined && previous == null) return null
+    // A server-owned result may be the only copy. With no previous row to
+    // project, no optimistic change has scheduled its refresh.
+    if (next === undefined && previous == null)
+      return event.type === 'removed' && state.lastPresent == null ? event : null
     if (next === previous && !event.membershipOnly) return null
     return {
       ...event,
@@ -349,6 +402,13 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       item: next ?? previous,
       previousItem: previous ?? null,
     }
+  }
+
+  /** A refresh already planned for the last acknowledgement also satisfies
+   * that row's deferred refresh. Later writes still need their own check. */
+  rechecking(serviceName: string, id: ItemId, queryId: string): void {
+    const state = this.#lanes.get(this.keyFor(serviceName, id))
+    if (state && !state.entries.length) state.deferredQueryIds.delete(queryId)
   }
 
   deferQueryIds(laneKey: string, queryIds: Iterable<string>): boolean {
@@ -396,7 +456,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       const replica = this.#replica(serviceName)
       const itemId = entityKey(lane.id)
       const previousItem = replica.getSynced(itemId) ?? null
-      const visible = replica.getVisible(itemId)
+      const visible = replica.getProjected(itemId)
       const cause = [...lane.entries].reverse().find(entry => entry.optimistic)?.cause
       const item = visible ?? lane.lastPresent
       if (item == null) continue
@@ -473,7 +533,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     return state
   }
 
-  #key(serviceName: string, id: ItemId): string {
+  keyFor(serviceName: string, id: ItemId): string {
     return JSON.stringify([serviceName, entityKey(id)])
   }
 }

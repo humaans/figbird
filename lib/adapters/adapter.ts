@@ -112,6 +112,8 @@ export interface Adapter<
     serviceName: string,
     resourceId: string | number,
     params?: TParams,
+    /** False when a find by ID can have different semantics or fields. */
+    options?: { allowFindByIds: boolean },
   ): Promise<QueryResponse<unknown, TMeta | undefined>>
 
   find(serviceName: string, params?: TParams): Promise<QueryResponse<unknown[], TMeta>>
@@ -209,12 +211,6 @@ export interface Adapter<
    */
   customOperators?: readonly string[]
 
-  /**
-   * Optional service-aware custom operator lookup. The returned names include
-   * globally supported operators and operators supported for this service.
-   */
-  customOperatorsFor?(serviceName: string): readonly string[]
-
   // Meta transformation methods
   itemAdded(meta: TMeta): TMeta
   itemRemoved(meta: TMeta): TMeta
@@ -228,17 +224,6 @@ export interface Adapter<
    * its consumers expect those numbers in.
    */
   findMeta(window: { total: number; limit: number; skip: number }): TMeta
-}
-
-/**
- * Resolve the operators an adapter can evaluate for one service, including the
- * legacy global-only contract.
- */
-export function locallySupportedOperators(
-  adapter: Pick<Adapter, 'customOperators' | 'customOperatorsFor'>,
-  serviceName: string,
-): ReadonlySet<string> {
-  return new Set(adapter.customOperatorsFor?.(serviceName) ?? adapter.customOperators ?? [])
 }
 
 // Helper types to extract adapter properties

@@ -5,6 +5,7 @@ import {
   type EntityKey,
   type ItemId,
   type ProcessedCacheEvent,
+  type ProcessedServerEvent,
 } from './queryTypes.js'
 
 /** Maximum retained events per service while one or more fetches are in flight. */
@@ -130,29 +131,14 @@ export function changesToReplay(
   return events.filter(event => latest.has(event.itemId))
 }
 
-export function overlayProjectionItem(
-  responseItem: unknown,
-  event: ProcessedCacheEvent,
-): unknown | undefined {
-  if (event.type === 'removed') return undefined
-  // A server event may carry an unformatted value. The follow-up read owns that field.
-  if (event.mode === 'server') return responseItem
-  if (
-    !responseItem ||
-    typeof responseItem !== 'object' ||
-    Array.isArray(responseItem) ||
-    !event.item ||
-    typeof event.item !== 'object' ||
-    Array.isArray(event.item)
-  ) {
-    return responseItem
+/** A projection owns its fields. Only the last confirmed change for an ID
+ * can rule that ID out of the response. A later create starts a new lifetime. */
+export function confirmedRemovals(events: readonly ProcessedCacheEvent[]): ProcessedServerEvent[] {
+  const removed = new Map<EntityKey, ProcessedServerEvent>()
+  for (const event of events) {
+    if (event.mode !== 'server') continue
+    if (event.type === 'removed') removed.set(event.itemId, event)
+    else removed.delete(event.itemId)
   }
-
-  const response = responseItem as Record<string, unknown>
-  const projected = { ...response }
-  const edit = event.item as Record<string, unknown>
-  for (const key of Object.keys(response)) {
-    if (Object.hasOwn(edit, key)) projected[key] = edit[key]
-  }
-  return projected
+  return [...removed.values()]
 }

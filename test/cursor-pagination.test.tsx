@@ -16,6 +16,8 @@ import {
   type VisibilitySource,
 } from '../lib/index.js'
 import { dom, it } from './dom.js'
+import { flushTasks } from './clock.js'
+import { waitFor } from './helpers.js'
 
 interface Item {
   id: number
@@ -48,12 +50,14 @@ function createCursorApp(
     retryDelay,
     cursorMaxPageSize,
     cursorStability = 'ordering',
+    schema: itemSchema = schema,
   }: {
     visibility?: VisibilitySource
     retry?: number | false
     retryDelay?: number
     cursorMaxPageSize?: number
     cursorStability?: 'ordering' | false
+    schema?: typeof schema
   } = {},
 ) {
   let serverRows = rows
@@ -117,7 +121,7 @@ function createCursorApp(
     },
   })
   const figbird = new Figbird({
-    schema,
+    schema: itemSchema,
     adapter,
     eventBatchInterval: 0,
     reconcileCooldown: 0,
@@ -377,6 +381,27 @@ it('cursor paginate: realtime rebuilds the loaded prefix with a fresh cursor cha
   unmount()
 })
 
+test('an ID-less create refreshes an ordered cursor once, as does a manual service refresh', async t => {
+  const { figbird, feathers, calls, replaceRows } = createCursorApp(makeRows(1))
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.items.orderBy('rank').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  Object.assign(feathers.service('items'), {
+    create: async () => {
+      replaceRows(makeRows(2))
+      return { rank: 2 }
+    },
+  })
+  await figbird.m.items.confirmed.create({ rank: 2 }, { params: { query: { $select: ['rank'] } } })
+  await settle()
+  t.deepEqual(ref.getSnapshot().data, makeRows(2))
+  t.is(calls.length, 2)
+  figbird.refetch('items')
+  await settle()
+  t.is(calls.length, 3)
+})
+
 it('cursor paginate: stable visible updates merge locally; ordering changes rebuild', async t => {
   const { render, unmount, flush, $ } = dom()
   const initialRows = makeRows(7).map(row => ({ ...row, title: `Item ${row.id}` }))
@@ -517,6 +542,53 @@ it('cursor paginate: without a cursor stability contract, visible updates rebuil
 
   t.is(cursorApp.calls.length, callsBeforePatch + 1)
   unmount()
+})
+
+test('a custom operator used only as a sort field preserves cursor reuse', async t => {
+  const initial = { id: 1, rank: 1, title: 'First' }
+  const app = createCursorApp([initial], 3, {
+    schema: createSchema({
+      services: {
+        items: service<ItemService>().operators({
+          rank: limit => row => row.rank >= Number(limit),
+        }),
+      },
+    }),
+  })
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.query(app.figbird.q.items.orderBy('rank').paginate({ pageSize: 3 }))
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  const renamed = { ...initial, title: 'Renamed' }
+  app.replaceRows([renamed])
+  app.emit('patched', renamed)
+  await new Promise(resolve => setImmediate(resolve))
+  t.deepEqual(ref.getSnapshot().data, [renamed])
+  t.is(app.calls.length, 1)
+  t.is(app.figbird.inspectRelational()[0]?.pagination?.realtime, 'merge-or-reconcile')
+})
+
+test('a declared server key prevents cursor reuse even if a field of the same name is unchanged', async t => {
+  const initial = { id: 1, rank: 1, virtualStatus: 'visible' }
+  const app = createCursorApp([initial], 3, {
+    schema: createSchema({
+      services: { items: service<ItemService>().operators({ virtualStatus: 'server' }) },
+    }),
+  })
+  t.teardown(() => app.figbird.dispose())
+  const query = app.figbird.q.items
+    .where({ virtualStatus: 'visible' })
+    .orderBy('rank')
+    .paginate({ pageSize: 3 })
+  const ref = app.figbird.query(query)
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  t.is(app.figbird.inspectRelational()[0]?.pagination?.realtime, 'reconcile')
+  app.replaceRows([])
+  app.emit('patched', { ...initial, title: 'Hidden' })
+  await new Promise(resolve => setImmediate(resolve))
+  t.deepEqual(ref.getSnapshot().data, [])
+  t.is(app.calls.length, 2)
 })
 
 it('cursor paginate: missing server-only inputs make a visible update rebuild', async t => {
@@ -1354,4 +1426,31 @@ test('cursor paginate: loadMore after a remount within staleTime is served from 
 
   t.is(ref.getSnapshot().data?.length, 6)
   t.is(calls.length, 2)
+})
+
+test('a live projected cursor window reconnects only through page zero', async t => {
+  const app = createCursorApp(makeRows(6))
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.window(app.figbird.q.items.server(), {
+    pageSize: 2,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 4 }
+  t.teardown(ref.subscribe(() => {}, { range }))
+  await flushTasks()
+  t.is(ref.getSnapshot(range).data.size, 4)
+  app.calls.length = 0
+  const release = app.holdNextCursor('start')
+  app.emitReconnect()
+  await waitFor(() => app.calls.length > 0, 'reconnect')
+  await flushTasks()
+  const calls = app.calls.map(call => call.query.$after)
+  release()
+  await flushTasks()
+  t.deepEqual(calls, [null])
+  t.deepEqual(
+    app.calls.map(call => call.query.$after),
+    [null, 'cursor:2'],
+  )
 })

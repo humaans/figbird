@@ -85,6 +85,7 @@ export type OptimisticOverlayEntry = { kind: 'upsert'; item: unknown } | { kind:
 export type QueuedEvent = CacheEventBase & {
   mode: 'server'
   source: 'realtime' | 'mutation' | 'fetch'
+  fetchQueryId?: string
   /** For a fetched row, the replica's stamp of the request that returned it. */
   sentAt?: number
 }
@@ -131,6 +132,7 @@ export type ProcessedProjectionEvent = ProcessedEventBase & {
 export type ProcessedServerEvent = ProcessedEventBase & {
   mode: 'server'
   source: 'realtime' | 'mutation' | 'fetch'
+  fetchQueryId?: string
 }
 
 export type ProcessedCacheEvent =
@@ -143,13 +145,23 @@ export function isFetchedValue(event: ProcessedCacheEvent): boolean {
   return event.mode === 'server' && event.source === 'fetch' && event.type !== 'removed'
 }
 
-/** A realtime notification that carries identity but no cacheable entity value. */
+/** A write or realtime notification without a cacheable entity value.
+ * An unknown ID affects every live read, including managed cursor pages. */
 export interface RealtimeInvalidation {
   mode: 'invalidation'
   serviceName: string
-  itemId: EntityKey
+  itemId?: EntityKey
   cause?: TraceCause
 }
+
+export type QueryInvalidation = RealtimeInvalidation | { mode: 'service'; serviceName: string }
+
+/** Apply a confirmed deletion to an accumulated result before its individual
+ * pages change. The root returns the page to notify in the same commit. */
+export type PageRemovalListener = (
+  isRemoved: (row: unknown) => boolean,
+  removedAt: number,
+) => string | undefined
 
 export type QueryStatus = 'loading' | 'success' | 'error'
 
@@ -221,10 +233,7 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
    * them, and answers no other read.
    */
   serverDecided?: boolean | undefined
-  /**
-   * Rows a page hid for the user's own pending write since the server last filled it.
-   * The page is that many rows short, not at the end of its set.
-   */
+  /** Rows hidden since the server answered. A short page need not be the last page. */
   hiddenRows?: number | undefined
   maintenance: QueryMaintenance
   /** Diagnostic projection of the reconciliation scheduler; only the scheduler updates it. */
@@ -248,6 +257,16 @@ export interface ServiceState<TMeta = Record<string, unknown>> {
   itemQueryIndex: Map<EntityKey, Set<string>>
   /** IDs whose last query reference just dropped; drained into QueryStore's unreferenced LRU. */
   droppedEntityIds?: Set<EntityKey>
+}
+
+// Only a plain get can reuse a full row or batch with a find by ids.
+export function isPlainGet(params: unknown): boolean {
+  if (params == null) return true
+  return Object.entries(params).every(([key, value]) =>
+    key === 'query'
+      ? value == null || Object.values(value).every(entry => entry === undefined)
+      : value === undefined,
+  )
 }
 
 /**

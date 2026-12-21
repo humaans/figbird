@@ -1,3 +1,4 @@
+import type { QueryLifecycleConfig } from './queryIdentity.js'
 import {
   explainQueryNode,
   type ClassificationReason,
@@ -5,8 +6,10 @@ import {
   usesFetchOwnedRows,
   type StoredQueryClass,
 } from './queryClassification.js'
+import { isCustomOperator, matchOperators, type ServicePolicy } from './queryOperators.js'
 import { buildComparator, type ValueComparator } from './sort.js'
 import {
+  isPlainGet,
   queryOfParams,
   type MatchResult,
   type PreviousRows,
@@ -23,11 +26,14 @@ export interface QueryMaintenance {
   compare: ((a: unknown, b: unknown) => number) | undefined
   limit: number | undefined
   skip: number
+  /** The server may return request-specific fields. Never publish these rows as entities. */
   isProjection: boolean
 }
 
 /** Immutable execution rules kept out of subscriber-visible query state. */
 interface QueryPolicy {
+  /** A find by ID is interchangeable with an ordinary identity lookup. */
+  canUseIdFilter: boolean
   classificationReasons: readonly Readonly<ClassificationReason>[]
   /** Top-level filter keys, or null when a custom matcher decides which fields matter. */
   filterKeys: readonly string[] | null
@@ -81,74 +87,95 @@ export function compileQueryMaintenance({
   defaultSort,
   compare,
   localOperators,
-  matcher,
+  operators,
+  isDraft,
+  isIdField,
+  matcher: baseMatcher,
 }: {
   desc: QueryDescriptor
-  config: QueryConfig
+  config: QueryConfig & QueryLifecycleConfig
   defaultSort: Record<string, number> | undefined
   compare: ValueComparator
+  operators?: ServicePolicy | undefined
+  isDraft: (item: unknown) => boolean
+  isIdField: (field: string) => boolean
   localOperators: ReadonlySet<string>
   matcher: (query: Record<string, unknown> | undefined) => QueryMaintenance['matches']
 }): QueryMaintenance {
   const query = queryOfParams(desc.params)
   const explanation = explainQueryNode(query, {
     server: config.server,
+    nativePage: desc.method === 'find' && desc.page !== undefined,
+    getParams: desc.method === 'get' && !isPlainGet(desc.params),
+    operators,
     allPages: desc.method === 'get' || ('allPages' in config && config.allPages === true),
     localOperators,
-    snapshot: config.realtime === 'disabled',
+    snapshot: config.realtime === 'disabled' && !config.liveCursorPage,
   })
-  const classification =
-    desc.method === 'get' && explanation.class !== 'server-authoritative'
-      ? 'get'
-      : explanation.class
-  const isProjection = explanation.reasons.some(reason => reason.code === 'select-projection')
+  const { isProjection } = explanation
+  const realtime = config.skip ? 'disabled' : config.realtime
+  // The same proof governs cache seeds, batched gets and omission checks.
+  const canUseIdFilter =
+    !isProjection &&
+    !Array.from(localOperators).some(isIdField) &&
+    !(operators && operators !== 'server' && Object.keys(operators).some(isIdField))
+  const classification = desc.method === 'get' && !isProjection ? 'get' : explanation.class
   const responseMode: FetchResponseMode =
-    config.realtime === 'disabled'
+    realtime === 'disabled' && !(config.liveCursorPage && isProjection)
       ? 'snapshot'
       : isProjection
         ? 'projection'
-        : usesFetchOwnedRows(classification, config.realtime)
+        : usesFetchOwnedRows(classification, realtime)
           ? 'fetch-owned'
           : 'entity'
   const { filters, sort, limit, skip } = splitWindow(query)
   const effectiveSort = sort ?? defaultSort
+  const keys = Object.keys(filters ?? {}).filter(key => filters?.[key] !== undefined)
+  const custom = keys.some(key => isCustomOperator(key, operators, localOperators))
+  const matcher = (input: Record<string, unknown> | undefined): QueryMaintenance['matches'] => {
+    if (!custom) return baseMatcher(input)
+    const match =
+      operators && operators !== 'server'
+        ? matchOperators(input, desc.serviceName, operators, baseMatcher)
+        : baseMatcher(input)
+    // An arbitrary predicate may read any field. Missing fields on a draft
+    // cannot establish either membership or exclusion.
+    return (item, before) => (isDraft(item) ? 'unknown' : match(item, before))
+  }
   // Local reads also serve queries with realtime disabled. Find matchers receive
   // only predicates here, while realtime matchers retain the original query input.
   let localMatcher: ((item: unknown) => MatchResult) | undefined
   const maintenance: QueryMaintenance = {
     classification,
     matches:
-      config.realtime === 'merge' && classification !== 'server-authoritative'
+      realtime === 'merge' && classification !== 'server-authoritative'
         ? matcher(query)
         : () => false,
-    matchesLocal: item =>
-      (localMatcher ??= matcher(desc.method === 'find' ? filters : query))(item),
+    matchesLocal: item => (localMatcher ??= matcher(filters))(item),
     compare: effectiveSort ? buildComparator(effectiveSort, compare) : undefined,
     limit,
     skip,
     isProjection,
   }
   policies.set(maintenance, {
-    filterKeys:
-      'matcher' in config && config.matcher !== undefined ? null : Object.keys(filters ?? {}),
+    canUseIdFilter,
+    filterKeys: config.matcher || custom ? null : keys,
     classificationReasons: Object.freeze(
       (classification !== 'get' ? explanation.reasons : []).map(reason => Object.freeze(reason)),
     ),
     responseMode,
     rowSource:
       responseMode !== 'entity' || config.fetchPolicy === 'network-only' ? 'values' : 'entities',
-    mergeEvents:
-      config.realtime === 'merge' &&
-      !(desc.method === 'find' && config.fetchPolicy === 'network-only'),
+    mergeEvents: realtime === 'merge',
     replayVisibleEvents:
-      config.realtime === 'refetch' ||
+      realtime === 'refetch' ||
       config.fetchPolicy === 'network-only' ||
       isServerMaintained(classification),
-    refetchEvents: config.realtime === 'refetch',
+    refetchEvents: realtime === 'refetch',
     realtimeStrategy:
-      config.realtime === 'disabled'
+      realtime === 'disabled'
         ? 'manual'
-        : config.realtime === 'refetch' || isServerMaintained(classification)
+        : realtime === 'refetch' || isServerMaintained(classification)
           ? 'refetch'
           : 'merge',
   })

@@ -227,7 +227,7 @@ test('a realtime race never widens a $select result with canonical entities', as
   unsubAll()
 })
 
-test('an optimistic patch survives a $select fetch without becoming its lane base', async t => {
+test('an optimistic patch stays on the entity while $select keeps its own server answer', async t => {
   const { figbird, notes } = createApp()
 
   const allRef = figbird.query(figbird.q.notes.all())
@@ -245,7 +245,7 @@ test('an optimistic patch survives a $select fetch without becoming its lane bas
   await settle(60)
 
   t.deepEqual(selectRef.getSnapshot().data, [
-    { id: 1, title: 'Optimistic', updatedAt },
+    { id: 1, title: 'First', updatedAt },
     { id: 2, title: 'Second', updatedAt },
   ])
   t.deepEqual(figbird.getState().get('notes')!.entities.get('1'), {

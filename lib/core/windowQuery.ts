@@ -1,6 +1,7 @@
 import { PageChainSlot } from './pageChain.js'
 import { QueryLifetime } from './queryLifetime.js'
 import { hashObject } from './hash.js'
+import { entityKey, type EntityKey, type PageRemovalListener } from './queryTypes.js'
 import type { QueryAST } from './queryBuilder.js'
 import { RelationalQueryRef, type RelationalQueryHost } from './relationalQuery.js'
 import type { AnySchema, Schema } from './schema.js'
@@ -93,6 +94,7 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   lastUsed: number
   /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
+  revision?: number
   /** Hides the page's rows while it is refetched after a failure. */
   slot: PageChainSlot
 }
@@ -156,6 +158,7 @@ export class WindowQueryRef<
     WindowSubscriber<T>,
     WindowColdRead
   >
+  #removalUnsub: (() => void) | undefined
   #syncScheduled = false
   #notifyScheduled = false
   #hasUnclaimedColdRead = false
@@ -165,6 +168,7 @@ export class WindowQueryRef<
   #pagerEpoch = 0
   #data: ReadonlyMap<number, T> = EMPTY_DATA
   #total: number | undefined
+  #totalSentAt = 0
   // Set while a cursor chain rebuild replaces retired pages: their rows by index,
   // shown until the rebuild settles. The pages it creates are new queries of the new
   // chain generation, so nothing fetched along the old chain reaches them.
@@ -594,6 +598,16 @@ export class WindowQueryRef<
       staleTime,
       holdsRetry: () => this.#lifetime.inUse,
     })
+    if (!this.#removalUnsub && !this.#ast.snapshot) {
+      const service = resolveServicePath(this.#schema, this.#ast.service)
+      const root = this.#host.getState().get(service)?.queries.get(ref.rootQueryId())
+      if (root?.maintenance.isProjection) {
+        this.#removalUnsub = this.#host.queryStore.subscribeToPageRemovals(
+          service,
+          this.#removeRows,
+        )
+      }
+    }
     this.#pageChanged(start, page)
     if (this.#pagerEpoch !== epochBefore) return true
     const current = this.#pages.get(start)
@@ -605,35 +619,62 @@ export class WindowQueryRef<
     )
   }
 
+  // Retired cursor rows can outlive their page subscriptions.
+  #removeRows: PageRemovalListener = isRemoved => {
+    let data: Map<number, T> | undefined
+    for (const [index, item] of this.#data) {
+      if (!isRemoved(item)) continue
+      data ??= new Map(this.#data)
+      data.delete(index)
+    }
+    // A cursor rebuild may still hold the same ID at its former position.
+    if (this.#retired) {
+      for (const [index, item] of this.#retired) {
+        if (isRemoved(item)) this.#retired.delete(index)
+      }
+    }
+    if (!data) return
+    this.#data = data
+    this.#version++
+    this.#scheduleNotify()
+    return this.#pages.values().next().value?.ref.rootQueryId()
+  }
+
   #pageChanged(start: number, expectedPage?: WindowPage<T, S, TParams, TMeta, TQuery>): void {
     const page = this.#pages.get(start)
     if (!page || (expectedPage && page !== expectedPage)) return
     const state = page.ref.getSnapshot()
     // A retry settles with the root fetch alone: a relation failing or loading says
     // nothing about whether the page's rows are the retried ones.
+    const revision = page.ref.rootFetchedRevision()
     const action = page.slot.observe(page.ref.rootState() ?? state, {
-      currentRevision: page.ref.rootFetchedRevision(),
+      currentRevision: revision,
     })
     if (action.kind === 'revalidation-failed') {
       // A retry that fails cannot fall back to the rows the first failure rejected;
       // surface the failure directly, even while a relation is still loading, since
       // the slot is no longer pending.
       page.failure = action.error
-    } else if (action.kind === 'ready' && state.status === 'success') {
+    } else if (
+      action.kind === 'ready' &&
+      state.status === 'success' &&
+      (!this.#removalUnsub || page.revision !== revision)
+    ) {
+      page.revision = revision
       const metadata = page.ref.rootMetadata()
       page.failure = undefined
       const effect = this.#pager.pageSucceeded(
         {
           start,
-          rowCount: state.data.length,
+          rowCount: state.data.length + (metadata.hiddenRows ?? 0),
           ids: state.data.map(item => this.#host.adapter.getId(item)),
           continuation: metadata.continuation,
           total: metadata.total,
-          revision: page.ref.rootFetchedRevision(),
+          revision,
         },
         this.#pagerView,
       )
-      this.#applyPageSuccessEffect(start, effect)
+      this.#applyPageSuccessEffect(start, effect, metadata.sentAt)
     }
     this.#rebuildData()
     this.#version += 1
@@ -644,7 +685,7 @@ export class WindowQueryRef<
     this.#scheduleNotify()
   }
 
-  #applyPageSuccessEffect(start: number, effect: PagerSuccessEffect): void {
+  #applyPageSuccessEffect(start: number, effect: PagerSuccessEffect, sentAt = 0): void {
     if (effect.retire) {
       for (const retiredStart of effect.retire) this.#retirePage(retiredStart)
       this.#pagerEpoch += 1
@@ -653,7 +694,9 @@ export class WindowQueryRef<
       for (const droppedStart of effect.drop) this.#dropPage(droppedStart)
       this.#pagerEpoch += 1
     }
-    if (effect.updateTotal) {
+    // A slower page can still supply rows after a newer request supplied the total.
+    if (effect.updateTotal && sentAt >= this.#totalSentAt) {
+      this.#totalSentAt = sentAt
       this.#total = effect.total
       this.#pagerEpoch += 1
     }
@@ -675,17 +718,31 @@ export class WindowQueryRef<
 
   #rebuildData(): void {
     const data = new Map<number, T>()
-    for (const [index, item] of this.#retired ?? []) {
-      if (index < (this.#total ?? Infinity)) data.set(index, item)
+    // Independent refills can temporarily put the same ID on two pages.
+    // Prefer active pages to rows retained during a cursor rebuild.
+    const seen = this.#removalUnsub ? new Set<EntityKey>() : undefined
+    const put = (index: number, item: T) => {
+      if (seen) {
+        const id = this.#host.adapter.getId(item)
+        if (id !== undefined) {
+          const key = entityKey(id)
+          if (seen.has(key)) return
+          seen.add(key)
+        }
+      }
+      data.set(index, item)
     }
     const pages = Array.from(this.#pages.values()).sort((a, b) => a.start - b.start)
     for (const page of pages) {
       if (page.failure || page.slot.isPending) continue
       const state = page.ref.getSnapshot()
       if (state.status !== 'success') continue
-      state.data.forEach((item, index) => data.set(page.start + index, item))
+      state.data.forEach((item, index) => put(page.start + index, item))
     }
-    this.#data = data
+    for (const [index, item] of this.#retired ?? []) {
+      if (!data.has(index) && index < (this.#total ?? Infinity)) put(index, item)
+    }
+    this.#data = this.#retired ? new Map([...data].sort(([a], [b]) => a - b)) : data
   }
 
   #settleColdReads(): void {
@@ -755,7 +812,9 @@ export class WindowQueryRef<
       start,
       status: page.slot.isPending ? 'loading' : page.failure ? 'error' : state.status,
       rowCount:
-        state.status === 'success' && !page.slot.isPending && !page.failure ? state.data.length : 0,
+        state.status === 'success' && !page.slot.isPending && !page.failure
+          ? state.data.length + (page.ref.rootMetadata().hiddenRows ?? 0)
+          : 0,
     }
   }
 
@@ -870,12 +929,15 @@ export class WindowQueryRef<
   }
 
   #cleanup(): void {
+    this.#removalUnsub?.()
+    this.#removalUnsub = undefined
     for (const page of this.#pages.values()) page.unsubscribe()
     this.#pages.clear()
     this.#pager.reset()
     this.#retired = null
     this.#data = EMPTY_DATA
     this.#total = undefined
+    this.#totalSentAt = 0
     this.#snapshotCache.clear()
     this.#hasUnclaimedColdRead = false
     this.#cleanupFromOwnerUnmount = false

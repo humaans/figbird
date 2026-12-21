@@ -12,11 +12,12 @@ import type { MatcherContext, PageSource } from '../adapters/adapter.js'
 import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMaintenance.js'
 import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
-import { planRootPagination, rootAllPages, rootServerReasons } from './queryClassification.js'
+import { explainQueryNode, rootAllPages, rootServerReasons } from './queryClassification.js'
 import type { QueryRef } from './queryRef.js'
 import { queryIdentityKey, type QueryLifecycleConfig } from './queryIdentity.js'
 import type {
   MatchResult,
+  PageRemovalListener,
   ProcessedCacheEvent,
   QueryConfig,
   QueryDescriptor,
@@ -34,11 +35,7 @@ import {
   type RootSource,
 } from './relationalQueryRoots.js'
 import { createRelationAssembler, type AssembledRelationData } from './relationalAssembly.js'
-import {
-  createRelationalFilterMatcher,
-  hasRelationalFilter,
-  relationalFilterServerReasons,
-} from './relationalFilters.js'
+import { createRelationalFilterMatcher, planRelationalFilters } from './relationalFilters.js'
 import type { AnySchema, Schema } from './schema.js'
 import { resolveServicePath } from './schema.js'
 import type { ValueComparator } from './sort.js'
@@ -68,9 +65,11 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
   }
   clock: Clock
   queryStore: RelationalFilterInvalidationStore & {
+    subscribeToPageRemovals(serviceName: string, fn: PageRemovalListener): () => void
     isObservabilityActive(): boolean
     getFetchedRevision(queryId: string): number
     readonly fetchRevision: number
+    readonly localOperators: ReadonlySet<string>
     readonly boundaryFailures: BoundaryFailures
     /** The instance's value comparator, shared with every store-side sort. */
     readonly compare: ValueComparator
@@ -223,6 +222,7 @@ export class RelationalQueryRef<
   #rootOverride: RelationalRootOverride | null
   #singleRootRef: QueryRef<unknown[], unknown, TMeta> | null = null
   #relationPlans: RelationPlan[]
+  #filters: ReturnType<typeof planRelationalFilters>
 
   constructor(
     host: RelationalQueryHost<TParams, TMeta, TQuery>,
@@ -235,6 +235,12 @@ export class RelationalQueryRef<
     this.#ast = ast
     this.#schema = schema
     this.#relationPlans = compileRelations(ast, schema, ast.snapshot ? 'disabled' : 'merge')
+    this.#filters = planRelationalFilters(
+      schema,
+      ast,
+      this.#relationPlans,
+      host.queryStore.localOperators,
+    )
     this.#queryId = `rq/${hashObject(options?.root ? { ast, root: options.root } : ast)}`
     this.#onIdle = options?.onIdle ?? null
     this.#onLeaseExpired = options?.onLeaseExpired ?? null
@@ -324,6 +330,11 @@ export class RelationalQueryRef<
   rootState(): QueryState<unknown[], TMeta> | undefined {
     if (this.#ast.kind === 'paginate') return undefined
     return this.#singleRootQueryRef().getSnapshot()
+  }
+
+  /** @internal Store identity of a window page, independent of its relations. */
+  rootQueryId(): string {
+    return this.#singleRootQueryRef().hash()
   }
 
   /** @internal Revision of the underlying single root query's last committed fetch (0 before first). */
@@ -655,17 +666,22 @@ export class RelationalQueryRef<
     }
 
     if (this.#ast.kind === 'paginate') {
-      const { serviceName, matcherConfig, rootReasons, server } = this.#rootQueryContext()
+      const { serviceName, matcherConfig, rootReasons } = this.#rootQueryContext()
+      const operators = this.#schema.services[this.#ast.service]?.queryOperators
+      const { localOperators } = this.#host.queryStore
+      const server =
+        rootReasons.length > 0 ||
+        explainQueryNode(this.#ast.query, { operators, localOperators }).class ===
+          'server-authoritative'
       const { pageSize, includeTotal } = this.#ast
       const pageSource = this.#host.adapter.pageSource?.(serviceName)
-      const paginationPlan = planRootPagination(pageSource !== undefined, rootReasons)
-      const sequential = paginationPlan.kind === 'sequential'
+      const sequential = pageSource !== undefined
       const cursorRealtime =
         sequential &&
         pageSource?.cursorStability === 'ordering' &&
         !server &&
         !this.#ast.snapshot &&
-        cursorQueryCanKeepPrefix(this.#ast.query)
+        cursorQueryCanKeepPrefix(this.#ast.query, operators, localOperators)
           ? {
               subscribe: (fn: (event: ProcessedCacheEvent) => void) =>
                 this.#host.queryStore.subscribeToProcessedEvents(event => {
@@ -687,7 +703,6 @@ export class RelationalQueryRef<
                   if (event.serviceName === serviceName) fn()
                 }),
               canKeepPrefix: (event: ProcessedCacheEvent) =>
-                !server &&
                 (event.type === 'patched' || event.type === 'updated') &&
                 event.previousItem !== null &&
                 cursorQueryInputsUnchanged(this.#ast.query, event.previousItem, event.item),
@@ -700,11 +715,9 @@ export class RelationalQueryRef<
         sequential,
         realtime: this.#ast.snapshot
           ? 'manual'
-          : sequential && !cursorRealtime
+          : server || (sequential && !cursorRealtime)
             ? 'reconcile'
-            : server
-              ? 'reconcile'
-              : 'merge-or-reconcile',
+            : 'merge-or-reconcile',
         staleTime: this.#staleTime,
         ...(rootGraph ? { graph: rootGraph } : {}),
         holdsRetry: () => this.#lifetime.inUse,
@@ -733,16 +746,23 @@ export class RelationalQueryRef<
                     : 'disabled'
                 : this.#realtimeMode,
               fetchPolicy: 'swr',
-              ...(paginationPlan.server ? { server: true } : {}),
+              ...(rootReasons.length > 0 ? { server: true } : {}),
               ...matcherConfig,
               // A follow-up cursor page belongs to the page-zero response its cursor
               // descends from: another response starts another chain of queries.
               ...(chainRun === undefined ? {} : { [queryIdentityKey]: `chain/${chainRun}` }),
+              ...(chainRun !== undefined && !this.#ast.snapshot ? { liveCursorPage: true } : {}),
             },
           ),
         onRows,
         onChange,
         ...(cursorRealtime ? { cursorRealtime } : {}),
+        ...(server && !this.#ast.snapshot
+          ? {
+              subscribeToRemovals: (fn: PageRemovalListener) =>
+                this.#host.queryStore.subscribeToPageRemovals(serviceName, fn),
+            }
+          : {}),
       })
       this.#root = this.#pagedRoot
       this.#scheduleGraphRunCompletion(this.getSnapshot())
@@ -763,17 +783,14 @@ export class RelationalQueryRef<
 
   #rootQueryContext() {
     const serviceName = resolveServicePath(this.#schema, this.#ast.service)
-    const matcherConfig = hasRelationalFilter(this.#schema, this.#ast)
+    const matcherConfig = this.#filters.dependencies.length
       ? {
           matcher: this.#createRelationalMatcher(this.#ast),
           matcherKey: `relfilter:${serviceName}:${hashObject(this.#ast.query)}`,
         }
       : {}
     // `.server()`, or relational filters the client can't evaluate locally.
-    const rootReasons = rootServerReasons(
-      Boolean(this.#ast.server),
-      relationalFilterServerReasons(this.#schema, this.#ast),
-    )
+    const rootReasons = rootServerReasons(Boolean(this.#ast.server), this.#filters.reasons)
     const server = rootReasons.length > 0
     return { serviceName, matcherConfig, rootReasons, server }
   }
@@ -814,6 +831,8 @@ export class RelationalQueryRef<
       schema: this.#schema,
       ast: this.#ast,
       relationPlans: this.#relationPlans,
+      rootDependencies: this.#filters.dependencies,
+      localOperators: this.#host.queryStore.localOperators,
       store: this.#host.queryStore,
       isOwned: () => this.#lifetime.owned,
       reconcileRoot: () => this.#root?.reconcile(),

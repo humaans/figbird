@@ -1,6 +1,8 @@
 import { replicaOf } from './entityReplica.js'
 import type { QueryAST } from './queryBuilder.js'
-import type { ClassificationReason } from './queryClassification.js'
+import { isCustomOperator } from './queryOperators.js'
+import { explainQueryNode, type ClassificationReason } from './queryClassification.js'
+import type { RelationPlan, RelationQueryPlan } from './relationPlan.js'
 import type { RelationshipDef, Schema } from './schema.js'
 import { resolveServicePath } from './schema.js'
 import {
@@ -31,6 +33,8 @@ export interface RelationalFilterPath {
 
 export interface RelationalFilterDependency {
   serviceName: string
+  /** The raw join and filter fields alone do not determine the related result. */
+  opaque?: boolean
   /** Every field of the service that the filter paths read. */
   fields: Set<string>
   /**
@@ -39,10 +43,6 @@ export interface RelationalFilterDependency {
    * FK of a further hop.
    */
   relatedFields: Set<string>
-}
-
-export function hasRelationalFilter(schema: Schema, ast: QueryAST): boolean {
-  return collectRelationalFilterPaths(schema, ast.service, ast.query).length > 0
 }
 
 export function collectRelationalFilterPaths(
@@ -252,24 +252,77 @@ function isLocalRelation(relDef: RelationshipDef): boolean {
  * realtime events reconcile it with the server, and the relational dependencies
  * below reconcile it when a related service changes.
  */
-export function relationalFilterServerReasons(
+export function planRelationalFilters(
   schema: Schema,
-  ast: QueryAST,
-): ClassificationReason[] {
+  ast: Pick<QueryAST, 'service' | 'query'>,
+  relations: RelationPlan[],
+  localOperators: ReadonlySet<string>,
+) {
   const reasons: ClassificationReason[] = []
-  for (const { path, field } of collectRelationalFilterPaths(schema, ast.service, ast.query)) {
+  const byService = new Map<string, RelationalFilterDependency>()
+  const add = (service: string, fields: string[], related: boolean) => {
+    const serviceName = resolveServicePath(schema, service)
+    let dependency = byService.get(serviceName)
+    if (!dependency) {
+      dependency = { serviceName, fields: new Set(), relatedFields: new Set() }
+      byService.set(serviceName, dependency)
+    }
+    for (const field of fields) {
+      dependency.fields.add(field)
+      if (related) dependency.relatedFields.add(field)
+    }
+    return dependency
+  }
+  const addHop = (
+    hop: NonNullable<RelationshipDef['via']>,
+    plan: RelationQueryPlan | undefined,
+    fields: string[],
+  ) => {
+    const { destService, destField } = hop
+    // A filter can traverse a relation without requesting it for display.
+    const query = plan?.query ?? { [destField]: { $in: [] }, ...hop.query }
+    const operators = schema.services[destService]?.queryOperators
+    const { isProjection } = explainQueryNode(query, {
+      server: plan?.config.server,
+      operators,
+      localOperators,
+    })
+    // The parent matcher follows a foreign key. It neither applies a second
+    // predicate to the related row nor knows which fields that predicate reads.
+    const opaque =
+      isProjection ||
+      isCustomOperator(destField, operators, localOperators) ||
+      Object.keys(query).some(
+        key => key !== destField && key !== '$sort' && query[key] !== undefined,
+      )
+    const dependency = add(destService, [destField, ...fields], true)
+    if (opaque) dependency.opaque = true
+    return opaque
+  }
+  const paths = collectRelationalFilterPaths(schema, ast.service, ast.query)
+  for (const { path, field } of paths) {
     let currentService = ast.service
-    for (const relName of path) {
+    let children = relations
+    let local = true
+    for (const [index, relName] of path.entries()) {
       const relDef = schema.relationships?.[currentService]?.[relName]
       if (!relDef) break
-      if (!isLocalRelation(relDef)) {
-        reasons.push({ code: 'relational-filter', detail: [...path, field].join('.') })
-        break
+      const plan = children.find(child => child.name === relName)
+      const relation = plan?.kind === 'missing' ? undefined : plan
+      add(currentService, [(relDef.via ?? relDef).sourceField], index > 0)
+      if (relDef.via) {
+        const junction = relation?.kind === 'junction' ? relation.junction : undefined
+        addHop(relDef.via, junction, [relDef.sourceField])
       }
+      const fields = index === path.length - 1 ? [field] : []
+      const opaque = addHop(relDef, relation?.destination, fields)
+      if (opaque || !isLocalRelation(relDef)) local = false
       currentService = relDef.destService
+      children = relation?.children ?? []
     }
+    if (!local) reasons.push({ code: 'relational-filter', detail: [...path, field].join('.') })
   }
-  return reasons
+  return { reasons, dependencies: Array.from(byService.values()) }
 }
 
 /**
@@ -301,56 +354,6 @@ function dedupeRelationalPaths(paths: RelationalFilterPath[]): RelationalFilterP
   return deduped
 }
 
-export function collectRelationalFilterDependencies(
-  schema: Schema,
-  service: string,
-  query: unknown,
-): RelationalFilterDependency[] {
-  const byService = new Map<string, RelationalFilterDependency>()
-  const add = (service: string, fields: string[], related: boolean) => {
-    const serviceName = resolveServicePath(schema, service)
-    let dependency = byService.get(serviceName)
-    if (!dependency) {
-      dependency = { serviceName, fields: new Set(), relatedFields: new Set() }
-      byService.set(serviceName, dependency)
-    }
-    for (const field of fields) {
-      dependency.fields.add(field)
-      if (related) dependency.relatedFields.add(field)
-    }
-  }
-
-  for (const filterPath of collectRelationalFilterPaths(schema, service, query)) {
-    let currentService = service
-    for (let i = 0; i < filterPath.path.length; i++) {
-      const relName = filterPath.path[i]!
-      const relDef = schema.relationships?.[currentService]?.[relName]
-      if (!relDef) break
-
-      // Past the first hop, the row holding the FK is itself a related row.
-      const related = i > 0
-      if (relDef.via) {
-        // Two hops: parent → intermediate (junction) → destination.
-        add(currentService, [relDef.via.sourceField], related)
-        add(relDef.via.destService, [relDef.via.destField, relDef.sourceField], true)
-      } else {
-        add(currentService, [relDef.sourceField], related)
-      }
-
-      const isLeaf = i === filterPath.path.length - 1
-      add(
-        relDef.destService,
-        isLeaf ? [relDef.destField, filterPath.field] : [relDef.destField],
-        true,
-      )
-
-      currentService = relDef.destService
-    }
-  }
-
-  return Array.from(byService.values())
-}
-
 export function shouldRefetchRelationalFilterQuery(
   servicePath: string,
   // Derived from the static AST — precomputed once at subscription time by the
@@ -358,14 +361,13 @@ export function shouldRefetchRelationalFilterQuery(
   dependencies: RelationalFilterDependency[],
   event: ProcessedCacheEvent,
 ): boolean {
-  // Discovering an uncached row from a fetch does not mean it was newly created on the
-  // server — notably, a self-referential query's own cold fetch commits its rows this way.
-  if (event.mode === 'server' && event.source === 'fetch' && event.type === 'created') {
-    return false
-  }
-
   const dep = dependencies.find(item => item.serviceName === event.serviceName)
   if (!dep) return false
+
+  // A projected relation can be on screen before the first ordinary read
+  // supplies a shared row. Its fields cannot be compared to the projection.
+  if (event.mode === 'server' && event.source === 'fetch' && event.type === 'created')
+    return dep.opaque === true
 
   // The store decides a root row itself: the relational matcher answers 'unknown'
   // for a row it can't evaluate, which reconciles the root there. But it re-evaluates
@@ -373,6 +375,9 @@ export function shouldRefetchRelationalFilterQuery(
   // `manager.status` on users, the row is also a related row of other root rows, and
   // only the fields read off related rows can move those.
   const isRootEvent = event.serviceName === servicePath
+  // A self-relation can depend on another ID in the same service. A
+  // refreshed sibling can change an input to a predicate just like a patch.
+  if (dep.opaque) return true
   const fields = isRootEvent ? dep.relatedFields : dep.fields
   if (fields.size === 0) return false
 

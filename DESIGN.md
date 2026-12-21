@@ -77,16 +77,53 @@ Rules that repeatedly decided API questions; new surface should be tested agains
 
 ## Core Model
 
-- **Rows.** The entity replica keeps the latest confirmed object and its visible value
-  with pending edits applied. A failed write drops out of that calculation.
+- **Rows.** The entity replica keeps the last complete server record and any
+  accepted changes awaiting verification. Pending edits apply on top. Rejecting
+  an edit removes just that intent.
 - **Queries.** Each result keeps its own ordered ids and metadata. Snapshots, projections
   and server-computed results keep their own values. Relations assemble their rows from
   the corresponding query results.
 
-Every query owns its own server answer. A response updates the values of rows other queries
-already show, but it never adds a row to another query's list, and no list answers another
-query: a find that narrows a loaded list, or asks for a page of it, is its own query and fetches
-from the server.
+Every query owns its own server answer. An ordinary response updates shared rows
+that other queries already show. It never adds a row to another query's list.
+A find that narrows a loaded list or asks for a page of it fetches its own answer.
+
+Only publish a row by ID when the request is known to return the ordinary record.
+Pagination and local predicates constrain membership or ordering. Server-only inputs
+can also change the returned fields, so Figbird treats these reads as projections.
+They cannot confirm or delete shared rows. Conversely, pending edits only change
+ordinary records. A projection opened during a write keeps the same server fields
+as one opened earlier, even if the write and the next refresh both fail.
+Live reads drain pending events for their service before reading the journal.
+The server owns a projection's fields. A realtime removal, a successful remove
+and a verified omission from a complete read all establish the same fact about
+an ID. Live projections hide that ID, including when a late response still contains it.
+A get or a projection without enough IDs must recheck before showing the response.
+
+For projected pages the server owns positions and totals. A deletion can leave
+a page short until the next successful refresh. The page remembers how many rows
+it hid so the cursor and offset still span the original response. The window
+skips duplicate IDs while pages refill independently. A paginated list keeps
+its surviving rows together until every loaded page has refreshed, so a failed
+refill cannot mix old and new pages. Only the first cursor page drives refreshes.
+
+Custom predicates require a complete row. A create input or a patch without
+a base can omit fields the server supplies. The replica tracks these drafts
+by object identity so queued edits, previous values and journal replay retain
+the distinction. A patch over a complete record or an explicit `optimisticItem`
+can be matched immediately. A draft leaves membership unknown until Figbird
+receives the complete record.
+
+A dotted filter can follow a plain foreign key locally. When a related query computes fields or
+filters the joined rows, the server decides parent membership even if the
+child query can apply its own predicate locally. The first independent ordinary
+read of a related row can therefore invalidate the parent even if the replica
+had no previous value. The graph's own initial reads cannot invalidate themselves.
+
+Three optimizations require an ordinary ID filter. Seeding an ID lookup from cache,
+batching gets and verifying rows omitted from a page walk all use the same check.
+A custom ID operator rules out all three. Skipped reads disable event processing
+even when a sibling keeps the service subscription open.
 
 A query result may still start from the entity cache when it names its rows by id. A plain get whose
 row some query already loaded can do this, including a row the client just created
@@ -134,7 +171,19 @@ queries need server refill/refetch for correctness. Local merge alone is approxi
 
 ### Server Authoritative
 
-Membership or ordering depends on server-only logic.
+Membership, ordering or the returned fields depend on server-only logic.
+
+A plain get names a shared entity. A get with request parameters names an answer
+that can depend on a token, period or computed fields. Only the server can confirm
+that answer. It neither starts from a shared entity nor publishes its response as
+one. Events for its id trigger a fresh request with the same parameters.
+
+For finds, each service can declare query keys with `.operators()`. A predicate
+provides an exact local membership test. A `'server'` entry leaves the entire
+query to the server. The declaration follows the resolved path through root,
+relation and descriptor reads. `service().server()` applies even without filters.
+The adapter still handles transport and standard matching. Its existing custom
+operators serve as a fallback for keys the schema leaves undeclared.
 
 Examples include permission scopes, search ranking, custom SQL projections, virtual fields,
 reporting-chain logic, and derived visibility rules.
@@ -416,7 +465,7 @@ Supported automatically:
   node as server-maintained instead of building a local matcher.
 - Active-query reconciliation when the adapter reports a transport reconnect.
 
-Supported with explicit `.server()`:
+Supported with a schema declaration or an explicit `.server()`:
 
 - Server-maintained projections and views whose query fields look ordinary to the client but whose
   membership, ordering, or values depend on backend logic.
@@ -584,15 +633,56 @@ They project and roll back together. Use an explicit mutation queue for ordered 
 
 **Per-record mutation lanes.** Keyed CRUD calls for one `(service, id)` apply their optimistic
 intents immediately but reach the adapter one at a time. A lane owns the ordered intents and their
-transport. The service's entity replica owns both the confirmed row and the visible row. Each
-fetch, realtime change or acknowledgement updates the confirmed row before the replica projects
-the remaining intents over it. Rejection drops the failed intent, so rollback preserves newer
+transport. An ordinary fetch, realtime change or full acknowledgement supplies
+a confirmed record. A successful write can also supply just an acknowledgement.
+Rejection drops the failed intent, so rollback preserves newer
 fields even when the write began before the last fetch. A failed
 create cancels the queued writes that depended on the identity. Different records stay parallel,
 except that a write whose data references a record with a pending create (through a direct `one`
 relation to its id) waits for that create, so a child never reaches the server before its parent,
 and rolls back with it if the create fails. Id-less confirmed creates, batch creates, and opaque
 custom methods have no record key and keep the direct path.
+
+A successful write and a complete row are separate facts. A nonempty mutation
+query can select fields or request computed values. Its reply goes to the caller,
+and live reads recheck membership and values. Empty, ID-only and ID-less replies
+require the same recheck. A keyed removal confirms deletion even without a body.
+Apply this rule per row in an ordinary batch. A complete result confirms
+its own ID even if another result is missing. If the response accounts for
+every ID, only the incomplete IDs need verification. Otherwise recheck
+the service's live reads.
+
+For each ID the replica keeps three facts separate.
+
+1. The last complete server row supplies the confirmed fields and freshness.
+2. A successful optimistic write with a partial reply advances the rollback
+   point for existing readers. The replica folds accepted changes into one
+   private value per ID. This value cannot seed a new reader or prove membership.
+3. Pending intents apply in order over that value. A rejected edit or removal
+   restores the previous value for the readers that showed it, including gets.
+   Rejecting a batch create also rebases pending edits on the remaining records.
+
+A matching reply can establish a version through the adapter's stale check
+without supplying shared fields. This holds for optimistic and confirmed
+writes, including batches. Selecting different fields on the next write
+does not erase a previously returned version.
+
+For example, if the server accepts a rename and then rejects a second rename,
+the list and detail view both show the first edit while verification is offline.
+A read sent before the first acknowledgement cannot erase it. A later complete
+answer replaces it, including when the server normalized the name. A known
+older row cannot verify an edit. Retry once, then keep the prior view with a
+background error if the second response is also stale. A read started
+before dispatch cannot be the new write’s echo. When a partial reply and a
+concurrent row have comparable versions for the same ID, the newer one wins.
+A newer reply keeps the accepted edit over the row's other fields. A newer
+row supersedes the edit. For tied or missing versions, compare top-level
+fields with the rollback point at dispatch. Keep the fields the server
+changed and apply the edit to the others. When a
+first read supplies the missing base, keep the edit until verification. Only
+another full read can settle conflicting edits to the same field. A verified
+deletion clears both the confirmed and accepted values. Replay uses the current
+projection, so a patch whose base was deleted cannot bring back the old row.
 
 A row's pending writes can change the visible value of a fetch or realtime event. The event
 keeps its source, and the journal records the server change once. Confirmed writes publish each
@@ -1065,7 +1155,7 @@ Expected behavior:
 - Reuse cached entities when present: a row a list or relation already loaded is the row the
   get would fetch, so the get starts from it with no loading state. It is as fresh as the query
   that fetched the row, and `staleTime` decides whether to revalidate in the background. Gets
-  that do not read the entity cache (`.server()`, `.snapshot()`, `$select`) still load.
+  with request parameters, `.server()` or `.snapshot()` still load their own answer.
 - Update labels from realtime patches.
 - This is a key ergonomic replacement for `peopleById[id]` from globally preloaded core data.
 

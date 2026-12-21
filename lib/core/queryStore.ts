@@ -1,19 +1,19 @@
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { replicaOf } from './entityReplica.js'
-import { compileQueryMaintenance, queryPolicy } from './queryMaintenance.js'
+import { compileQueryMaintenance, queryPolicy, type QueryMaintenance } from './queryMaintenance.js'
 import { buildFetchCommit, OverlappingReads, type StoreResponse } from './fetchCommit.js'
 import { queryPage, EMPTY_PAGE, type QueryPage } from '../adapters/queryPage.js'
 import { ReconcileScheduler, type ReconcilePreparation } from './reconcileScheduler.js'
 import { commitQuery, deleteQuery } from './queryRows.js'
 import { QueryRetention } from './queryRetention.js'
-import { locallySupportedOperators, type Adapter } from '../adapters/adapter.js'
+import type { Adapter } from '../adapters/adapter.js'
 import { isEphemeralQuery } from './queryIdentity.js'
 import { type FigbirdEventEmitter, type TraceCause } from './events.js'
 import { QueryTelemetry } from './queryTelemetry.js'
 import type { MutationActivity } from './mutationTracker.js'
 import { MutationExecutor } from './mutationExecutor.js'
 import { type RegisteredMutation, type ScheduledMutationControl } from './mutationQueue.js'
-import { FetchEventJournal } from './fetchRebase.js'
+import { confirmedRemovals, FetchEventJournal } from './fetchRebase.js'
 import {
   commitLocalAnswer,
   readLocal,
@@ -38,7 +38,8 @@ import {
   type QueryFetchStats,
   type RetryDelay,
 } from './queryFetchRunner.js'
-import type { ForeignKey } from './schema.js'
+import type { ServicePolicy } from './queryOperators.js'
+import type { ForeignKey, Schema } from './schema.js'
 import {
   applyRelatedChange,
   applyVisibleEventToQuery,
@@ -54,10 +55,11 @@ import {
   type EntityKey,
   type Event,
   type ItemId,
-  type MatchResult,
   type MutationDescriptor,
+  type PageRemovalListener,
   type PreviousRows,
   type ProcessedProjectionEvent,
+  type ProcessedServerEvent,
   type ProcessedCacheEvent,
   type Query,
   type QueryConfig,
@@ -65,6 +67,7 @@ import {
   type QueryExecutionOptions,
   type QueryState,
   type QueuedEvent,
+  type QueryInvalidation,
   type RealtimeInvalidation,
   type ServiceState,
 } from './queryTypes.js'
@@ -89,7 +92,12 @@ interface ServiceBatch {
   incoming: QueuedEvent[]
   // Lane changes already advanced the replica. Only their query effects remain.
   applied: ProcessedCacheEvent[]
+  confirmed: ProcessedServerEvent[]
   invalidations: RealtimeInvalidation[]
+}
+
+function serviceChanges(incoming: QueuedEvent[] = []): ServiceBatch {
+  return { incoming, applied: [], confirmed: [], invalidations: [] }
 }
 
 /** A transaction projects all its writes before any filter runs. Save the
@@ -123,7 +131,7 @@ interface QueryExecution<TMeta> extends FetchExecution {
   /** Listeners that may stop holding an unbounded retry chain; see `holdsRetry`. */
   readonly retryHolds: Map<(state: QueryState<unknown, TMeta>) => void, () => boolean>
   fetchedRevision: number
-  checkingMembership?: boolean
+  verifyingStaleRead?: boolean
   overlappingReads?: OverlappingReads
 }
 
@@ -155,6 +163,8 @@ export class QueryStore<
   TQuery = Record<string, unknown>,
 > {
   #adapter: Adapter<TParams, TMeta, TQuery>
+  readonly #operators = new Map<string, ServicePolicy>()
+  readonly localOperators: ReadonlySet<string>
   #telemetry: QueryTelemetry
   #mutationExecutor: MutationExecutor
 
@@ -169,7 +179,8 @@ export class QueryStore<
   #unreferencedEntities = new Map<string, Set<EntityKey>>()
   #globalListeners: Set<(state: Map<string, ServiceState<TMeta>>) => void> = new Set()
   #processedEventListeners: Set<(event: ProcessedCacheEvent) => void> = new Set()
-  #invalidationListeners: Set<(event: RealtimeInvalidation) => void> = new Set()
+  #pageRemovals = new Map<string, Set<PageRemovalListener>>()
+  #invalidationListeners: Set<(event: QueryInvalidation) => void> = new Set()
   #projectionSettlementListeners: Set<(event: ProcessedProjectionEvent) => void> = new Set()
 
   #state: Map<string, ServiceState<TMeta>> = new Map()
@@ -213,6 +224,7 @@ export class QueryStore<
     defaultSort,
     compare = compareValues,
     foreignKeys,
+    schema,
     clock = systemClock,
   }: {
     adapter: Adapter<TParams, TMeta, TQuery>
@@ -253,9 +265,14 @@ export class QueryStore<
     compare?: ValueComparator
     /** Direct `one` relations by service path; writes wait for the creates they reference. */
     foreignKeys?: ReadonlyMap<string, readonly ForeignKey[]>
+    schema?: Schema | undefined
     /** @internal Deterministic policy time for tests. */
     clock?: Clock
   }) {
+    this.localOperators = new Set(adapter.customOperators)
+    for (const { path, queryOperators } of Object.values(schema?.services ?? {})) {
+      if (queryOperators) this.#operators.set(path, queryOperators)
+    }
     this.#clock = clock
     this.#retention = new QueryRetention(
       gcTime,
@@ -276,6 +293,26 @@ export class QueryStore<
       cache: {
         replica: serviceName => replicaOf(this.#ensureService(serviceName)),
         ingest: (serviceName, event, cause) => this.#ingest(serviceName, event, 'mutation', cause),
+        invalidate: (serviceName, ids, cause) => {
+          const replica = replicaOf(this.#ensureService(serviceName))
+          const { invalidations } = this.#eventsFor(serviceName)
+          if (ids) {
+            for (const id of ids) {
+              const itemId = entityKey(id)
+              replica.invalidateRow(itemId)
+              invalidations.push({
+                mode: 'invalidation',
+                serviceName,
+                itemId,
+                ...(cause ? { cause } : {}),
+              })
+            }
+          } else {
+            replica.invalidate()
+            invalidations.push({ mode: 'invalidation', serviceName, ...(cause ? { cause } : {}) })
+          }
+          this.#flushEvents()
+        },
         project: (change, immediate, cause) => this.#applyProjection(change, immediate, cause),
         settle: ({ authoritativeEvent, visibleEvent, recheck }, cause) => {
           if (recheck)
@@ -284,7 +321,10 @@ export class QueryStore<
               ...recheck,
             })
           // Acknowledgements protect in-flight fetches even when an overlay hides them.
-          if (authoritativeEvent) this.#fetchEventJournal.record([authoritativeEvent])
+          if (authoritativeEvent) {
+            this.#fetchEventJournal.record([authoritativeEvent])
+            this.#eventsFor(authoritativeEvent.serviceName).confirmed.push(authoritativeEvent)
+          }
           if (visibleEvent?.mode === 'server')
             this.#eventsFor(visibleEvent.serviceName).applied.push(visibleEvent)
           else this.#applyProjection(visibleEvent, false, cause)
@@ -330,6 +370,9 @@ export class QueryStore<
         clock: this.#clock,
         telemetry: this.#telemetry,
         fetchEventJournal: this.#fetchEventJournal,
+        flushPendingEvents: serviceName => {
+          if (this.#batch.has(serviceName)) this.#flushEvents()
+        },
         getExecution: queryId => this.#executions.get(queryId),
         getQuery: queryId => this.#getQuery(queryId),
         getService: serviceName => this.#state.get(serviceName),
@@ -421,6 +464,7 @@ export class QueryStore<
     this.#batch.clear()
     this.#globalListeners.clear()
     this.#processedEventListeners.clear()
+    this.#pageRemovals.clear()
     this.#invalidationListeners.clear()
     this.#projectionSettlementListeners.clear()
     this.#fetchEventJournal.clear()
@@ -524,6 +568,8 @@ export class QueryStore<
     if (!query || query.state.status !== 'success') return EMPTY_PAGE
     return queryPage({
       rows: query.rows.data,
+      hiddenRows: query.maintenance.isProjection ? query.hiddenRows : undefined,
+      sentAt: query.maintenance.isProjection ? query.membershipSentAt : undefined,
       meta: query.state.meta,
       query: queryOfParams(query.desc.params),
       pageInfo: query.state.pageInfo,
@@ -585,12 +631,16 @@ export class QueryStore<
       })
 
       const storedConfig = config as QueryConfig<unknown, unknown>
+      const replica = replicaOf(this.#ensureService(desc.serviceName))
       const maintenance = compileQueryMaintenance({
         desc,
         config: storedConfig,
         defaultSort: this.#defaultSort,
         compare: this.#compare,
-        localOperators: locallySupportedOperators(this.#adapter, desc.serviceName),
+        operators: this.#operators.get(desc.serviceName),
+        isDraft: item => replica.isDraft(item),
+        isIdField: field => this.#adapter.isIdField?.(desc.serviceName, field) ?? false,
+        localOperators: this.localOperators,
         matcher: filters => this.#resolveMatcher(desc.serviceName, storedConfig, filters),
       })
 
@@ -673,9 +723,26 @@ export class QueryStore<
     return subscribe(this.#processedEventListeners, fn)
   }
 
-  /** Subscribe to realtime notifications that deliberately bypassed the entity cache. */
-  subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void {
+  subscribeToPageRemovals(serviceName: string, fn: PageRemovalListener): () => void {
+    const listeners = this.#pageRemovals.get(serviceName) ?? new Set<PageRemovalListener>()
+    this.#pageRemovals.set(serviceName, listeners)
+    listeners.add(fn)
+    return () => {
+      listeners.delete(fn)
+      if (!listeners.size) this.#pageRemovals.delete(serviceName)
+    }
+  }
+
+  /** Row and service changes that bypass the entity cache. */
+  subscribeToInvalidations(fn: (event: QueryInvalidation) => void): () => void {
     return subscribe(this.#invalidationListeners, fn)
+  }
+
+  /** Automatic refreshes only. Manual service refreshes already fetch cursor pages. */
+  subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void {
+    return this.subscribeToInvalidations(event => {
+      if (event.mode === 'invalidation') fn(event)
+    })
   }
 
   /** Subscribe to cumulative optimistic transitions after their record lane drains. */
@@ -1010,7 +1077,7 @@ export class QueryStore<
       result,
       source,
       journalEvents,
-      checkingMembership: execution.checkingMembership === true,
+      verifyingStaleRead: execution.verifyingStaleRead === true,
       overlappingReads: execution.overlappingReads,
       pendingMutationEvents: this.#mutationExecutor.overlayEvents(query.desc.serviceName),
       getId,
@@ -1027,17 +1094,22 @@ export class QueryStore<
       return this.#fetchFailed({
         queryId,
         error: new Error(
-          `figbird: ${serviceName} returned an older row that conflicts with the list after a second read`,
+          `figbird: ${serviceName} returned an older row that conflicts with the query after a second read`,
         ),
       })
     }
-    if (plan === 'check-membership' || plan === null)
-      return this.#discardFetchedResponse(queryId, plan === 'check-membership')
-    delete execution.checkingMembership
+    if (plan === 'verify-stale-read' || plan === null)
+      return this.#discardFetchedResponse(queryId, plan === 'verify-stale-read')
+    delete execution.verifyingStaleRead
     for (const laneKey of plan.deferredMutationLaneKeys) {
       this.#mutationExecutor.deferQueryIds(laneKey, [queryId])
     }
-    const visibleChanges = this.#applyEntityEvents(service, serviceName, plan.entityEvents)
+    const visibleChanges = this.#applyEntityEvents(
+      service,
+      serviceName,
+      serviceChanges(plan.entityEvents),
+      touch,
+    )
     commitQuery(service, plan.query, 'fetch')
     execution.fetchedRevision = ++this.#fetchRevision
     // Replay changes that arrived while the request was in flight.
@@ -1045,12 +1117,12 @@ export class QueryStore<
       replayFetchedQueryFromEvents(
         this.#eventContext(service, touch),
         queryId,
-        // A pending write was projected before this response rebased it: place its
-        // row by the value it has now, on top of what the server just said.
-        plan.replayEvents.map(event => {
+        // Replay the projection after the response rebased it. A verified
+        // deletion can leave a pending patch with no row to project.
+        plan.replayEvents.flatMap((event): ProcessedCacheEvent | [] => {
           if (event.mode !== 'optimistic' || event.type === 'removed') return event
-          const item = service.entities.get(event.itemId)
-          return item === undefined ? event : { ...event, item }
+          const item = replicaOf(service).getProjected(event.itemId)
+          return item === undefined ? [] : { ...event, item }
         }),
       )
     }
@@ -1107,7 +1179,7 @@ export class QueryStore<
     } else {
       const query = this.#getQuery(queryId)
       if (!query) return
-      if (query.state.error || queryPolicy(query.maintenance).responseMode !== 'snapshot') {
+      if (query.state.error || queryPolicy(query.maintenance).realtimeStrategy !== 'manual') {
         this.#owe(queryId)
       }
     }
@@ -1117,7 +1189,7 @@ export class QueryStore<
     const execution = this.#executions.get(queryId)
     const inFlight = execution?.inFlight
     if (execution) {
-      delete execution.checkingMembership
+      delete execution.verifyingStaleRead
       delete execution.overlappingReads
     }
     const touched = this.#transactOverService(queryId, (service, query) => {
@@ -1147,10 +1219,10 @@ export class QueryStore<
   }
 
   /** Discard an unsafe response and reconcile from a fresh journal cursor. */
-  #discardFetchedResponse(queryId: string, checkingMembership = false): void {
+  #discardFetchedResponse(queryId: string, verifyingStaleRead = false): void {
     // Journal overflow or a racing change invalidates even a verification read.
     const execution = this.#executions.get(queryId)
-    if (execution) execution.checkingMembership = checkingMembership
+    if (execution) execution.verifyingStaleRead = verifyingStaleRead
     const touched = this.#transactOverService(queryId, (service, query) => {
       if (!query) return
       commitQuery(service, {
@@ -1160,10 +1232,14 @@ export class QueryStore<
     })
 
     this.#require(queryId)
-    this.#reconciliation.request(queryId, {
-      force: false,
-      ...this.#causeContext('fetch-rebase'),
-    })
+    // A queued explicit refresh satisfies the recheck even in a hidden tab.
+    if (execution?.followup) this.#finishFetch(queryId, execution.inFlight)
+    else {
+      this.#reconciliation.request(queryId, {
+        force: false,
+        ...this.#causeContext('fetch-rebase'),
+      })
+    }
     // An immediate reconciliation has already restored isFetching=true; hidden
     // or inactive queries expose the settled state and remain pending instead.
     this.#notify(touched)
@@ -1172,7 +1248,7 @@ export class QueryStore<
   // Realtime event handling
   #subscribeToRealtime(queryId: string): void {
     const query = this.#getQuery(queryId)
-    if (!query) return
+    if (!query || query.config.skip) return
 
     this.#subscribeToRealtimeService(query.desc.serviceName)
   }
@@ -1210,7 +1286,7 @@ export class QueryStore<
   #eventsFor(serviceName: string): ServiceBatch {
     let events = this.#batch.get(serviceName)
     if (!events) {
-      events = { incoming: [], applied: [], invalidations: [] }
+      events = serviceChanges()
       this.#batch.set(serviceName, events)
     }
     return events
@@ -1251,22 +1327,22 @@ export class QueryStore<
   #applyEntityEvents(
     service: ServiceState<TMeta>,
     serviceName: string,
-    events: QueuedEvent[],
-    invalidations?: RealtimeInvalidation[],
+    batch: ServiceBatch,
+    touch: (id: string) => void,
   ): ProcessedCacheEvent[] {
     const processedEvents: ProcessedCacheEvent[] = []
     replicaOf(service).applyEvents({
       serviceName,
-      events,
+      events: batch.incoming,
       isInvalidation: (event, itemId, current) => {
-        if (!invalidations || event.source !== 'realtime' || event.type === 'removed') return false
+        if (event.source !== 'realtime' || event.type === 'removed') return false
         const { type, item, cause } = event
         if (
           !isIdOnlyPayload(item) &&
           !this.#adapter.isInvalidationEvent?.({ serviceName, type, item }, current)
         )
           return false
-        invalidations.push({
+        batch.invalidations.push({
           mode: 'invalidation',
           serviceName,
           itemId,
@@ -1278,10 +1354,39 @@ export class QueryStore<
       isItemStale: (current, next) => this.#adapter.isItemStale(current, next),
       rebase: (confirmed, previous) => {
         this.#fetchEventJournal.record([confirmed])
+        batch.confirmed.push(confirmed)
         return this.#mutationExecutor.rebase(confirmed, previous)
       },
       processedEvents,
     })
+    // An overlay can hide a deletion from the visible event stream. Use
+    // confirmed identity for every source, including verified omissions.
+    const context = this.#eventContext(service, touch)
+    const removals = confirmedRemovals(batch.confirmed)
+    const listeners = this.#pageRemovals.get(serviceName)
+    if (listeners && removals.length) {
+      const keys = new Set(removals.map(event => event.itemId))
+      const isRemoved = (row: unknown) => {
+        const id = service.getId(row)
+        return id !== undefined && keys.has(entityKey(id))
+      }
+      // A paginated list swaps in the new prefix once all pages have refreshed.
+      const at = replicaOf(service).stamp()
+      for (const apply of listeners) {
+        const id = apply(isRemoved, at)
+        if (id !== undefined) touch(id)
+      }
+    }
+    for (const event of removals) {
+      for (const id of service.itemQueryIndex.get(event.itemId) ?? []) {
+        const query = service.queries.get(id)
+        if (
+          query?.desc.method === 'find' &&
+          queryPolicy(query.maintenance).responseMode === 'projection'
+        )
+          applyVisibleEventToQuery(context, id, event)
+      }
+    }
     return processedEvents
   }
 
@@ -1412,9 +1517,12 @@ export class QueryStore<
   #commitBatch(batch: ReadonlyMap<string, ServiceBatch>): void {
     // Commit all services before a subscriber can read across a relationship.
     const touched = new Set<string>()
-    const changes = Array.from(batch, ([serviceName, { incoming, applied, invalidations }]) => {
+    const changes = Array.from(batch, ([serviceName, serviceBatch]) => {
+      const { applied, invalidations } = serviceBatch
       const service = this.#ensureService(serviceName)
-      const events = this.#applyEntityEvents(service, serviceName, incoming, invalidations)
+      const events = this.#applyEntityEvents(service, serviceName, serviceBatch, id =>
+        touched.add(id),
+      )
       // A removal carries the old row's timestamp. Apply it, but verify
       // whether a newer copy belongs to a subsequent lifetime of that ID.
       for (const event of events) {
@@ -1472,10 +1580,16 @@ export class QueryStore<
     const service = this.#state.get(serviceName)
     if (!service) return
     for (const query of service.queries.values()) {
-      if (query.config.skip || queryPolicy(query.maintenance).responseMode === 'snapshot') continue
+      if (queryPolicy(query.maintenance).realtimeStrategy === 'manual') continue
       for (const event of invalidations) {
-        if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== event.itemId)
+        if (
+          event.itemId !== undefined &&
+          query.desc.method === 'get' &&
+          entityKey(query.desc.resourceId) !== event.itemId
+        )
           continue
+        if (event.itemId !== undefined)
+          this.#mutationExecutor.rechecking(serviceName, event.itemId, query.queryId)
         this.#planRefresh(requests, query.queryId, event.cause)
       }
     }
@@ -1632,6 +1746,10 @@ export class QueryStore<
         this.#refetchGet(query.queryId)
       }
     }
+    // A scoped refresh can change a filter on another service without
+    // publishing a shared row. A global refresh already covers those queries.
+    if (serviceName !== undefined)
+      deliver('invalidation', this.#invalidationListeners, { mode: 'service', serviceName })
   }
 
   #ensureService(serviceName: string): ServiceState<TMeta> {
@@ -1755,15 +1873,18 @@ export class QueryStore<
       const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
       const spared: EntityKey[] = []
       const replica = replicaOf(service)
-      for (const key of replica.synced.keys()) {
+      for (const [key, base] of replica.bases) {
         if (this.#isUnreferenced(service, serviceName, key)) {
-          if (journaled.has(key)) spared.push(key)
-          else replica.deleteSynced(key)
+          // A confirmed create can return a version before any list holds its ID.
+          // Keep that evidence in the bounded pool while reads can verify it.
+          if (journaled.has(key) || (service.queries.size > 0 && base.ordering !== undefined))
+            spared.push(key)
+          else replica.forget(key)
         }
       }
       service.droppedEntityIds?.clear()
       if (spared.length > 0) this.#trimUnreferencedEntities(serviceName, spared)
-      if (service.queries.size > 0 || service.entities.size > 0 || replica.synced.size > 0) return
+      if (service.queries.size > 0 || service.entities.size > 0 || replica.bases.size > 0) return
       this.#state.delete(serviceName)
       this.#sync.deleteService(serviceName)
     }
@@ -1807,7 +1928,7 @@ export class QueryStore<
       if (keys.size <= MAX_RETAINED_UNREFERENCED_ENTITIES) break
       if (journaled.has(key)) continue
       keys.delete(key)
-      if (this.#isUnreferenced(service, serviceName, key)) replicaOf(service).deleteSynced(key)
+      if (this.#isUnreferenced(service, serviceName, key)) replicaOf(service).forget(key)
     }
   }
 
@@ -1825,9 +1946,9 @@ export class QueryStore<
     const replica = replicaOf(service)
     replica.invalidate()
     const journaled = this.#fetchEventJournal.journaledItemIds(serviceName)
-    for (const key of replica.synced.keys()) {
+    for (const key of replica.bases.keys()) {
       if (this.#isUnreferenced(service, serviceName, key) && !journaled.has(key)) {
-        replica.deleteSynced(key)
+        replica.forget(key)
       }
     }
     this.#unreferencedEntities.delete(serviceName)
@@ -1835,7 +1956,7 @@ export class QueryStore<
 
   #isUnreferenced(service: ServiceState<TMeta>, serviceName: string, key: EntityKey): boolean {
     return (
-      (replicaOf(service).hasSynced(key) || service.entities.has(key)) &&
+      (replicaOf(service).bases.has(key) || service.entities.has(key)) &&
       !service.itemQueryIndex.has(key) &&
       !this.#mutationExecutor.hasPending(serviceName, key)
     )
@@ -1843,20 +1964,17 @@ export class QueryStore<
 
   // Internal helpers
   /**
-   * The effective matcher for a query: the per-query `matcher` factory from config
-   * wins, else the adapter's. The casts across the typed-factory/unknown-item
-   * boundary live here and nowhere else.
+   * The per-query matcher (including relational filters) handles the
+   * remaining fields when present. Otherwise use the adapter matcher.
    */
   #resolveMatcher(
     serviceName: string,
     config: QueryConfig<unknown, unknown>,
     filters: Record<string, unknown> | undefined,
-  ): (item: unknown) => MatchResult {
+  ): QueryMaintenance['matches'] {
     return config.matcher
-      ? (config.matcher(filters as never) as (item: unknown) => MatchResult)
-      : (this.#adapter.matcher(filters as TQuery | undefined, undefined, {
-          serviceName,
-        }) as (item: unknown) => boolean)
+      ? config.matcher(filters)
+      : this.#adapter.matcher(filters as TQuery | undefined, undefined, { serviceName })
   }
 
   #addListener<T>(

@@ -10,6 +10,8 @@ export type QueryIdentityConfig = {
 /** Internal cache-lifecycle controls that remain part of query identity. */
 export interface QueryLifecycleConfig {
   gcOnUnsubscribe?: boolean
+  /** Page zero owns refreshes, but later live pages still observe deletions. */
+  liveCursorPage?: boolean
 }
 
 let nextIsolatedQueryIdentity = 0

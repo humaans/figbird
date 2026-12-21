@@ -1,3 +1,4 @@
+import { isCustomOperator, type ServiceOperators, type ServicePolicy } from './queryOperators.js'
 import { isPlainRecord, sameValue } from './valueEquality.js'
 
 /**
@@ -24,11 +25,22 @@ export function cursorQueryInputsUnchanged(
 }
 
 /** Whether the query shape can ever support the stable-update proof. */
-export function cursorQueryCanKeepPrefix(query: unknown): boolean {
-  return collectCursorQueryInputPaths(query) !== null
+export function cursorQueryCanKeepPrefix(
+  query: unknown,
+  operators?: ServicePolicy,
+  localOperators?: ReadonlySet<string>,
+): boolean {
+  return (
+    operators !== 'server' &&
+    collectCursorQueryInputPaths(query, operators, localOperators) !== null
+  )
 }
 
-function collectCursorQueryInputPaths(query: unknown): Set<string> | null {
+function collectCursorQueryInputPaths(
+  query: unknown,
+  operators?: ServiceOperators,
+  localOperators?: ReadonlySet<string>,
+): Set<string> | null {
   if (!isPlainRecord(query)) return null
   const paths = new Set<string>()
   let hasExplicitSort = false
@@ -50,6 +62,9 @@ function collectCursorQueryInputPaths(query: unknown): Set<string> | null {
         // which this traversal intentionally treats as opaque.
         return false
       } else {
+        // A custom predicate may read other fields. Sorting by its name still
+        // uses the ordinary row field checked above.
+        if (isCustomOperator(key, operators, localOperators)) return false
         paths.add(key)
       }
     }

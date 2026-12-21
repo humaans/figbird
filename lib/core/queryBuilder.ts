@@ -12,6 +12,7 @@ import type {
   Schema,
   ServiceNames,
   ServiceItem,
+  ServiceQuery,
   ServiceRelationships,
   ResolveRelatedItem,
   ResolveRelatedService,
@@ -52,8 +53,12 @@ export interface FieldOperators<V> {
  * dotted relational paths (`'assignee.teamId'`), server-only operators
  * (`$regex`), `$or`, and dynamically-built filter objects.
  */
-export type WhereClause<TItem> = {
-  [K in keyof TItem & string]?: FilterValue<TItem[K]> | FieldOperators<FilterValue<TItem[K]>>
+export type WhereClause<TItem, TQuery = unknown> = {
+  [K in keyof TItem & string]?:
+    | FilterValue<TItem[K]>
+    | FieldOperators<FilterValue<TItem[K]>>
+    // A typed request can accept extra operands on a row field, e.g. status: 'all'.
+    | (string extends keyof TQuery ? never : K extends keyof TQuery ? TQuery[K] : never)
 } & Record<string, unknown>
 
 type ElementOf<V> = V extends readonly (infer E)[] ? E : never
@@ -214,12 +219,13 @@ export class QueryBuilder<
    * Multiple calls AND together; a field constrained twice keeps both conditions
    * under `$and`.
    *
-   * On a `find` builder these are the filter; on a `.get(id)` builder they ride
-   * along as `params.query` to the get endpoint (rare conditions, `$select`, ...).
+   * On finds, declare custom keys with service().operators(). On gets, any
+   * nonempty query is a request for a server answer. A change to that id
+   * refetches it with the same parameters.
    */
   where<K extends 'find' | 'get'>(
     this: QueryBuilder<S, TService, TItem, TRelated, TCardinality, K>,
-    query: WhereClause<TItem>,
+    query: WhereClause<TItem, ServiceQuery<S, TService & ServiceNames<S>>>,
   ): QueryBuilder<S, TService, TItem, TRelated, TCardinality, K> {
     return new QueryBuilder(this[queryBuilderSchema], this.#state.service, {
       ...this.#state,
@@ -323,7 +329,7 @@ export class QueryBuilder<
    * Read one entity by primary key. A plain get can start from a cached
    * full row and revalidate according to `staleTime`. A cold read calls
    * `GET /:service/:id`. A missing item there is an error, and a realtime
-   * removal reports `ItemRemovedError`. Narrow the nullable result before use.
+   * removal of a plain get reports `ItemRemovedError`. Narrow the nullable result before use.
    * For an optional match use `.where(...).limit(1)`.
    *
    * Start with `.get(id)`, then add `.where()`, `.related()`, `.server()` or

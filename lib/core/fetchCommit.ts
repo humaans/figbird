@@ -2,7 +2,7 @@ import { servedLimit, servedPageCap } from '../adapters/queryPage.js'
 import { sameValue } from './valueEquality.js'
 import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
 import { replicaOf } from './entityReplica.js'
-import { changesToReplay, overlayProjectionItem, MAX_FETCH_JOURNAL_EVENTS } from './fetchRebase.js'
+import { changesToReplay, confirmedRemovals, MAX_FETCH_JOURNAL_EVENTS } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
 import {
   entityKey,
@@ -168,7 +168,7 @@ export function buildFetchCommit<TMeta>({
   result,
   source,
   journalEvents,
-  checkingMembership,
+  verifyingStaleRead,
   overlappingReads,
   pendingMutationEvents,
   getId,
@@ -183,7 +183,7 @@ export function buildFetchCommit<TMeta>({
   result: StoreResponse<TMeta>
   source: 'cache' | 'server'
   journalEvents: readonly ProcessedCacheEvent[]
-  checkingMembership: boolean
+  verifyingStaleRead: boolean
   overlappingReads: OverlappingReads | undefined
   pendingMutationEvents: readonly ProcessedProjectionEvent[]
   meta: TMeta
@@ -191,7 +191,7 @@ export function buildFetchCommit<TMeta>({
   /** The replica's stamp of the request. */
   sentAt: number | undefined
   cause?: TraceCause
-}): FetchCommitPlan<TMeta> | 'check-membership' | 'stale' | null {
+}): FetchCommitPlan<TMeta> | 'verify-stale-read' | 'stale' | null {
   const policy = queryPolicy(query.maintenance)
   const mode = policy.responseMode
   const queryMutationEvents = mode === 'snapshot' ? [] : pendingMutationEvents
@@ -210,6 +210,16 @@ export function buildFetchCommit<TMeta>({
     getId,
     isItemStale,
   )
+  // A server-owned row has private fields but shares identity. Replay only
+  // confirmed removals. A get or an unidentifiable list needs a new answer.
+  const projectionRemovals =
+    mode === 'projection' && changes.length ? confirmedRemovals(changes) : []
+  if (
+    projectionRemovals.length &&
+    rows.length &&
+    (ownKey !== undefined || rows.some(row => getId(row) === undefined))
+  )
+    return null
 
   // A detail can overtake a change that itself overtook this request.
   // Keep the obligation to refresh, but never replay the superseded change
@@ -229,8 +239,19 @@ export function buildFetchCommit<TMeta>({
       ? events.filter(event => event.mode !== 'server' || event.source !== 'realtime')
       : events
 
-  const latestEventById = new Map<EntityKey, ProcessedCacheEvent>()
-  for (const event of applicable) latestEventById.set(event.itemId, event)
+  const changedIds = new Set(applicable.map(event => event.itemId))
+  // A pending batch has no lane to replay its intent. Once a write succeeds,
+  // a read sent earlier cannot discard its value by omitting the row.
+  if (source === 'server' && mode === 'entity') {
+    for (const key of query.rows.ids) {
+      if (sentAt !== undefined && replica.hasPrivateBase(key, sentAt)) return null
+      const creation = replica.bases.get(key)?.creation
+      if (creation && !changedIds.has(key)) {
+        applicable.push(creation)
+        changedIds.add(key)
+      }
+    }
+  }
   // Only a server change protects a row from replacement. Pending writes
   // still need the fetched value as the base for a possible rollback.
   const protectedIds = new Set<EntityKey>()
@@ -281,9 +302,14 @@ export function buildFetchCommit<TMeta>({
       const id = getId(item)
       if (id === undefined) continue
       const key = entityKey(id)
-      const change = latestEventById.get(key)
-      if (mode === 'projection' && change) rows[index] = overlayProjectionItem(item, change)
-
+      // A sibling may not have displayed the accepted change itself.
+      // A snapshot may keep its own older answer without publishing it.
+      if (sentAt !== undefined && replica.hasPrivateBase(key, sentAt)) {
+        if (mode === 'entity') return null
+        continue
+      }
+      if (mode === 'entity' && replica.predatesAcceptedWrite(key, item, isItemStale))
+        return verifyingStaleRead ? 'stale' : 'verify-stale-read'
       const confirmed = replica.getSynced(key)
       if (
         sentAt !== undefined &&
@@ -319,13 +345,16 @@ export function buildFetchCommit<TMeta>({
 
       // Even before dispatch we may have held a newer revision. Replacing
       // the row alone could contradict the server's order, filter or total.
-      if (mode === 'entity' && !change && confirmed && isItemStale(confirmed, item)) {
+      if (mode === 'entity' && !changedIds.has(key) && confirmed && isItemStale(confirmed, item)) {
         const { matches, compare } = query.maintenance
         if (
-          entityList &&
-          (matches(confirmed) === false || (compare && compare(item, confirmed) !== 0))
+          // An older answer cannot verify an accepted edit. Substituting
+          // the previous confirmation would roll it back for this reader.
+          replica.hasPrivateBase(key) ||
+          (entityList &&
+            (matches(confirmed) === false || (compare && compare(item, confirmed) !== 0)))
         )
-          return checkingMembership ? 'stale' : 'check-membership'
+          return verifyingStaleRead ? 'stale' : 'verify-stale-read'
         rows[index] = confirmed
         continue
       }
@@ -334,6 +363,7 @@ export function buildFetchCommit<TMeta>({
         source: 'fetch',
         serviceName: query.desc.serviceName,
         type: replica.hasSynced(key) ? 'updated' : 'created',
+        fetchQueryId: query.queryId,
         item,
         ...(sentAt === undefined ? {} : { sentAt }),
         ...(cause === undefined ? {} : { cause }),
@@ -347,9 +377,9 @@ export function buildFetchCommit<TMeta>({
   if (result.omissions) {
     for (const key of result.omissions.ids) {
       if (protectedIds.has(key)) continue
-      const item = replica.getSynced(key)
-      if (item === undefined) continue
-      if (sentAt !== undefined && replica.confirmedSince(key, sentAt)) {
+      const accepted = replica.accepted(key)
+      if (!accepted) continue
+      if (sentAt !== undefined && accepted.at > sentAt) {
         needsRefresh = true
         continue
       }
@@ -365,19 +395,15 @@ export function buildFetchCommit<TMeta>({
         source: 'fetch',
         serviceName: query.desc.serviceName,
         type: 'removed',
-        item,
+        item: accepted.item,
         ...(cause === undefined ? {} : { cause }),
       })
     }
   }
 
-  if ((needsRefresh || reorder) && mode !== 'snapshot') recheck.add(query.queryId)
+  if ((needsRefresh || reorder) && policy.realtimeStrategy !== 'manual') recheck.add(query.queryId)
 
-  const rebased = Array.isArray(data)
-    ? rows.filter(item => item !== undefined)
-    : data == null
-      ? data
-      : rows[0]
+  const rebased = Array.isArray(data) ? rows : data == null ? data : rows[0]
   if (reorder && Array.isArray(rebased)) rebased.sort(query.maintenance.compare)
   const pageInfo = 'pageInfo' in result ? result.pageInfo : undefined
   return {
@@ -399,7 +425,7 @@ export function buildFetchCommit<TMeta>({
     },
     entityEvents,
     recheck,
-    replayEvents: mode === 'entity' || mode === 'fetch-owned' ? applicable : [],
+    replayEvents: mode === 'entity' || mode === 'fetch-owned' ? applicable : projectionRemovals,
     deferredMutationLaneKeys: queryMutationEvents.map(event => event.mutationLaneKey),
   }
 }

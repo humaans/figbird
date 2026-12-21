@@ -8,6 +8,7 @@ import { createSchema, service } from '../lib/core/schema'
 import { buildComparator, compareValues } from '../lib/core/sort'
 import { withoutUndefined } from '../lib/core/wireDates'
 import { flushTasks } from './clock'
+import { deferred } from './mutation-test-helpers'
 import { createTestApp, mockFeathers } from './helpers'
 
 /**
@@ -293,11 +294,17 @@ test('a condition left empty has no agreed wire form, so the server decides', t 
   const reasons = [{ code: 'empty-condition', detail: 'rank' }]
   t.deepEqual(explainQueryNode({ rank: { $gt: undefined } }), {
     class: 'server-authoritative',
+    isProjection: true,
     reasons,
   })
-  t.deepEqual(explainQueryNode({ rank: {} }), { class: 'server-authoritative', reasons })
+  t.deepEqual(explainQueryNode({ rank: {} }), {
+    class: 'server-authoritative',
+    isProjection: true,
+    reasons,
+  })
   t.deepEqual(explainQueryNode({ $or: [{ tag: undefined }, { rank: 1 }] }), {
     class: 'server-authoritative',
+    isProjection: true,
     reasons: [{ code: 'empty-condition', detail: '$or' }],
   })
   // The root itself may be empty: that is simply an unfiltered query.
@@ -322,6 +329,7 @@ test('a query with an emptied condition refetches on events instead of matching'
 test('classification handles nested empty $or/$and and does not flag $in array objects', t => {
   t.deepEqual(explainQueryNode({ $or: [{ $and: [] }, { rank: 1 }] }), {
     class: 'server-authoritative',
+    isProjection: true,
     reasons: [{ code: 'empty-condition', detail: '$or' }],
   })
   t.is(classOf({ meta: { $in: [{}] } }), 'local-exact')
@@ -338,3 +346,34 @@ test('withoutUndefined preserves identity when no undefined values are present',
   const input = { tag: 'x', rank: { $in: [1, 2] }, nested: [{ a: 1 }] }
   t.is(withoutUndefined(input), input)
 })
+
+for (const first of [true, false])
+  test(`an undefined server key shares optimistic creates with an empty query (undefined first=${first})`, async t => {
+    const notes = service<{ item: Note }>().operators({ include: 'server' })
+    const { figbird, feathers } = createTestApp(
+      createSchema({ services: { notes } }),
+      { notes: { data: {} } },
+      { queryAwareFind: true },
+    )
+    t.teardown(() => figbird.dispose())
+    const queries = first ? [{ include: undefined }, {}] : [{}, { include: undefined }]
+    const refs = queries.map(query =>
+      figbird.queryDesc(
+        { serviceName: 'notes', method: 'find', params: { query } },
+        { realtime: 'merge' },
+      ),
+    )
+    for (const ref of refs) t.teardown(ref.subscribe(() => {}))
+    await flushTasks()
+    const api = feathers.service('notes')
+    t.is(api.counts.find, 1)
+    const item = note(1, 'optimistic')
+    const ack = deferred<Note>()
+    Object.assign(api, { create: () => ack.promise })
+    const save = figbird.m.notes.create(item)
+    await flushTasks()
+    const during = refs.map(ref => ref.getSnapshot()?.data)
+    ack.resolve(item)
+    await save
+    t.deepEqual(during, [[item], [item]])
+  })

@@ -271,3 +271,35 @@ test('rollback restores multiple related rows in server order even when details 
   t.deepEqual(ids(), [3, 1, 2])
   t.is(list.rootMetadata().total, 3)
 })
+
+test('a related rollback restores an acknowledged create to the list that hid it', async t => {
+  const { client, ids, docs, authors, clock, a } = await fixture()
+  t.teardown(() => client.dispose())
+  const draft = { ...a, id: 4 }
+  const rename = deferred<Doc>()
+  const toggle = deferred<Author>()
+  authors.patch = () => toggle.promise
+  Object.assign(docs, {
+    create: async () => draft,
+    patch: () => rename.promise,
+    find: async () => {
+      throw new Error('offline')
+    },
+  })
+  await client.m.docs.create(draft, { params: { query: { $select: ['id'] } } })
+  await clock.advance(0)
+  t.deepEqual(ids(), [1, 4])
+  const edit = client.m.docs.patch(4, { title: 'edit' })
+  const hide = client.m.authors.patch(1, { active: false })
+  await clock.advance(0)
+  t.deepEqual(ids(), [])
+  toggle.reject(new Error('rejected'))
+  await t.throwsAsync(hide)
+  await clock.advance(0)
+  const restored = ids()
+  rename.reject(new Error('rejected'))
+  await t.throwsAsync(edit)
+  await clock.advance(0)
+  t.deepEqual(restored, [1, 4])
+  t.deepEqual(ids(), [1, 4])
+})

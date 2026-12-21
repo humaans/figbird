@@ -99,7 +99,13 @@ export const schema = createSchema({
   services: {
     users: service<{ item: User }>(),
     teams: service<{ item: Team }>(),
-    issues: service<{ item: Issue }>(),
+    issues: service<{ item: Issue }>().operators({
+      $priorityBand: band => issue => {
+        if (band === 'high') return issue.priorityScore >= 70
+        if (band === 'normal') return issue.priorityScore < 70
+        return true
+      },
+    }),
     archivedIssues: service<{ item: ArchivedIssue }>(),
     comments: service<{ item: Comment }>(),
     labels: service<{ item: Label }>(),
@@ -186,20 +192,6 @@ const adapter = new FeathersAdapter(feathersClient as never, {
   defaultPageSizeWhenFetchingAll: 100,
   // Opt-in atomic multi-service transactions via the demo server's `api/transactions` endpoint.
   transactions: feathersTransactions(),
-  // Teach the client our custom `$priorityBand` operator so queries using it stay
-  // realtime-mergeable instead of falling back to server-authoritative refetches.
-  operators: {
-    $priorityBand: {
-      byService: {
-        issues: band => item => {
-          const score = (item as Issue).priorityScore
-          if (band === 'high') return score >= 70
-          if (band === 'normal') return score < 70
-          return true
-        },
-      },
-    },
-  },
 })
 
 export const figbird = new Figbird({ schema, adapter })

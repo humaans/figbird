@@ -4,10 +4,11 @@ import type { RelationPlan } from './relationPlan.js'
 import type {
   ProcessedCacheEvent,
   ProcessedProjectionEvent,
+  QueryInvalidation,
   RealtimeInvalidation,
 } from './queryTypes.js'
 import {
-  collectRelationalFilterDependencies,
+  planRelationalFilters,
   shouldRefetchRelationalFilterQuery,
   type RelationalFilterDependency,
 } from './relationalFilters.js'
@@ -15,6 +16,7 @@ import { resolveServicePath, type Schema } from './schema.js'
 
 export interface RelationalFilterInvalidationStore {
   subscribeToProcessedEvents(fn: (event: ProcessedCacheEvent) => void): () => void
+  subscribeToInvalidations(fn: (event: QueryInvalidation) => void): () => void
   subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void
   subscribeToProjectionSettlements(fn: (event: ProcessedProjectionEvent) => void): () => void
   ensureRealtimeSubscription(serviceName: string): () => void
@@ -30,6 +32,8 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   schema,
   ast,
   relationPlans,
+  rootDependencies,
+  localOperators,
   store,
   isOwned,
   reconcileRoot,
@@ -39,6 +43,8 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   schema: Schema
   ast: QueryAST
   relationPlans: RelationPlan[]
+  rootDependencies: RelationalFilterDependency[]
+  localOperators: ReadonlySet<string>
   store: RelationalFilterInvalidationStore
   isOwned: () => boolean
   reconcileRoot: () => void
@@ -54,8 +60,12 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
     root: boolean
   }> = []
 
-  const add = (service: string, query: unknown, reconcile: () => void, root = false) => {
-    const dependencies = collectRelationalFilterDependencies(schema, service, query)
+  const add = (
+    service: string,
+    dependencies: RelationalFilterDependency[],
+    reconcile: () => void,
+    root = false,
+  ) => {
     if (dependencies.length) {
       targets.push({
         servicePath: resolveServicePath(schema, service),
@@ -66,17 +76,24 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
     }
   }
 
-  add(ast.service, ast.query, reconcileRoot, true)
+  add(ast.service, rootDependencies, reconcileRoot, true)
   const visit = (plans: RelationPlan[]) => {
     for (const plan of plans) {
       if (plan.kind === 'missing') continue
-      add(plan.destination.service, plan.destination.query, () => {
+      const destination = planRelationalFilters(
+        schema,
+        plan.destination,
+        plan.children,
+        localOperators,
+      )
+      add(plan.destination.service, destination.dependencies, () => {
         for (const { queryRef, path, role } of leaves()) {
           if (path === plan.key && !role) queryRef.reconcile()
         }
       })
       if (plan.kind === 'junction') {
-        add(plan.junction.service, plan.junction.query, () => {
+        const junction = planRelationalFilters(schema, plan.junction, [], localOperators)
+        add(plan.junction.service, junction.dependencies, () => {
           for (const { queryRef, path, role } of leaves()) {
             if (path === plan.key && role === 'junction') queryRef.reconcile()
           }
@@ -112,6 +129,12 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
       if (!shouldRefetchRelationalFilterQuery(target.servicePath, target.dependencies, event))
         continue
       if (event.mode === 'server') {
+        // Discovering rows while loading this graph must not restart its own
+        // fetch, including when the relation points back to the root service.
+        if (event.type === 'created' && event.fetchQueryId) {
+          if (rootQueryIds().includes(event.fetchQueryId)) return
+          for (const leaf of leaves()) if (leaf.queryRef.hash() === event.fetchQueryId) return
+        }
         queue(target.reconcile)
       } else if (target.root) {
         // Only the root has a matcher that can evaluate a projected relation locally.
@@ -119,8 +142,9 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
       }
     }
   })
-  const unsubscribeInvalidations = store.subscribeToRealtimeInvalidations(event => {
+  const unsubscribeInvalidations = store.subscribeToInvalidations(event => {
     for (const target of targets) {
+      if (event.mode === 'service' && event.serviceName === target.servicePath) continue
       if (target.dependencies.some(dep => dep.serviceName === event.serviceName))
         queue(target.reconcile)
     }
