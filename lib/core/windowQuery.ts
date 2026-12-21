@@ -1,6 +1,7 @@
 import { PageChainSlot } from './pageChain.js'
 import { QueryLifetime } from './queryLifetime.js'
 import { hashObject } from './hash.js'
+import type { PageRemovalListener } from './queryTypes.js'
 import type { QueryAST } from './queryBuilder.js'
 import { RelationalQueryRef, type RelationalQueryHost } from './relationalQuery.js'
 import type { AnySchema, Schema } from './schema.js'
@@ -95,6 +96,8 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   failure: Error | undefined
   /** A projection can lose a row locally without changing its cursor's span. */
   servedRows?: number | undefined
+  /** Sparse positions from the last answer until this page is refreshed. */
+  retained?: { rows: Map<number, T>; hasNewAnswer: (queryId: string) => boolean }
   /** Hides the page's rows while it is refetched after a failure. */
   slot: PageChainSlot
 }
@@ -158,6 +161,7 @@ export class WindowQueryRef<
     WindowSubscriber<T>,
     WindowColdRead
   >
+  #removalUnsub: (() => void) | undefined
   #syncScheduled = false
   #notifyScheduled = false
   #hasUnclaimedColdRead = false
@@ -596,6 +600,16 @@ export class WindowQueryRef<
       staleTime,
       holdsRetry: () => this.#lifetime.inUse,
     })
+    if (!this.#removalUnsub && !this.#ast.snapshot) {
+      const service = resolveServicePath(this.#schema, this.#ast.service)
+      const root = this.#host.getState().get(service)?.queries.get(ref.rootQueryId())
+      if (root?.maintenance.isProjection) {
+        this.#removalUnsub = this.#host.queryStore.subscribeToPageRemovals(
+          service,
+          this.#removeRows,
+        )
+      }
+    }
     this.#pageChanged(start, page)
     if (this.#pagerEpoch !== epochBefore) return true
     const current = this.#pages.get(start)
@@ -605,6 +619,38 @@ export class WindowQueryRef<
       page.failure === undefined &&
       page.ref.getSnapshot().status === 'success'
     )
+  }
+
+  // The window owns absolute positions across pages. Only its first cursor
+  // page takes events, so repair the whole visible range before it refetches.
+  #removeRows: PageRemovalListener = (removedKey, hasNewAnswer) => {
+    const removed = new Set<string>()
+    let data: Map<number, T> | undefined
+    for (const [index, item] of this.#data) {
+      const key = removedKey(item)
+      if (key === undefined) continue
+      removed.add(key)
+      data ??= new Map(this.#data)
+      data.delete(index)
+      this.#retired?.delete(index)
+    }
+    if (!data) return
+    for (const page of this.#pages.values()) {
+      const span = this.#pagerPage(page.start)?.rowCount
+      if (!span) continue
+      const rows = new Map<number, T>()
+      for (let i = 0; i < span; i++) {
+        const item = data.get(page.start + i)
+        if (item !== undefined) rows.set(i, item)
+      }
+      page.retained = { rows, hasNewAnswer }
+      page.servedRows = span
+    }
+    this.#data = data
+    if (this.#total !== undefined) this.#total = Math.max(0, this.#total - removed.size)
+    this.#version++
+    this.#scheduleNotify()
+    return this.#pages.values().next().value?.ref.rootQueryId()
   }
 
   #pageChanged(start: number, expectedPage?: WindowPage<T, S, TParams, TMeta, TQuery>): void {
@@ -621,7 +667,12 @@ export class WindowQueryRef<
       // surface the failure directly, even while a relation is still loading, since
       // the slot is no longer pending.
       page.failure = action.error
-    } else if (action.kind === 'ready' && state.status === 'success') {
+    } else if (
+      action.kind === 'ready' &&
+      state.status === 'success' &&
+      (!page.retained || page.retained.hasNewAnswer(page.ref.rootQueryId()))
+    ) {
+      delete page.retained
       const metadata = page.ref.rootMetadata()
       page.failure = undefined
       page.servedRows = metadata.servedRows
@@ -671,7 +722,8 @@ export class WindowQueryRef<
     const page = this.#pages.get(start)
     const state = page?.ref.getSnapshot()
     if (page && !page.failure && !page.slot.isPending && state?.status === 'success') {
-      state.data.forEach((item, index) => retired.set(start + index, item))
+      const rows = page.retained?.rows ?? state.data
+      rows.forEach((item, index) => retired.set(start + index, item))
     }
     this.#dropPage(start)
   }
@@ -686,7 +738,8 @@ export class WindowQueryRef<
       if (page.failure || page.slot.isPending) continue
       const state = page.ref.getSnapshot()
       if (state.status !== 'success') continue
-      state.data.forEach((item, index) => data.set(page.start + index, item))
+      const rows = page.retained?.rows ?? state.data
+      rows.forEach((item, index) => data.set(page.start + index, item))
     }
     this.#data = data
   }
@@ -875,6 +928,8 @@ export class WindowQueryRef<
   }
 
   #cleanup(): void {
+    this.#removalUnsub?.()
+    this.#removalUnsub = undefined
     for (const page of this.#pages.values()) page.unsubscribe()
     this.#pages.clear()
     this.#pager.reset()

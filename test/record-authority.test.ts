@@ -601,3 +601,51 @@ test('an unchanged read of a realtime row during a patch cannot count as its ech
   await flushTasks()
   t.is(list.getSnapshot().data?.[0]?.name, 'accepted')
 })
+
+test('a first read during an uncached patch cannot erase the accepted edit', async t => {
+  const { figbird, people } = app({ 1: ada })
+  t.teardown(() => figbird.dispose())
+  const ack = deferred<{ id: number }>()
+  people.patch = () => ack.promise
+  const write = figbird.m.people.patch(1, { name: 'accepted' })
+  await flushTasks()
+  const list = figbird.query(figbird.q.people.all())
+  t.teardown(list.subscribe(() => {}))
+  await flushTasks()
+  t.deepEqual(list.getSnapshot().data, [{ ...ada, name: 'accepted' }])
+  people.find = offline
+  ack.resolve({ id: 1 })
+  await write
+  await flushTasks()
+  t.deepEqual(list.getSnapshot().data, [{ ...ada, name: 'accepted' }])
+})
+
+for (const verified of ['Bea', 'BEA'])
+  test(`verification of an earlier rename as ${verified} cannot undo the next accepted rename`, async t => {
+    const { figbird, people } = app({ 1: ada })
+    t.teardown(() => figbird.dispose())
+    const ref = figbird.query(figbird.q.people.get(1))
+    t.teardown(ref.subscribe(() => {}))
+    await flushTasks()
+    const verify = deferred<Person>()
+    let reads = 0
+    const ack = deferred<{ id: number; name: string }>()
+    Object.assign(people, {
+      get: async () => (++reads === 1 ? verify.promise : offline()),
+      patch: async () => ({ id: 1, name: 'Bea' }),
+    })
+    const options = { params: { query: { $select: ['id', 'name'] } } }
+    await figbird.m.people.patch(1, { name: 'Bea' }, options)
+    await flushTasks()
+    t.is(reads, 1)
+    people.patch = () => ack.promise
+    const second = figbird.m.people.patch(1, { name: 'Cara' }, options)
+    await flushTasks()
+    verify.resolve({ ...ada, name: verified })
+    await flushTasks()
+    t.is(ref.getSnapshot().data?.name, 'Cara')
+    ack.resolve({ id: 1, name: 'Cara' })
+    await second
+    await flushTasks()
+    t.is(ref.getSnapshot().data?.name, 'Cara')
+  })

@@ -332,6 +332,11 @@ export class RelationalQueryRef<
     return this.#singleRootQueryRef().getSnapshot()
   }
 
+  /** @internal Store identity of a window page, independent of its relations. */
+  rootQueryId(): string {
+    return this.#singleRootQueryRef().hash()
+  }
+
   /** @internal Revision of the underlying single root query's last committed fetch (0 before first). */
   rootFetchedRevision(): number {
     if (this.#ast.kind === 'paginate') return 0

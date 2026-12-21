@@ -387,6 +387,7 @@ const row = rows.get(index) // undefined while that block is loading
 - Suspends only on the initial window; scrolling keeps the component mounted while new blocks load.
 - Fetches visible + `preloadPages` blocks, assembles relations per block, and evicts distant blocks past `maxPages`.
 - Offset services jump directly to any index; cursor services walk from the nearest cached cursor checkpoint.
+- A confirmed deletion in a projected window leaves a gap at that index until the server refills the page. Render a placeholder when `rows.get(index)` is `undefined`, even after a failed refresh.
 - Do not chain `.limit()`, `.skip()`, `.paginate()`, or `.all()` — `useWindowQuery` owns the window.
 
 ### Cursor pagination

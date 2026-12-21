@@ -105,8 +105,9 @@ It retains the surviving rows, corrected total and continuation together until
 every page has an answer requested after the deletion. This keeps a failed
 offset refill or cursor rebuild from combining different answers. A deletion
 outside the loaded pages needs a server answer to establish the new total.
-A window keeps the original span of a shortened page so a local gap cannot
-invalidate a cursor.
+A window preserves the index of each survivor and leaves gaps where rows
+were deleted. Only the server can tell it how to fill those gaps. The pager
+keeps the original page span so a gap cannot invalidate a cursor.
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts
@@ -662,10 +663,12 @@ For each ID the replica keeps three facts separate.
 For example, if the server accepts a rename and then rejects a second rename,
 the list and detail view both show the first edit while verification is offline.
 A read sent before the first acknowledgement cannot erase it. A later complete
-answer replaces it, including when the server normalized the name. If a complete
-row arrived between dispatch and a partial acknowledgement, keep the top-level
-fields the server changed and apply the edit to the others. Only another full
-read can settle conflicting edits to the same field. A verified
+answer replaces it, including when the server normalized the name. A read started
+before dispatch cannot be the new write’s echo. For an overlapping read or
+realtime event, compare top-level fields with the rollback point at dispatch.
+Keep the fields the server changed and apply the edit to the others. When a
+first read supplies the missing base, keep the edit until verification. Only
+another full read can settle conflicting edits to the same field. A verified
 deletion clears both the confirmed and accepted values. Replay uses the current
 projection, so a patch whose base was deleted cannot bring back the old row.
 

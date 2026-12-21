@@ -29,8 +29,8 @@ interface MutationLaneState<TEntry extends MutationLaneEntry> extends MutationLa
   lastPresent: unknown | null
   entries: TEntry[]
   running: boolean
-  /** Confirmed row at dispatch. Null while waiting for transport, including transaction peers. */
-  inFlight: { base: unknown; sentAt: number } | null
+  /** Confirmed row and rollback point at dispatch. Null while waiting for transport, including transaction peers. */
+  inFlight: { confirmed: unknown; base: unknown; sentAt: number } | null
   /** The running entry during which realtime reported the row removed. */
   removedDuring: TEntry | undefined
   hiddenMembers: NonNullable<ProcessedProjectionEvent['hiddenMembers']>
@@ -182,7 +182,12 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     const state = this.#lanes.get(lane.key)
     if (state === lane && state.entries[0] === entry && state.running) {
       const replica = this.#replica(state.serviceName)
-      state.inFlight = { base: replica.getSynced(entityKey(state.id)), sentAt: replica.stamp() }
+      const key = entityKey(state.id)
+      state.inFlight = {
+        confirmed: replica.getSynced(key),
+        base: replica.getBase(key),
+        sentAt: replica.stamp(),
+      }
     }
   }
 
@@ -239,7 +244,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       entry.desc.method !== 'remove' &&
       inFlight !== null &&
       (replica.pendingInvalidation(key) > inFlight.sentAt ||
-        (!sameValue(inFlight.base, previousItem) &&
+        (!sameValue(inFlight.confirmed, previousItem) &&
           !this.#isItemStale(reply, previousItem) &&
           !sameValue(previousItem, reply)))
     if (ambiguous) replica.invalidateRow(key)

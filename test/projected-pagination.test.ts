@@ -179,3 +179,55 @@ for (const cursor of [false, true])
     t.deepEqual(ref.getSnapshot().data, rows)
     t.is(ref.getSnapshot().pagination?.total, 4)
   })
+
+for (const offline of [false, true])
+  test(`a failed loadMore preserves the preceding continuation across deletion (offline=${offline})`, async t => {
+    const feathers = mockFeathers({ items: { data: {} } })
+    const api = feathers.service('items')
+    const figbird = new Figbird({
+      schema,
+      adapter: new FeathersAdapter(feathers),
+      eventBatchInterval: 0,
+      reconcileCooldown: 0,
+      retry: false,
+    })
+    t.teardown(() => figbird.dispose())
+    let rows = [1, 2, 3, 4, 5].map(id => ({ id, name: String(id) }))
+    const more = deferred<void>()
+    let fail = false
+    api.find = async ({ query: q = {} } = {}) => {
+      const skip = Number(q.$skip ?? 0)
+      if (skip && fail) {
+        await more.promise
+        throw new Error('load more failed')
+      }
+      if (fail && offline) throw new Error('refill failed')
+      return { data: rows.slice(skip, skip + 2), limit: 2, total: rows.length, skip }
+    }
+    const ref = figbird.query(
+      figbird.q.items.server().paginate({ pageSize: 2, includeTotal: true }),
+    )
+    t.teardown(ref.subscribe(() => {}))
+    await flushTasks()
+    const initial = ref.rootMetadata().continuation
+    fail = true
+    ref.loadMore()
+    await flushTasks()
+    rows = rows.slice(1)
+    api.emit('removed', { id: 1 })
+    await flushTasks()
+    more.resolve()
+    await flushTasks()
+    t.deepEqual(ref.getSnapshot().data, rows.slice(0, offline ? 1 : 2))
+    t.true(ref.getSnapshot().pagination?.hasMore)
+    t.deepEqual(ref.rootMetadata().continuation, initial)
+    t.is(ref.getSnapshot().pagination?.total, 4)
+    fail = false
+    if (offline) {
+      ref.loadMore()
+      await flushTasks()
+    }
+    ref.loadMore()
+    await flushTasks()
+    t.deepEqual(ref.getSnapshot().data, rows)
+  })

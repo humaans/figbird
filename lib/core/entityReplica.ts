@@ -31,6 +31,8 @@ interface StampedRow {
 }
 
 interface Confirmation extends StampedRow {
+  /** A fetch started before a write cannot be its echo. */
+  requestedAt: number | undefined
   source: RowSource
   invalidatedAt: number | undefined
 }
@@ -199,13 +201,17 @@ export class EntityReplica {
     if (desc.method === 'create' && this.hasSynced(key)) return
     const current = this.getBase(key)
     let next = this.#applyIntent(current, desc, getId)
-    if (dispatched && this.confirmedSince(key, dispatched.sentAt)) {
+    const confirmed = this.#bases.get(key)?.confirmed
+    if (dispatched && confirmed && (confirmed.requestedAt ?? confirmed.at) > dispatched.sentAt) {
       // A newer row may contain a normalized echo or an unrelated edit.
       // Keep fields the server changed and accept the rest of our intent.
-      const before = dispatched.base
-      if (!isPlainRecord(before) || !isPlainRecord(current) || !isPlainRecord(next)) return
+      // A first fetch can supply the fields missing at dispatch. There is
+      // no earlier row to compare, so retain the edit already on screen.
+      const baseline =
+        dispatched.base ?? (confirmed.requestedAt !== undefined ? current : undefined)
+      if (!isPlainRecord(baseline) || !isPlainRecord(current) || !isPlainRecord(next)) return
       const unchanged = Object.entries(next).filter(([field]) =>
-        sameValue(before[field], current[field]),
+        sameValue(baseline[field], current[field]),
       )
       next = { ...current, ...Object.fromEntries(unchanged) }
       if (sameValue(next, current)) return
@@ -399,7 +405,7 @@ export class EntityReplica {
       // Equal responses preserve when the current version first appeared.
       source = prior !== 'stale' && this.getSynced(key) === item ? prior : { fetchTick: at }
     }
-    this.#bases.set(key, { confirmed: { item, at, source, invalidatedAt } })
+    this.#bases.set(key, { confirmed: { item, at, requestedAt: sentAt, source, invalidatedAt } })
   }
 
   #syncVisible(key: EntityKey): void {

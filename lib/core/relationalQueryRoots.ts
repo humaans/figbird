@@ -405,7 +405,7 @@ export class PagedQueryRoot<
         onError(terminalError)
         // Re-sync relation queries after popping a failed follow-up page whose
         // cached rows may have already been exposed on attach.
-        this.#onRows(this.#allPagesData())
+        this.#publishPages()
         return
       }
       if (this.#reconcile.phase === 'running') {
@@ -528,8 +528,12 @@ export class PagedQueryRoot<
 
   metadata(): RootMetadata {
     if (this.#retained) return this.#retained.metadata
+    // A pending loadMore has no continuation yet. The previous page
+    // still describes the prefix the reader can see and retry.
+    const tail = this.#pages.at(-1)
+    const last = tail?.ref.getSnapshot()?.status === 'success' ? tail : this.#pages.at(-2)
     return {
-      continuation: this.#pages.at(-1)?.ref.getPage().continuation ?? { kind: 'done' },
+      continuation: last?.ref.getPage().continuation ?? { kind: 'done' },
       total: this.#computeTotal(),
     }
   }
