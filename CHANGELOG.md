@@ -7,8 +7,9 @@
 - **Breaking** — Move adapter `byService` entries to `service().operators()`. Global operator functions stay on the adapter.
 - Custom predicates wait for a complete row during optimistic writes. Pass `optimisticItem` to supply one immediately.
 - Writes with a nonempty `params.query` now refresh affected reads so partial replies cannot replace complete rows.
-- A failed edit after a successful create restores the created row even if the refresh fails.
-- A projected find drops confirmed deletions and updates its total even when a refresh fails.
+- Existing views keep successful optimistic edits when verification or a later write fails.
+- Projected lists and paginated results drop confirmed deletions from loaded rows and update totals even when a refresh fails.
+- Reading a related record now refreshes filters that depend on its server-computed fields.
 - Server-only reads and `$select` keep their last server answer during optimistic edits.
 - Live `network-only` lists now respond to realtime events.
 

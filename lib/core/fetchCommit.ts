@@ -240,15 +240,14 @@ export function buildFetchCommit<TMeta>({
       : events
 
   const changedIds = new Set(applicable.map(event => event.itemId))
-  // Protect existing readers across both stages of a create. A pending batch
-  // has no lane to replay its intent. Once accepted, an older response cannot
-  // replace that reader until we have a complete server record.
+  // A pending batch has no lane to replay its intent. Once a write succeeds,
+  // a read sent earlier cannot discard its value by omitting the row.
   if (source === 'server' && mode === 'entity') {
     for (const key of query.rows.ids) {
-      const base = replica.bases.get(key)
-      if (base?.kind === 'acknowledged' && sentAt !== undefined && base.at > sentAt) return null
-      if (base?.kind === 'pending' && !changedIds.has(key)) {
-        applicable.push(base.creation)
+      if (sentAt !== undefined && replica.hasPrivateBase(key, sentAt)) return null
+      const creation = replica.bases.get(key)?.creation
+      if (creation && !changedIds.has(key)) {
+        applicable.push(creation)
         changedIds.add(key)
       }
     }
@@ -303,6 +302,12 @@ export function buildFetchCommit<TMeta>({
       const id = getId(item)
       if (id === undefined) continue
       const key = entityKey(id)
+      // A sibling may not have displayed the accepted change itself.
+      // A snapshot may keep its own older answer without publishing it.
+      if (sentAt !== undefined && replica.hasPrivateBase(key, sentAt)) {
+        if (mode === 'entity') return null
+        continue
+      }
       const confirmed = replica.getSynced(key)
       if (
         sentAt !== undefined &&
@@ -353,6 +358,7 @@ export function buildFetchCommit<TMeta>({
         source: 'fetch',
         serviceName: query.desc.serviceName,
         type: replica.hasSynced(key) ? 'updated' : 'created',
+        fetchQueryId: query.queryId,
         item,
         ...(sentAt === undefined ? {} : { sentAt }),
         ...(cause === undefined ? {} : { cause }),

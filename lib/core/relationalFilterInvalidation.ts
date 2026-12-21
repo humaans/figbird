@@ -129,6 +129,12 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
       if (!shouldRefetchRelationalFilterQuery(target.servicePath, target.dependencies, event))
         continue
       if (event.mode === 'server') {
+        // Discovering rows while loading this graph must not restart its own
+        // fetch, including when the relation points back to the root service.
+        if (event.type === 'created' && event.fetchQueryId) {
+          if (rootQueryIds().includes(event.fetchQueryId)) return
+          for (const leaf of leaves()) if (leaf.queryRef.hash() === event.fetchQueryId) return
+        }
         queue(target.reconcile)
       } else if (target.root) {
         // Only the root has a matcher that can evaluate a projected relation locally.

@@ -1730,7 +1730,9 @@ it('useFind - with custom matcher', async t => {
   await flush(async () => {
     await feathers.service('notes').create({ id: 2, tag: 'post', content: 'doc 2', foo: false })
     await feathers.service('notes').create({ id: 3, tag: 'post', content: 'doc 3', foo: true })
-    await feathers.service('notes').create({ id: 4, tag: 'draft', content: 'doc 4', foo: true })
+    await feathers
+      .service('notes')
+      .create({ id: 4, tag: 'draft', content: 'doc 4', foo: true, updatedAt: 1 })
   })
 
   t.deepEqual(
@@ -1739,7 +1741,7 @@ it('useFind - with custom matcher', async t => {
   )
 
   await flush(async () => {
-    await feathers.service('notes').patch(4, { tag: 'post' })
+    await feathers.service('notes').patch(4, { tag: 'post', updatedAt: 2 })
   })
 
   t.deepEqual(
@@ -2731,12 +2733,13 @@ it('realtime events are batched to reduce re-renders', async t => {
   // Clear render log after initial load
   renderLog = []
 
-  // Test Case 1: Single event processes immediately
+  // Keep the two patches ordered. A timestamp tie deliberately triggers a refetch.
+  const stamp = Date.now()
   await flush(async () => {
     queueTask(() =>
       feathers
         .service('notes')
-        .emit('patched', { id: 1, content: 'immediate update', updatedAt: Date.now() }),
+        .emit('patched', { id: 1, content: 'immediate update', updatedAt: stamp - 1 }),
     )
   })
 
@@ -2749,18 +2752,10 @@ it('realtime events are batched to reduce re-renders', async t => {
   // Emit 4 events in rapid succession
   await flush(async () => {
     queueTask(() => {
-      feathers
-        .service('notes')
-        .emit('patched', { id: 1, content: 'batch 1', updatedAt: Date.now() })
-      feathers
-        .service('notes')
-        .emit('patched', { id: 2, content: 'batch 2', updatedAt: Date.now() + 1 })
-      feathers
-        .service('notes')
-        .emit('patched', { id: 3, content: 'batch 3', updatedAt: Date.now() + 2 })
-      feathers
-        .service('notes')
-        .emit('created', { id: 4, content: 'batch 4', updatedAt: Date.now() + 3 })
+      feathers.service('notes').emit('patched', { id: 1, content: 'batch 1', updatedAt: stamp })
+      feathers.service('notes').emit('patched', { id: 2, content: 'batch 2', updatedAt: stamp + 1 })
+      feathers.service('notes').emit('patched', { id: 3, content: 'batch 3', updatedAt: stamp + 2 })
+      feathers.service('notes').emit('created', { id: 4, content: 'batch 4', updatedAt: stamp + 3 })
       feathers.service('notes').emit('removed', { id: 2, content: 'batch 2' })
     })
   })
@@ -2781,7 +2776,7 @@ it('realtime events are batched to reduce re-renders', async t => {
     await clock.advance(1)
   })
 
-  t.is(renderLog.length, 1, 'First event in batch should process immediately')
+  t.is(renderLog.length, 1, 'The batch should produce one render')
   t.deepEqual(renderLog[0], ['batch 1', 'batch 3', 'batch 4'])
   t.is(total, 3, 'a mixed batch applies each membership change to pagination totals')
 

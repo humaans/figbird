@@ -17,6 +17,7 @@ import type { QueryRef } from './queryRef.js'
 import { queryIdentityKey, type QueryLifecycleConfig } from './queryIdentity.js'
 import type {
   MatchResult,
+  PageRemovalListener,
   ProcessedCacheEvent,
   QueryConfig,
   QueryDescriptor,
@@ -64,6 +65,7 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
   }
   clock: Clock
   queryStore: RelationalFilterInvalidationStore & {
+    subscribeToPageRemovals(serviceName: string, fn: PageRemovalListener): () => void
     isObservabilityActive(): boolean
     getFetchedRevision(queryId: string): number
     readonly fetchRevision: number
@@ -749,6 +751,12 @@ export class RelationalQueryRef<
         onRows,
         onChange,
         ...(cursorRealtime ? { cursorRealtime } : {}),
+        ...(server && !this.#ast.snapshot
+          ? {
+              subscribeToRemovals: (fn: PageRemovalListener) =>
+                this.#host.queryStore.subscribeToPageRemovals(serviceName, fn),
+            }
+          : {}),
       })
       this.#root = this.#pagedRoot
       this.#scheduleGraphRunCompletion(this.getSnapshot())

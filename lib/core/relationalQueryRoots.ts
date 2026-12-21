@@ -2,6 +2,7 @@ import type { PageCursor } from '../adapters/adapter.js'
 import type { PageContinuation } from '../adapters/queryPage.js'
 import type { QueryRef } from './queryRef.js'
 import type {
+  PageRemovalListener,
   ProcessedCacheEvent,
   QueryExecutionOptions,
   QueryGraphRef,
@@ -226,6 +227,11 @@ export class PagedQueryRoot<
   #cursorEventUnsub: (() => void) | null = null
   #cursorInvalidationUnsub: (() => void) | null = null
   #cursorReconnectUnsub: (() => void) | null = null
+  #removalUnsub?: () => void
+  // Keep rows and total from one answer while pages refill independently.
+  #retained:
+    | { rows: unknown[]; total: number | undefined; hasNewAnswer: (queryId: string) => boolean }
+    | undefined
 
   constructor({
     pageSize,
@@ -235,6 +241,7 @@ export class PagedQueryRoot<
     onRows,
     onChange,
     cursorRealtime,
+    subscribeToRemovals,
     realtime,
     staleTime = 0,
     graph,
@@ -254,6 +261,7 @@ export class PagedQueryRoot<
     ) => QueryRef<unknown[], unknown, TMeta>
     onRows: (rows: unknown[]) => void
     onChange: () => void
+    subscribeToRemovals?: (fn: PageRemovalListener) => () => void
     cursorRealtime?: {
       subscribe(fn: (event: ProcessedCacheEvent) => void): () => void
       subscribeToInvalidations(fn: () => void): () => void
@@ -274,6 +282,24 @@ export class PagedQueryRoot<
     this.#staleTime = staleTime
     this.#holdsRetry = holdsRetry
     this.#setupPage(0, undefined, undefined, graph)
+    if (subscribeToRemovals)
+      this.#removalUnsub = subscribeToRemovals((removedKey, hasNewAnswer) => {
+        const removed = new Set<string>()
+        const rows = this.#allPagesData().filter(row => {
+          const key = removedKey(row)
+          if (key === undefined) return true
+          removed.add(key)
+          return false
+        })
+        if (!removed.size) return
+        const total = this.#computeTotal()
+        this.#retained = {
+          rows,
+          hasNewAnswer,
+          total: total === undefined ? undefined : Math.max(0, total - removed.size),
+        }
+        return this.#pages[0]?.ref.hash()
+      })
     if (cursorRealtime) {
       this.#cursorReconnectUnsub = this.#pages[0]?.ref.registerReconnectReconciliation() ?? null
       this.#cursorEventUnsub = cursorRealtime.subscribe(event => {
@@ -398,7 +424,7 @@ export class PagedQueryRoot<
       }
     }
 
-    this.#onRows(this.#allPagesData())
+    this.#publishPages()
     if (
       !terminalError &&
       !state.isFetching &&
@@ -410,6 +436,12 @@ export class PagedQueryRoot<
   }
 
   loadMore(graph?: QueryGraphRef): void {
+    if (this.#retained && this.#reconcile.phase === 'idle') {
+      // An offset based on a short page would skip a survivor. Repair the
+      // loaded pages before using their continuations again.
+      for (const page of this.#pages) page.ref.refetch({ graph })
+      return
+    }
     if (this.#reconcile.phase === 'failed') {
       // Retry the failed rebuild: page zero fetching restarts it at the depth
       // it was rebuilding.
@@ -561,6 +593,8 @@ export class PagedQueryRoot<
   }
 
   teardown(): void {
+    this.#removalUnsub?.()
+    this.#retained = undefined
     this.#cursorEventUnsub?.()
     this.#cursorEventUnsub = null
     this.#cursorInvalidationUnsub?.()
@@ -578,6 +612,7 @@ export class PagedQueryRoot<
 
   #computeTotal(): number | undefined {
     if (!this.#includeTotal) return undefined
+    if (this.#retained) return this.#retained.total
     return this.#pages[0]?.ref.getPage().total
   }
 
@@ -610,7 +645,7 @@ export class PagedQueryRoot<
 
     this.#reconcile = { phase: 'idle' }
     this.#hasMoreSticky = continuation.kind !== 'done'
-    this.#onRows(this.#allPagesData())
+    this.#publishPages()
     this.#onChange()
   }
 
@@ -637,8 +672,20 @@ export class PagedQueryRoot<
     this.#pages.length = Math.min(1, this.#pages.length)
   }
 
+  #publishPages(): void {
+    const retained = this.#retained
+    if (
+      retained &&
+      this.#reconcile.phase === 'idle' &&
+      this.#pages.every(page => retained.hasNewAnswer(page.ref.hash()))
+    )
+      this.#retained = undefined
+    this.#onRows(this.#allPagesData())
+  }
+
   /** Concatenate all settled pages, preserving identity until a page ref changes. */
   #allPagesData(): unknown[] {
+    if (this.#retained) return this.#retained.rows
     if (this.#reconcile.phase !== 'idle') return this.#reconcile.rows
 
     const refs: unknown[] = []

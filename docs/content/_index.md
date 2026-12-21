@@ -492,16 +492,19 @@ can succeed without returning the name a list predicate needs. A plain create,
 update or patch should return the complete record. An empty response or a response
 with only the ID also triggers a refresh.
 
-If an optimistic create succeeds with a partial response, existing views keep
-the submitted values while Figbird checks the full record. If a later edit fails,
-those views can still roll back the edit even when the refresh also fails.
+If an optimistic write succeeds with a partial response, existing views keep
+the accepted edit while Figbird checks the full record. For example, if you
+rename a person twice and the second rename fails, you still see the first
+name you saved, even when the refresh fails. A new query waits for a complete
+record before using those changes.
 
 Optimistic edits update ordinary records immediately. A parameterised get, a
 `$select` projection or a server-only list keeps its own server values until
 the next read. A confirmed deletion removes the identified row from a live find
-and updates its total, even if the refresh fails. A `.paginate()` result spans
-several reads. If rebuilding it fails, later pages or the combined total can
-still reflect the previous result.
+and updates its total, even if the refresh fails. In a paginated projection,
+Figbird keeps the remaining rows and their corrected total together while
+it reloads the pages. If the refresh fails, `loadMore()` retries those pages
+before advancing.
 
 ### `useAction` rules
 

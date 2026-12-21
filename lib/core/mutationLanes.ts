@@ -279,7 +279,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
       const eventItem = entry.desc.method === 'remove' ? (reply ?? state.lastPresent) : reply
       if (entry.desc.method !== 'remove' && eventItem == null) {
-        if (entry.optimistic) replica.acknowledgeWrite(key, entry.desc, this.#getId)
+        if (entry.optimistic)
+          replica.acknowledgeWrite(key, entry.desc, this.#getId, inFlight?.sentAt)
         replica.invalidateRow(key)
         recheck = true
       } else {

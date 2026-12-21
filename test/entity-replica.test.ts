@@ -37,7 +37,7 @@ function assertReplicaInvariants(
         : overlay.item
       : replica.getBase(key)
     t.is(replica.getProjected(key), expected, `projection for ${key}`)
-    const shared = replica.bases.get(key)?.kind !== 'acknowledged'
+    const shared = !replica.bases.get(key)?.accepted
     t.is(replica.visible.get(key), shared ? expected : undefined, `shared value for ${key}`)
   }
 }
@@ -323,4 +323,40 @@ test('a stale create proves membership without confirming the cached row after a
   t.like(processedEvents[0], { membershipOnly: true, item: fresh })
   t.false(replica.isCurrent('1'))
   t.false(replica.confirmedSince('1', sentAt))
+})
+
+test('confirmed record, accepted input and pending intent have independent lifetimes', t => {
+  const replica = new EntityReplica()
+  const row = { id: 1, title: 'old', count: 1, updatedAt: 1 }
+  replica.writeSynced('1', row)
+  replica.acknowledgeWrite(
+    '1',
+    { method: 'patch', id: 1, serviceName: 'notes', data: { title: 'accepted' } },
+    getId,
+  )
+  const accepted = { ...row, title: 'accepted' }
+  t.deepEqual(replica.getBase('1'), accepted)
+  t.is(replica.getSynced('1'), row)
+  t.false(replica.isCurrent('1'))
+  replica.project(
+    '1',
+    [
+      {
+        optimistic: true,
+        desc: { method: 'patch', id: 1, serviceName: 'notes', data: { count: 2 } },
+      },
+    ],
+    getId,
+  )
+  t.deepEqual(replica.getProjected('1'), { ...accepted, count: 2 })
+  t.deepEqual(replica.getBase('1'), accepted)
+  t.is(replica.getSynced('1'), row)
+  t.false(replica.visible.has('1'))
+  replica.project('1', [], getId)
+  t.deepEqual(replica.getProjected('1'), accepted)
+  const server = { ...row, title: 'ACCEPTED', updatedAt: 2 }
+  replica.writeSynced('1', server)
+  t.is(replica.getProjected('1'), server)
+  t.is(replica.visible.get('1'), server)
+  t.true(replica.isCurrent('1'))
 })

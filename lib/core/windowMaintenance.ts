@@ -450,7 +450,6 @@ function applyMergeEventToQuery<TMeta>(
   const decision = decideQueryChange(query, event, hasItem, service)
   if (
     event.mode === 'optimistic' &&
-    query.desc.method === 'find' &&
     (decision.type === 'remove' || (decision.type === 'update' && decision.metaOp === 'removed'))
   )
     rememberHidden(query, event, query.rows.ids.indexOf(event.itemId))

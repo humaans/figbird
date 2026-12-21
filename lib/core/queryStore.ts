@@ -56,6 +56,7 @@ import {
   type Event,
   type ItemId,
   type MutationDescriptor,
+  type PageRemovalListener,
   type PreviousRows,
   type ProcessedProjectionEvent,
   type ProcessedServerEvent,
@@ -178,6 +179,7 @@ export class QueryStore<
   #unreferencedEntities = new Map<string, Set<EntityKey>>()
   #globalListeners: Set<(state: Map<string, ServiceState<TMeta>>) => void> = new Set()
   #processedEventListeners: Set<(event: ProcessedCacheEvent) => void> = new Set()
+  #pageRemovals = new Map<string, Set<PageRemovalListener>>()
   #invalidationListeners: Set<(event: QueryInvalidation) => void> = new Set()
   #projectionSettlementListeners: Set<(event: ProcessedProjectionEvent) => void> = new Set()
 
@@ -462,6 +464,7 @@ export class QueryStore<
     this.#batch.clear()
     this.#globalListeners.clear()
     this.#processedEventListeners.clear()
+    this.#pageRemovals.clear()
     this.#invalidationListeners.clear()
     this.#projectionSettlementListeners.clear()
     this.#fetchEventJournal.clear()
@@ -716,6 +719,16 @@ export class QueryStore<
    */
   subscribeToProcessedEvents(fn: (event: ProcessedCacheEvent) => void): () => void {
     return subscribe(this.#processedEventListeners, fn)
+  }
+
+  subscribeToPageRemovals(serviceName: string, fn: PageRemovalListener): () => void {
+    const listeners = this.#pageRemovals.get(serviceName) ?? new Set<PageRemovalListener>()
+    this.#pageRemovals.set(serviceName, listeners)
+    listeners.add(fn)
+    return () => {
+      listeners.delete(fn)
+      if (!listeners.size) this.#pageRemovals.delete(serviceName)
+    }
   }
 
   /** Row and service changes that bypass the entity cache. */
@@ -1347,7 +1360,24 @@ export class QueryStore<
     // An overlay can hide a deletion from the visible event stream. Use
     // confirmed identity for every source, including verified omissions.
     const context = this.#eventContext(service, touch)
-    for (const event of confirmedRemovals(batch.confirmed)) {
+    const removals = confirmedRemovals(batch.confirmed)
+    const listeners = this.#pageRemovals.get(serviceName)
+    if (listeners && removals.length) {
+      const keys = new Set(removals.map(event => event.itemId))
+      const removedKey = (row: unknown) => {
+        const id = service.getId(row)
+        const key = id === undefined ? undefined : entityKey(id)
+        return key !== undefined && keys.has(key) ? key : undefined
+      }
+      // Only a request sent after the removal can replace the repaired total.
+      const at = replicaOf(service).stamp()
+      const hasNewAnswer = (id: string) => (service.queries.get(id)?.membershipSentAt ?? 0) > at
+      for (const apply of listeners) {
+        const id = apply(removedKey, hasNewAnswer)
+        if (id !== undefined) touch(id)
+      }
+    }
+    for (const event of removals) {
       for (const id of service.itemQueryIndex.get(event.itemId) ?? []) {
         const query = service.queries.get(id)
         if (

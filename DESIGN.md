@@ -77,8 +77,9 @@ Rules that repeatedly decided API questions; new surface should be tested agains
 
 ## Core Model
 
-- **Rows.** The entity replica keeps the latest confirmed object and its visible value
-  with pending edits applied. A failed write drops out of that calculation.
+- **Rows.** The entity replica keeps the last complete server record and any
+  accepted changes awaiting verification. Pending edits apply on top. Rejecting
+  an edit removes just that intent.
 - **Queries.** Each result keeps its own ordered ids and metadata. Snapshots, projections
   and server-computed results keep their own values. Relations assemble their rows from
   the corresponding query results.
@@ -99,8 +100,11 @@ and a verified omission from a complete read all establish the same fact about
 an ID. Each live projected find holding that ID drops it and adjusts its total once, even if
 an optimistic write already hid the ordinary record or the next refresh fails.
 A get or a projection without enough IDs must recheck before showing the response.
-An accumulated pagination result has a separate lifetime. Its total comes from
-the first page, and a cursor rebuild retains the previous prefix on failure.
+A paginated projection counts each deleted ID once across all loaded pages.
+It retains the surviving rows and corrected total together until every page
+has an answer requested after the deletion. This keeps a failed offset refill
+or cursor rebuild from combining different answers. A deletion outside the
+loaded pages needs a server answer to establish the new total.
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts
@@ -111,7 +115,9 @@ receives the complete record.
 
 A dotted filter can follow a plain foreign key locally. When a related query computes fields or
 filters the joined rows, the server decides parent membership even if the
-child query can apply its own predicate locally.
+child query can apply its own predicate locally. The first independent ordinary
+read of a related row can therefore invalidate the parent even if the replica
+had no previous value. The graph's own initial reads cannot invalidate themselves.
 
 Three optimizations require an ordinary ID filter. Seeding an ID lookup from cache,
 batching gets and verifying rows omitted from a page walk all use the same check.
@@ -626,8 +632,8 @@ They project and roll back together. Use an explicit mutation queue for ordered 
 
 **Per-record mutation lanes.** Keyed CRUD calls for one `(service, id)` apply their optimistic
 intents immediately but reach the adapter one at a time. A lane owns the ordered intents and their
-transport. The service's entity replica projects pending intents over one base per ID.
-An ordinary fetch, realtime change or full acknowledgement supplies a confirmed base.
+transport. An ordinary fetch, realtime change or full acknowledgement supplies
+a confirmed record. A successful write can also supply just an acknowledgement.
 Rejection drops the failed intent, so rollback preserves newer
 fields even when the write began before the last fetch. A failed
 create cancels the queued writes that depended on the identity. Different records stay parallel,
@@ -642,15 +648,21 @@ and live reads recheck membership and values. Empty, ID-only and ID-less replies
 require the same recheck. A keyed removal confirms deletion even without a body.
 If a direct write has no identifiable result, recheck the service's live reads.
 
-After a successful optimistic create with a partial reply, the accepted input
-becomes the rollback point for existing readers. It excludes later pending edits
-and cannot seed another query or establish freshness. A complete server row
-supersedes it. A later verified deletion clears it. A failed background read
-surfaces the error and leaves those facts intact. For example, if a rename fails
-while verification is offline, the list and detail view both show the accepted
-name again. A list read that started before the create succeeded cannot erase
-that input with an older omission. Replay uses the current projection, so a
-patch whose base was deleted cannot bring back the old row.
+For each ID the replica keeps three facts separate.
+
+1. The last complete server row supplies the confirmed fields and freshness.
+2. A successful optimistic write with a partial reply advances the rollback
+   point for existing readers. The replica folds accepted changes into one
+   private value per ID. This value cannot seed a new reader or prove membership.
+3. Pending intents apply in order over that value. A rejected edit or removal
+   restores the previous value for the readers that showed it, including gets.
+
+For example, if the server accepts a rename and then rejects a second rename,
+the list and detail view both show the first edit while verification is offline.
+A read sent before the first acknowledgement cannot erase it. A later complete
+answer replaces it, including when the server normalized the name. A verified
+deletion clears both the confirmed and accepted values. Replay uses the current
+projection, so a patch whose base was deleted cannot bring back the old row.
 
 A row's pending writes can change the visible value of a fetch or realtime event. The event
 keeps its source, and the journal records the server change once. Confirmed writes publish each

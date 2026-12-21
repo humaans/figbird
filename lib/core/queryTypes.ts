@@ -85,6 +85,7 @@ export type OptimisticOverlayEntry = { kind: 'upsert'; item: unknown } | { kind:
 export type QueuedEvent = CacheEventBase & {
   mode: 'server'
   source: 'realtime' | 'mutation' | 'fetch'
+  fetchQueryId?: string
   /** For a fetched row, the replica's stamp of the request that returned it. */
   sentAt?: number
 }
@@ -131,6 +132,7 @@ export type ProcessedProjectionEvent = ProcessedEventBase & {
 export type ProcessedServerEvent = ProcessedEventBase & {
   mode: 'server'
   source: 'realtime' | 'mutation' | 'fetch'
+  fetchQueryId?: string
 }
 
 export type ProcessedCacheEvent =
@@ -153,6 +155,13 @@ export interface RealtimeInvalidation {
 }
 
 export type QueryInvalidation = RealtimeInvalidation | { mode: 'service'; serviceName: string }
+
+/** Apply a confirmed deletion to an accumulated result before its individual
+ * pages change. The root returns the page to notify in the same commit. */
+export type PageRemovalListener = (
+  removedKey: (row: unknown) => EntityKey | undefined,
+  hasNewAnswer: (queryId: string) => boolean,
+) => string | undefined
 
 export type QueryStatus = 'loading' | 'success' | 'error'
 
