@@ -234,7 +234,7 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
    */
   serverDecided?: boolean | undefined
   /**
-   * Rows a page hid for the user's own pending write since the server last filled it.
+   * Rows hidden by a pending write or removed from a projected server page.
    * The page is that many rows short, not at the end of its set.
    */
   hiddenRows?: number | undefined

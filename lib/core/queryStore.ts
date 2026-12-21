@@ -568,6 +568,7 @@ export class QueryStore<
     if (!query || query.state.status !== 'success') return EMPTY_PAGE
     return queryPage({
       rows: query.rows.data,
+      removedRows: query.maintenance.isProjection ? query.hiddenRows : undefined,
       meta: query.state.meta,
       query: queryOfParams(query.desc.params),
       pageInfo: query.state.pageInfo,

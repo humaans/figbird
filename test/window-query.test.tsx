@@ -23,7 +23,7 @@ import {
   type PagerPage,
   type PagerView,
 } from '../lib/core/windowQueryPager.js'
-import { TestClock } from './clock.js'
+import { flushTasks, TestClock } from './clock.js'
 import { dom, it } from './dom.js'
 import { createTestApp } from './helpers.js'
 
@@ -2273,4 +2273,35 @@ test('window query: a relation failing during cursor revalidation keeps the reva
     [0, 1, 2, 3].map(index => settled.data.get(index)?.id),
     [99, 1, 2, 3],
   )
+})
+
+test('a locally removed cursor row leaves a gap while the server refills the page', async t => {
+  const rows = makeRows(4)
+  const app = createCursorWindowApp(rows)
+  t.teardown(() => app.figbird.dispose())
+  const ref = app.figbird.window(app.figbird.q.items.server(), {
+    pageSize: 1,
+    preloadPages: 0,
+    maxPages: 3,
+  })
+  const range = { start: 0, end: 1 }
+  const read = readSettledWindow(ref, range)
+  t.teardown(read.unsubscribe)
+  t.is((await read.promise).data.get(0)?.id, 1)
+  const release = app.holdNextCursor(null)
+  app.replaceRows(rows.slice(1))
+  app.emit('removed', rows[0]!)
+  const pending = ref.getSnapshot(range)
+  app.failWith(new Error('offline'))
+  release()
+  await flushTasks()
+  const failed = ref.getSnapshot(range)
+  t.is(pending.status, 'success')
+  t.false(pending.data.has(0))
+  t.is(failed.status, 'success')
+  t.is(failed.error?.message, 'offline')
+  app.failWith(null)
+  ref.refetch()
+  await flushTasks()
+  t.is(ref.getSnapshot(range).data.get(0)?.id, 2)
 })

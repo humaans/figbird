@@ -101,10 +101,12 @@ an ID. Each live projected find holding that ID drops it and adjusts its total o
 an optimistic write already hid the ordinary record or the next refresh fails.
 A get or a projection without enough IDs must recheck before showing the response.
 A paginated projection counts each deleted ID once across all loaded pages.
-It retains the surviving rows and corrected total together until every page
-has an answer requested after the deletion. This keeps a failed offset refill
-or cursor rebuild from combining different answers. A deletion outside the
-loaded pages needs a server answer to establish the new total.
+It retains the surviving rows, corrected total and continuation together until
+every page has an answer requested after the deletion. This keeps a failed
+offset refill or cursor rebuild from combining different answers. A deletion
+outside the loaded pages needs a server answer to establish the new total.
+A window keeps the original span of a shortened page so a local gap cannot
+invalidate a cursor.
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts
@@ -660,7 +662,10 @@ For each ID the replica keeps three facts separate.
 For example, if the server accepts a rename and then rejects a second rename,
 the list and detail view both show the first edit while verification is offline.
 A read sent before the first acknowledgement cannot erase it. A later complete
-answer replaces it, including when the server normalized the name. A verified
+answer replaces it, including when the server normalized the name. If a complete
+row arrived between dispatch and a partial acknowledgement, keep the top-level
+fields the server changed and apply the edit to the others. Only another full
+read can settle conflicting edits to the same field. A verified
 deletion clears both the confirmed and accepted values. Replay uses the current
 projection, so a patch whose base was deleted cannot bring back the old row.
 

@@ -12,7 +12,7 @@ import type {
 } from './queryTypes.js'
 import { entityKey } from './queryTypes.js'
 import { datesToIso } from './wireDates.js'
-import { sameValue } from './valueEquality.js'
+import { isPlainRecord, sameValue } from './valueEquality.js'
 
 interface OptimisticData {
   data: unknown
@@ -194,13 +194,23 @@ export class EntityReplica {
     key: EntityKey,
     desc: MutationDescriptor,
     getId: (item: unknown) => ItemId | undefined,
-    sentAt?: number,
+    dispatched?: { base: unknown; sentAt: number } | null,
   ): void {
-    // A complete echo may already have normalized the submitted values.
     if (desc.method === 'create' && this.hasSynced(key)) return
-    if (sentAt !== undefined && this.confirmedSince(key, sentAt) && this.sourceOf(key) === 'live')
-      return
-    this.#acknowledge(key, this.#applyIntent(this.getBase(key), desc, getId))
+    const current = this.getBase(key)
+    let next = this.#applyIntent(current, desc, getId)
+    if (dispatched && this.confirmedSince(key, dispatched.sentAt)) {
+      // A newer row may contain a normalized echo or an unrelated edit.
+      // Keep fields the server changed and accept the rest of our intent.
+      const before = dispatched.base
+      if (!isPlainRecord(before) || !isPlainRecord(current) || !isPlainRecord(next)) return
+      const unchanged = Object.entries(next).filter(([field]) =>
+        sameValue(before[field], current[field]),
+      )
+      next = { ...current, ...Object.fromEntries(unchanged) }
+      if (sameValue(next, current)) return
+    }
+    this.#acknowledge(key, next)
   }
 
   #acknowledge(key: EntityKey, item: unknown): void {

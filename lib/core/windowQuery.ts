@@ -93,6 +93,8 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   lastUsed: number
   /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
+  /** A projection can lose a row locally without changing its cursor's span. */
+  servedRows?: number | undefined
   /** Hides the page's rows while it is refetched after a failure. */
   slot: PageChainSlot
 }
@@ -622,10 +624,11 @@ export class WindowQueryRef<
     } else if (action.kind === 'ready' && state.status === 'success') {
       const metadata = page.ref.rootMetadata()
       page.failure = undefined
+      page.servedRows = metadata.servedRows
       const effect = this.#pager.pageSucceeded(
         {
           start,
-          rowCount: state.data.length,
+          rowCount: page.servedRows ?? state.data.length,
           ids: state.data.map(item => this.#host.adapter.getId(item)),
           continuation: metadata.continuation,
           total: metadata.total,
@@ -755,7 +758,9 @@ export class WindowQueryRef<
       start,
       status: page.slot.isPending ? 'loading' : page.failure ? 'error' : state.status,
       rowCount:
-        state.status === 'success' && !page.slot.isPending && !page.failure ? state.data.length : 0,
+        state.status === 'success' && !page.slot.isPending && !page.failure
+          ? (page.servedRows ?? state.data.length)
+          : 0,
     }
   }
 

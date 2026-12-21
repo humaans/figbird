@@ -8,6 +8,8 @@ export type PageContinuation =
 /** The engine's page view, independent of the adapter's metadata envelope. */
 export interface QueryPage {
   rows: unknown[]
+  /** Original size of a server page shortened locally by a deletion. */
+  servedRows?: number
   total: number | undefined
   continuation: PageContinuation
 }
@@ -42,12 +44,14 @@ export function servedPageCap(meta: unknown, rowCount: number, skip: number): nu
 /** Normalize current rows as well as fetched rows, so realtime totals stay current. */
 export function queryPage({
   rows,
+  removedRows = 0,
   meta,
   query,
   pageInfo,
   allPages,
 }: {
   rows: unknown[]
+  removedRows?: number | undefined
   meta: unknown
   query: Record<string, unknown> | undefined
   pageInfo?: PageInfo | undefined
@@ -56,10 +60,11 @@ export function queryPage({
   const metadata = meta && typeof meta === 'object' ? meta : {}
   const reportedTotal = pageInfo?.total ?? ('total' in metadata ? metadata.total : undefined)
   const total = typeof reportedTotal === 'number' && reportedTotal >= 0 ? reportedTotal : undefined
+  const servedRows = rows.length + removedRows
+  const page = { rows, total, ...(removedRows ? { servedRows } : {}) }
   if (pageInfo) {
     return {
-      rows,
-      total,
+      ...page,
       continuation: pageInfo.hasMore
         ? { kind: 'cursor', cursor: pageInfo.endCursor }
         : { kind: 'done' },
@@ -68,10 +73,9 @@ export function queryPage({
   const limit = servedLimit(metadata, query?.$limit)
   const offset = typeof query?.$skip === 'number' ? query.$skip : 0
   return {
-    rows,
-    total,
+    ...page,
     continuation:
-      !allPages && typeof limit === 'number' && limit > 0 && rows.length >= limit
+      !allPages && typeof limit === 'number' && limit > 0 && servedRows >= limit
         ? { kind: 'offset', offset: offset + limit }
         : { kind: 'done' },
   }

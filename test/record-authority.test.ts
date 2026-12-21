@@ -547,3 +547,57 @@ test('a new get waits for verification instead of seeding from an accepted edit'
   t.deepEqual(detail.getSnapshot().data, server)
   t.deepEqual(list.getSnapshot().data, [server])
 })
+
+for (const changed of ['unrelated', 'normalized', 'both'] as const)
+  test(`a partial patch retains accepted fields alongside a concurrent ${changed} change`, async t => {
+    const { figbird, people } = app({ 1: ada })
+    t.teardown(() => figbird.dispose())
+    const detail = figbird.query(figbird.q.people.get(1))
+    const list = figbird.query(figbird.q.people.all())
+    for (const ref of [detail, list]) t.teardown(ref.subscribe(() => {}))
+    await flushTasks()
+    const ack = deferred<{ id: number }>()
+    Object.assign(people, { patch: () => ack.promise, find: offline, get: offline })
+    const write = figbird.m.people.patch(
+      1,
+      { name: 'Grace', status: 'active' },
+      { params: { query: { $select: ['id'] } } },
+    )
+    await flushTasks()
+    const concurrent = {
+      id: 1,
+      name: changed === 'unrelated' ? ada.name : 'GRACE',
+      status: changed === 'normalized' ? 'active' : 'inactive',
+    }
+    people.emit('patched', concurrent)
+    await flushTasks()
+    ack.resolve({ id: 1 })
+    await write
+    await flushTasks()
+    const expected = { ...concurrent, name: changed === 'unrelated' ? 'Grace' : 'GRACE' }
+    t.deepEqual(detail.getSnapshot().data, expected)
+    t.deepEqual(list.getSnapshot().data, [expected])
+  })
+
+test('an unchanged read of a realtime row during a patch cannot count as its echo', async t => {
+  const { figbird, people } = app()
+  t.teardown(() => figbird.dispose())
+  const list = figbird.query(figbird.q.people.all())
+  t.teardown(list.subscribe(() => {}))
+  await list.suspensePromise()
+  people.data[1] = ada
+  people.emit('created', ada)
+  await flushTasks()
+  const ack = deferred<{ id: number }>()
+  people.patch = () => ack.promise
+  const write = figbird.m.people.patch(1, { name: 'accepted' })
+  await flushTasks()
+  list.refetch()
+  await flushTasks()
+  t.is(list.getSnapshot().data?.[0]?.name, 'accepted')
+  people.find = offline
+  ack.resolve({ id: 1 })
+  await write
+  await flushTasks()
+  t.is(list.getSnapshot().data?.[0]?.name, 'accepted')
+})

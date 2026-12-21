@@ -20,6 +20,8 @@ export interface RootSnapshot {
 
 /** Adapter-neutral metadata attached to the relational root query. */
 export interface RootMetadata {
+  /** Size before any confirmed deletions were applied locally. */
+  servedRows?: number
   /** Normalized native continuation metadata, when the root is page-backed. */
   continuation: PageContinuation
   /** Server-reported result-set size, when the adapter supplied one. */
@@ -146,8 +148,8 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
   }
 
   metadata(): RootMetadata {
-    const { continuation, total } = this.#queryRef.getPage()
-    return { continuation, total }
+    const { continuation, total, servedRows } = this.#queryRef.getPage()
+    return { continuation, total, ...(servedRows === undefined ? {} : { servedRows }) }
   }
 
   ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void {
@@ -228,9 +230,9 @@ export class PagedQueryRoot<
   #cursorInvalidationUnsub: (() => void) | null = null
   #cursorReconnectUnsub: (() => void) | null = null
   #removalUnsub?: () => void
-  // Keep rows and total from one answer while pages refill independently.
+  // Keep rows, total and continuation together while pages refill independently.
   #retained:
-    | { rows: unknown[]; total: number | undefined; hasNewAnswer: (queryId: string) => boolean }
+    | { rows: unknown[]; metadata: RootMetadata; hasNewAnswer: (queryId: string) => boolean }
     | undefined
 
   constructor({
@@ -292,11 +294,14 @@ export class PagedQueryRoot<
           return false
         })
         if (!removed.size) return
-        const total = this.#computeTotal()
+        const { total, continuation } = this.metadata()
         this.#retained = {
           rows,
           hasNewAnswer,
-          total: total === undefined ? undefined : Math.max(0, total - removed.size),
+          metadata: {
+            continuation,
+            total: total === undefined ? undefined : Math.max(0, total - removed.size),
+          },
         }
         return this.#pages[0]?.ref.hash()
       })
@@ -436,7 +441,10 @@ export class PagedQueryRoot<
   }
 
   loadMore(graph?: QueryGraphRef): void {
-    if (this.#retained && this.#reconcile.phase === 'idle') {
+    if (
+      this.#reconcile.phase === 'idle' &&
+      (this.#retained || this.#pages.some(page => page.ref.getPage().servedRows !== undefined))
+    ) {
       // An offset based on a short page would skip a survivor. Repair the
       // loaded pages before using their continuations again.
       for (const page of this.#pages) page.ref.refetch({ graph })
@@ -519,6 +527,7 @@ export class PagedQueryRoot<
   }
 
   metadata(): RootMetadata {
+    if (this.#retained) return this.#retained.metadata
     return {
       continuation: this.#pages.at(-1)?.ref.getPage().continuation ?? { kind: 'done' },
       total: this.#computeTotal(),
@@ -538,7 +547,9 @@ export class PagedQueryRoot<
   }
 
   pagination(): RelationalPaginationState {
-    const hasMore = this.#hasMoreSticky
+    const hasMore = this.#retained
+      ? this.#retained.metadata.continuation.kind !== 'done'
+      : this.#hasMoreSticky
     const isLoadingMore = this.#isLoadingMore
     const loadMoreError = this.#loadMoreError
     const total = this.#computeTotal()
@@ -612,7 +623,7 @@ export class PagedQueryRoot<
 
   #computeTotal(): number | undefined {
     if (!this.#includeTotal) return undefined
-    if (this.#retained) return this.#retained.total
+    if (this.#retained) return this.#retained.metadata.total
     return this.#pages[0]?.ref.getPage().total
   }
 

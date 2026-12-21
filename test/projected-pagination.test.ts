@@ -74,44 +74,51 @@ for (const cursor of [false, true])
         })
 
 for (const cursor of [false, true])
-  test(`${cursor ? 'cursor' : 'offset'} late response cannot restore the old total after a deletion`, async t => {
-    const feathers = mockFeathers({ items: { data: {} } })
-    const api = feathers.service('items')
-    const figbird = new Figbird({
-      schema,
-      adapter: new FeathersAdapter(
-        feathers,
-        cursor ? { defaultPagination: cursorPagination({}) } : {},
-      ),
-      eventBatchInterval: 0,
-      reconcileCooldown: 0,
-      retry: false,
+  for (const initialRead of [true, false])
+    test(`${cursor ? 'cursor' : 'offset'} late response (initial=${initialRead}) cannot restore the old total after a deletion`, async t => {
+      const feathers = mockFeathers({ items: { data: {} } })
+      const api = feathers.service('items')
+      const figbird = new Figbird({
+        schema,
+        adapter: new FeathersAdapter(
+          feathers,
+          cursor ? { defaultPagination: cursorPagination({}) } : {},
+        ),
+        eventBatchInterval: 0,
+        reconcileCooldown: 0,
+        retry: false,
+      })
+      t.teardown(() => figbird.dispose())
+      const initial = [1, 2].map(id => ({ id, name: String(id) }))
+      const stale = deferred<void>()
+      let reads = 0
+      api.find = async () => {
+        reads++
+        if (reads === (initialRead ? 1 : 2)) await stale.promise
+        if (reads > (initialRead ? 1 : 2)) throw new Error('offline')
+        return { data: initial, limit: 2, total: 4, skip: 0, hasNextPage: true, endCursor: '2' }
+      }
+      const ref = figbird.query(
+        figbird.q.items.server().paginate({ pageSize: 2, includeTotal: true }),
+      )
+      t.teardown(ref.subscribe(() => {}))
+      await flushTasks()
+      const continuation = ref.rootMetadata().continuation
+      if (!initialRead) {
+        t.true(ref.getSnapshot().pagination?.hasMore)
+        ref.refetch()
+        await flushTasks()
+      }
+      t.is(reads, initialRead ? 1 : 2)
+      api.emit('removed', { id: 1 })
+      await flushTasks()
+      stale.resolve()
+      await flushTasks()
+      t.true(ref.getSnapshot().pagination?.hasMore)
+      if (!initialRead) t.deepEqual(ref.rootMetadata().continuation, continuation)
+      t.deepEqual(ref.getSnapshot().data, initial.slice(1))
+      t.is(ref.getSnapshot().pagination?.total, 3)
     })
-    t.teardown(() => figbird.dispose())
-    const initial = [1, 2].map(id => ({ id, name: String(id) }))
-    const stale = deferred<void>()
-    let reads = 0
-    api.find = async () => {
-      reads++
-      if (reads === 2) await stale.promise
-      if (reads > 2) throw new Error('offline')
-      return { data: initial, limit: 2, total: 4, skip: 0, hasNextPage: true, endCursor: '2' }
-    }
-    const ref = figbird.query(
-      figbird.q.items.server().paginate({ pageSize: 2, includeTotal: true }),
-    )
-    t.teardown(ref.subscribe(() => {}))
-    await flushTasks()
-    ref.refetch()
-    await flushTasks()
-    t.is(reads, 2)
-    api.emit('removed', { id: 1 })
-    await flushTasks()
-    stale.resolve()
-    await flushTasks()
-    t.deepEqual(ref.getSnapshot().data, initial.slice(1))
-    t.is(ref.getSnapshot().pagination?.total, 3)
-  })
 
 for (const cursor of [false, true])
   test(`${cursor ? 'cursor' : 'offset'} verified omissions repair only the live prefix and retry without skipping rows`, async t => {

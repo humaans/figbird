@@ -181,6 +181,7 @@ function applyVisibleEventEffect<TMeta>(
   const hasItem = service.itemQueryIndex.get(itemId)?.has(queryId) ?? false
   if (effect === 'remove') {
     if (!hasItem || query.state.status !== 'success') return false
+    const { pageInfo } = query.state
     const nextState: QueryState<unknown, TMeta> =
       query.desc.method === 'get'
         ? {
@@ -193,9 +194,20 @@ function applyVisibleEventEffect<TMeta>(
         : {
             ...query.state,
             meta: itemRemoved(query.state.meta),
+            ...(pageInfo?.total === undefined
+              ? {}
+              : {
+                  pageInfo: { ...pageInfo, total: Math.max(0, pageInfo.total - 1) },
+                }),
             data: query.rows.data.filter(item => !itemHasKey(item, itemId, service.getId)),
           }
-    commitQuery(service, { ...query, state: nextState })
+    // A shorter local projection says nothing about how many rows the server
+    // served, or whether it issued another cursor.
+    const hiddenRows =
+      query.maintenance.isProjection && query.desc.method === 'find'
+        ? (query.hiddenRows ?? 0) + 1
+        : query.hiddenRows
+    commitQuery(service, { ...query, hiddenRows, state: nextState })
     touch(queryId)
     return true
   }
