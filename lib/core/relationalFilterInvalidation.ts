@@ -30,6 +30,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   schema,
   ast,
   relationPlans,
+  projectedServices,
   store,
   isOwned,
   reconcileRoot,
@@ -39,6 +40,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   schema: Schema
   ast: QueryAST
   relationPlans: RelationPlan[]
+  projectedServices: ReadonlySet<string>
   store: RelationalFilterInvalidationStore
   isOwned: () => boolean
   reconcileRoot: () => void
@@ -56,6 +58,11 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
 
   const add = (service: string, query: unknown, reconcile: () => void, root = false) => {
     const dependencies = collectRelationalFilterDependencies(schema, service, query)
+    if (root) {
+      for (const dep of dependencies) {
+        if (projectedServices.has(dep.serviceName)) dep.projected = true
+      }
+    }
     if (dependencies.length) {
       targets.push({
         servicePath: resolveServicePath(schema, service),

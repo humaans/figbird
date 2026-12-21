@@ -39,11 +39,7 @@ import {
   type RootSource,
 } from './relationalQueryRoots.js'
 import { createRelationAssembler, type AssembledRelationData } from './relationalAssembly.js'
-import {
-  createRelationalFilterMatcher,
-  hasRelationalFilter,
-  relationalFilterServerReasons,
-} from './relationalFilters.js'
+import { createRelationalFilterMatcher, planRelationalFilters } from './relationalFilters.js'
 import type { AnySchema, Schema } from './schema.js'
 import { resolveServicePath } from './schema.js'
 import type { ValueComparator } from './sort.js'
@@ -228,6 +224,7 @@ export class RelationalQueryRef<
   #rootOverride: RelationalRootOverride | null
   #singleRootRef: QueryRef<unknown[], unknown, TMeta> | null = null
   #relationPlans: RelationPlan[]
+  #filters: ReturnType<typeof planRelationalFilters>
 
   constructor(
     host: RelationalQueryHost<TParams, TMeta, TQuery>,
@@ -240,6 +237,9 @@ export class RelationalQueryRef<
     this.#ast = ast
     this.#schema = schema
     this.#relationPlans = compileRelations(ast, schema, ast.snapshot ? 'disabled' : 'merge')
+    this.#filters = planRelationalFilters(schema, ast, this.#relationPlans, service =>
+      locallySupportedOperators(host.adapter, resolveServicePath(schema, service)),
+    )
     this.#queryId = `rq/${hashObject(options?.root ? { ast, root: options.root } : ast)}`
     this.#onIdle = options?.onIdle ?? null
     this.#onLeaseExpired = options?.onLeaseExpired ?? null
@@ -770,17 +770,14 @@ export class RelationalQueryRef<
 
   #rootQueryContext() {
     const serviceName = resolveServicePath(this.#schema, this.#ast.service)
-    const matcherConfig = hasRelationalFilter(this.#schema, this.#ast)
+    const matcherConfig = this.#filters.hasFilters
       ? {
           matcher: this.#createRelationalMatcher(this.#ast),
           matcherKey: `relfilter:${serviceName}:${hashObject(this.#ast.query)}`,
         }
       : {}
     // `.server()`, or relational filters the client can't evaluate locally.
-    const rootReasons = rootServerReasons(
-      Boolean(this.#ast.server),
-      relationalFilterServerReasons(this.#schema, this.#ast),
-    )
+    const rootReasons = rootServerReasons(Boolean(this.#ast.server), this.#filters.reasons)
     const server = rootReasons.length > 0
     return { serviceName, matcherConfig, rootReasons, server }
   }
@@ -821,6 +818,7 @@ export class RelationalQueryRef<
       schema: this.#schema,
       ast: this.#ast,
       relationPlans: this.#relationPlans,
+      projectedServices: this.#filters.projectedServices,
       store: this.#host.queryStore,
       isOwned: () => this.#lifetime.owned,
       reconcileRoot: () => this.#root?.reconcile(),

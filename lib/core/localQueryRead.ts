@@ -228,6 +228,7 @@ function pinnedIds<TMeta extends Record<string, unknown>>(
   query: ReadableQuery<TMeta>,
   ctx: LocalReadContext<TMeta>,
 ): { field: string; ids: ItemId[] } | null {
+  if (!queryPolicy(query.maintenance).canUseIdFilter) return null
   const isId = (value: unknown): value is ItemId =>
     typeof value === 'string' || typeof value === 'number'
   for (const [field, value] of Object.entries(queryOfParams(query.desc.params) ?? {})) {

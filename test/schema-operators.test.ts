@@ -1,7 +1,7 @@
 import test from 'ava'
-import { createSchema, service } from '../lib'
+import { createSchema, FeathersAdapter, Figbird, service } from '../lib'
 import { flushTasks } from './clock.js'
-import { createTestApp } from './helpers.js'
+import { createTestApp, mockFeathers } from './helpers.js'
 
 type Person = { id: number; name: string; status: 'active' | 'offboarded' }
 const person: Person = { id: 1, name: 'Ada', status: 'active' }
@@ -146,6 +146,109 @@ test('a custom id predicate can match more than the cached id', async t => {
   await flushTasks()
   t.is(feathers.service('people').counts.find, 1)
   t.deepEqual(list.getSnapshot().data, [person, child])
+})
+
+for (const policy of ['service', 'relation', 'parameter'] as const) {
+  test(`a dotted filter cannot use a raw event in place of a computed ${policy} result`, async t => {
+    const people = api('api/people')
+    const { figbird, feathers } = createTestApp(
+      createSchema({
+        services: {
+          people: policy === 'service' ? people.server() : people.operators({ include: 'server' }),
+          teams: service<{ item: { id: number; leadId: number; title: string } }>(),
+        },
+        relationships: {
+          teams: ({ one }) => ({
+            lead: one({ sourceField: 'leadId', destService: 'people', destField: 'id' }),
+          }),
+        },
+      }),
+      {
+        'api/people': { data: { 1: { ...person, name: 'computed' } } },
+        teams: { data: { 1: { id: 1, leadId: 1, title: 'A' } } },
+      },
+    )
+    t.teardown(() => figbird.dispose())
+    const base = figbird.q.teams.where({ 'lead.name': 'computed' })
+    const query = base.related('lead', p =>
+      policy === 'relation'
+        ? p.server()
+        : policy === 'parameter'
+          ? p.where({ include: ['reports'] })
+          : p,
+    )
+    const ref = figbird.query(query)
+    t.teardown(ref.subscribe(() => {}))
+    await ref.suspensePromise()
+    t.is(ref.getSnapshot().data?.[0]?.lead?.name, 'computed')
+    feathers.service('api/people').emit('patched', { ...person, name: 'raw' })
+    await flushTasks()
+    const teams = feathers.service('teams')
+    const calls = teams.counts.find
+    teams.data[1] = { id: 1, leadId: 1, title: 'B' }
+    teams.emit('patched', teams.data[1])
+    await flushTasks()
+    t.is(ref.getSnapshot().data?.[0]?.title, 'B')
+    t.is(ref.getSnapshot().data?.[0]?.lead?.name, 'computed')
+    t.is(teams.counts.find, calls + 1)
+    t.is(figbird.explain(query).nodes[0]?.class, 'server-authoritative')
+    // The computed name can change when another field changes.
+    delete teams.data[1]
+    feathers.service('api/people').emit('patched', { ...person, name: 'raw', status: 'offboarded' })
+    await flushTasks()
+    t.deepEqual(ref.getSnapshot().data, [])
+  })
+}
+
+function customIdFixture() {
+  const feathers = mockFeathers({ 'api/people': { data: { 1: person, 2: { ...person, id: 2 } } } })
+  const people = feathers.service('api/people')
+  const find = people.find.bind(people)
+  people.find = async params => {
+    const result = await find(params)
+    return params?.query?.id
+      ? { ...result, data: result.data.map(row => ({ ...row, name: 'computed' })) }
+      : result
+  }
+  const figbird = new Figbird({
+    schema: createSchema({ services: { people: api('api/people').operators({ id: 'server' }) } }),
+    adapter: new FeathersAdapter(feathers, { batchGets: true }),
+    reconcileCooldown: 0,
+    retry: false,
+  })
+  return { people, figbird }
+}
+
+test('batched gets never substitute a custom id filter for plain gets', async t => {
+  const { people, figbird } = customIdFixture()
+  t.teardown(() => figbird.dispose())
+  const refs = [1, 2].map(id => figbird.query(figbird.q.people.get(id)))
+  for (const ref of refs) t.teardown(ref.subscribe(() => {}))
+  await Promise.all(refs.map(ref => ref.suspensePromise()))
+  t.deepEqual(
+    refs.map(ref => ref.getSnapshot().data?.name),
+    ['Ada', 'Ada'],
+  )
+  t.like(people.counts, { get: 2, find: 0 })
+})
+
+test('an omission from .all() cannot confirm or remove an entity through a custom id filter', async t => {
+  const { people, figbird } = customIdFixture()
+  t.teardown(() => figbird.dispose())
+  const all = figbird.query(figbird.q.people.all())
+  t.teardown(all.subscribe(() => {}))
+  await all.suspensePromise()
+  const plain = figbird.query(figbird.q.people.get(1))
+  t.teardown(plain.subscribe(() => {}))
+  await plain.suspensePromise()
+  const find = people.find.bind(people)
+  people.find = async params =>
+    params?.query?.id ? find(params) : { data: [], total: 0, limit: 100, skip: 0 }
+  people.data[1] = { ...person, name: 'updated' }
+  await all.refetch()
+  await flushTasks()
+  t.deepEqual(plain.getSnapshot().data, people.data[1])
+  t.is(people.counts.find, 1)
 })
 
 test('offset pagination describes the same server policy that its pages use', async t => {

@@ -7,10 +7,7 @@ import {
   type ExplainNode,
   type QueryNodeClass,
 } from './queryClassification.js'
-import {
-  relationalFilterServerReasons,
-  relationRefinementServerReasons,
-} from './relationalFilters.js'
+import { planRelationalFilters, relationRefinementServerReasons } from './relationalFilters.js'
 import { resolveServicePath, type RelationshipDef, type Schema } from './schema.js'
 import { isPlainGet, type FindDescriptor, type FindQueryConfig } from './queryTypes.js'
 
@@ -213,9 +210,10 @@ export function explainQuery(
   hasNativePagination: (serviceName: string) => boolean,
 ): ExplainNode[] {
   const snapshot = Boolean(ast.snapshot)
+  const relations = compileRelations(ast, schema, snapshot ? 'disabled' : 'merge')
   const rootReasons = rootServerReasons(
     Boolean(ast.server),
-    relationalFilterServerReasons(schema, ast),
+    planRelationalFilters(schema, ast, relations, localOperatorsFor).reasons,
   )
   const nativePage = ast.kind === 'paginate' && hasNativePagination(ast.service)
   const root = explainQueryNode(ast.query, {
@@ -239,7 +237,7 @@ export function explainQuery(
       realtime: realtime(root.class),
     },
   ]
-  visit(compileRelations(ast, schema, snapshot ? 'disabled' : 'merge'))
+  visit(relations)
   return nodes
 
   function realtime(classification: QueryNodeClass): ExplainNode['realtime'] {

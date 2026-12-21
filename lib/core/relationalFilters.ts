@@ -1,6 +1,7 @@
 import { replicaOf } from './entityReplica.js'
 import type { QueryAST } from './queryBuilder.js'
-import type { ClassificationReason } from './queryClassification.js'
+import { explainQueryNode, type ClassificationReason } from './queryClassification.js'
+import type { RelationPlan } from './relationPlan.js'
 import type { RelationshipDef, Schema } from './schema.js'
 import { resolveServicePath } from './schema.js'
 import {
@@ -31,6 +32,8 @@ export interface RelationalFilterPath {
 
 export interface RelationalFilterDependency {
   serviceName: string
+  /** Computed fields can change even if the raw value on the event did not. */
+  projected?: boolean
   /** Every field of the service that the filter paths read. */
   fields: Set<string>
   /**
@@ -39,10 +42,6 @@ export interface RelationalFilterDependency {
    * FK of a further hop.
    */
   relatedFields: Set<string>
-}
-
-export function hasRelationalFilter(schema: Schema, ast: QueryAST): boolean {
-  return collectRelationalFilterPaths(schema, ast.service, ast.query).length > 0
 }
 
 export function collectRelationalFilterPaths(
@@ -252,24 +251,40 @@ function isLocalRelation(relDef: RelationshipDef): boolean {
  * realtime events reconcile it with the server, and the relational dependencies
  * below reconcile it when a related service changes.
  */
-export function relationalFilterServerReasons(
+export function planRelationalFilters(
   schema: Schema,
   ast: QueryAST,
-): ClassificationReason[] {
+  relations: RelationPlan[],
+  localOperatorsFor: (service: string) => ReadonlySet<string>,
+) {
   const reasons: ClassificationReason[] = []
-  for (const { path, field } of collectRelationalFilterPaths(schema, ast.service, ast.query)) {
+  const projectedServices = new Set<string>()
+  const paths = collectRelationalFilterPaths(schema, ast.service, ast.query)
+  for (const { path, field } of paths) {
     let currentService = ast.service
+    let children = relations
+    let local = true
     for (const relName of path) {
       const relDef = schema.relationships?.[currentService]?.[relName]
       if (!relDef) break
-      if (!isLocalRelation(relDef)) {
-        reasons.push({ code: 'relational-filter', detail: [...path, field].join('.') })
-        break
-      }
+      const plan = children.find(child => child.name === relName)
+      const relation = plan?.kind === 'missing' ? undefined : plan
+      const destination = relation?.destination
       currentService = relDef.destService
+      children = relation?.children ?? []
+      // A dotted filter can name a relation even when it isn't requested for display.
+      const query = destination?.query ?? { [relDef.destField]: { $in: [] }, ...relDef.query }
+      const { isProjection } = explainQueryNode(query, {
+        server: destination?.config.server,
+        operators: schema.services[currentService]?.queryOperators,
+        localOperators: localOperatorsFor(currentService),
+      })
+      if (isProjection) projectedServices.add(resolveServicePath(schema, currentService))
+      if (isProjection || !isLocalRelation(relDef)) local = false
     }
+    if (!local) reasons.push({ code: 'relational-filter', detail: [...path, field].join('.') })
   }
-  return reasons
+  return { reasons, projectedServices, hasFilters: paths.length > 0 }
 }
 
 /**
@@ -373,6 +388,8 @@ export function shouldRefetchRelationalFilterQuery(
   // `manager.status` on users, the row is also a related row of other root rows, and
   // only the fields read off related rows can move those.
   const isRootEvent = event.serviceName === servicePath
+  if (!isRootEvent && dep.projected && !(event.mode === 'server' && event.source === 'fetch'))
+    return true
   const fields = isRootEvent ? dep.relatedFields : dep.fields
   if (fields.size === 0) return false
 

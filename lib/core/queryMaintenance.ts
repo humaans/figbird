@@ -31,6 +31,8 @@ export interface QueryMaintenance {
 
 /** Immutable execution rules kept out of subscriber-visible query state. */
 interface QueryPolicy {
+  /** A find by ID is interchangeable with an ordinary identity lookup. */
+  canUseIdFilter: boolean
   classificationReasons: readonly Readonly<ClassificationReason>[]
   /** Top-level filter keys, or null when a custom matcher decides which fields matter. */
   filterKeys: readonly string[] | null
@@ -85,6 +87,7 @@ export function compileQueryMaintenance({
   compare,
   localOperators,
   operators,
+  isIdField,
   matcher: baseMatcher,
 }: {
   desc: QueryDescriptor
@@ -92,6 +95,7 @@ export function compileQueryMaintenance({
   defaultSort: Record<string, number> | undefined
   compare: ValueComparator
   operators?: ServicePolicy | undefined
+  isIdField: (field: string) => boolean
   localOperators: ReadonlySet<string>
   matcher: (query: Record<string, unknown> | undefined) => QueryMaintenance['matches']
 }): QueryMaintenance {
@@ -106,13 +110,19 @@ export function compileQueryMaintenance({
     snapshot: config.realtime === 'disabled',
   })
   const { isProjection } = explanation
+  const realtime = config.skip ? 'disabled' : config.realtime
+  // The same proof governs cache seeds, batched gets and omission checks.
+  const canUseIdFilter =
+    !isProjection &&
+    !Array.from(localOperators).some(isIdField) &&
+    !(operators && operators !== 'server' && Object.keys(operators).some(isIdField))
   const classification = desc.method === 'get' && !isProjection ? 'get' : explanation.class
   const responseMode: FetchResponseMode =
-    config.realtime === 'disabled'
+    realtime === 'disabled'
       ? 'snapshot'
       : isProjection
         ? 'projection'
-        : usesFetchOwnedRows(classification, config.realtime)
+        : usesFetchOwnedRows(classification, realtime)
           ? 'fetch-owned'
           : 'entity'
   const { filters, sort, limit, skip } = splitWindow(query)
@@ -138,7 +148,7 @@ export function compileQueryMaintenance({
   const maintenance: QueryMaintenance = {
     classification,
     matches:
-      config.realtime === 'merge' && classification !== 'server-authoritative'
+      realtime === 'merge' && classification !== 'server-authoritative'
         ? matcher(query)
         : () => false,
     matchesLocal: item => (localMatcher ??= matcher(filters))(item),
@@ -148,6 +158,7 @@ export function compileQueryMaintenance({
     isProjection,
   }
   policies.set(maintenance, {
+    canUseIdFilter,
     filterKeys: config.matcher || custom ? null : keys,
     classificationReasons: Object.freeze(
       (classification !== 'get' ? explanation.reasons : []).map(reason => Object.freeze(reason)),
@@ -155,16 +166,16 @@ export function compileQueryMaintenance({
     responseMode,
     rowSource:
       responseMode !== 'entity' || config.fetchPolicy === 'network-only' ? 'values' : 'entities',
-    mergeEvents: config.realtime === 'merge',
+    mergeEvents: realtime === 'merge',
     replayVisibleEvents:
-      config.realtime === 'refetch' ||
+      realtime === 'refetch' ||
       config.fetchPolicy === 'network-only' ||
       isServerMaintained(classification),
-    refetchEvents: config.realtime === 'refetch',
+    refetchEvents: realtime === 'refetch',
     realtimeStrategy:
-      config.realtime === 'disabled'
+      realtime === 'disabled'
         ? 'manual'
-        : config.realtime === 'refetch' || isServerMaintained(classification)
+        : realtime === 'refetch' || isServerMaintained(classification)
           ? 'refetch'
           : 'merge',
   })

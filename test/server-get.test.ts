@@ -45,6 +45,67 @@ function includes(params: { query?: Record<string, unknown> } | undefined, name:
 
 const serverParams = { status: 'all', include: ['reports'] }
 
+test('skipped reads stay idle while a sibling listens for realtime changes', async t => {
+  const { figbird, people } = createApp()
+  t.teardown(() => figbird.dispose())
+  const live = figbird.query(figbird.q.people.get(1))
+  t.teardown(live.subscribe(() => {}))
+  await live.suspensePromise()
+  const skipped = [
+    figbird.queryDesc(
+      {
+        serviceName: 'people',
+        method: 'get',
+        resourceId: 1,
+        params: { query: { status: 'active' } },
+      },
+      { skip: true },
+    ),
+    figbird.queryDesc(
+      { serviceName: 'people', method: 'find', params: { query: { $select: ['name'] } } },
+      { skip: true, fetchPolicy: 'network-only' },
+    ),
+    figbird.queryDesc(
+      { serviceName: 'people', method: 'find' },
+      { skip: true, realtime: 'refetch' },
+    ),
+  ]
+  for (const ref of skipped) t.teardown(ref.subscribe(() => {}))
+  people.data[1] = { ...person, name: 'Grace' }
+  people.emit('patched', people.data[1])
+  await flushTasks()
+  t.is(live.getSnapshot().data?.name, 'Grace')
+  t.like(people.counts, { get: 1, find: 0 })
+  for (const ref of skipped) t.like(ref.getSnapshot(), { status: 'loading', isFetching: false })
+  for (const query of figbird.inspect().filter(query => query.skipped))
+    t.is(query.realtimeStrategy, 'manual')
+})
+
+test('a cold projected get never shows a response overtaken by a removal', async t => {
+  const { figbird, people } = createApp()
+  t.teardown(() => figbird.dispose())
+  const gate = deferred<Person>()
+  let attempts = 0
+  people.get = async () => {
+    if (++attempts === 1) return gate.promise
+    throw Object.assign(new Error('gone'), { code: 404 })
+  }
+  const ref = figbird.query(figbird.q.people.get(1).where({ $select: ['id', 'name'] }))
+  const seen: unknown[] = []
+  t.teardown(
+    ref.subscribe(state => {
+      if (state.data) seen.push(state.data)
+    }),
+  )
+  await flushTasks()
+  people.emit('removed', person)
+  gate.resolve(person)
+  await flushTasks()
+  t.is(attempts, 2)
+  t.deepEqual(seen, [])
+  t.like(ref.getSnapshot(), { data: null, error: { message: 'gone' } })
+})
+
 test('a get with request parameters refetches on updates without an explicit server flag', async t => {
   const { figbird, people } = createApp()
   const query = figbird.query(figbird.q.people.get(1).where(serverParams))

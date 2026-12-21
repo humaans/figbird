@@ -47,6 +47,7 @@ test('compiled policies agree across all 1,024 combinations', t => {
                 defaultSort: undefined,
                 compare: compareValues,
                 localOperators: new Set(),
+                isIdField: field => field === 'id',
                 matcher: () => () => true,
               })
               const { classification, isProjection } = maintenance
@@ -86,6 +87,7 @@ test('compiled policies agree across all 1,024 combinations', t => {
               t.deepEqual(
                 queryPolicy(maintenance),
                 {
+                  canUseIdFilter: !isProjection,
                   filterKeys: Object.keys(query).filter(
                     key => !['$limit', '$skip', '$sort'].includes(key),
                   ),

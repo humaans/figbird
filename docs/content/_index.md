@@ -275,7 +275,10 @@ relationships: {
 q.issues.where({ 'creator.teamId': 5 })
 ```
 
-Single-hop `one` paths are evaluated locally for realtime merges; `many`, junction, and `embed` paths stay server-maintained.
+Figbird can check a `one` relation locally when the related record has ordinary
+fields. If the relation uses `.server()` or returns request-specific fields,
+Figbird asks the server whether the parent still matches. The server also
+decides filters on `many`, junction and `embed` paths.
 
 ## Suspense & loading
 
@@ -1182,6 +1185,10 @@ const adapter = new FeathersAdapter(feathersClient, {
 ```
 
 Plain gets queued together on that service share an `$in` lookup. Large batches can span several requests. A lone get or a get with filters or extra params goes directly to `get`. If the lookup fails or leaves out an ID, Figbird calls `get` for each unresolved ID so its own result or error reaches the caller.
+
+If a custom operator changes the meaning of the ID filter, Figbird sends
+individual gets even with batching enabled. It also avoids using that filter
+to confirm deletions when an `.all()` result changes.
 
 Typed `@feathersjs/feathers` v4 and v5 `Application` instances (including partial-CRUD services) are directly assignable to `new FeathersAdapter(feathersClient)` without casts or wrappers.
 

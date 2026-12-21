@@ -639,12 +639,16 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     serviceName: string,
     resourceId: string | number,
     params?: FeathersParams<TQuery>,
+    options?: { allowFindByIds: boolean },
   ): Promise<QueryResponse<unknown, undefined>> {
     const service = this.#service(serviceName)
     if (typeof service.get !== 'function') {
       throw new Error(`Method get not found on service ${serviceName}`)
     }
-    const res = await (this.findByIds && isPlainGet(params) && this.#batchGets(serviceName)
+    const res = await (options?.allowFindByIds !== false &&
+    this.findByIds &&
+    isPlainGet(params) &&
+    this.#batchGets(serviceName)
       ? this.#batchedGet(serviceName, service, resourceId)
       : service.get(resourceId, params as FeathersParams))
     // Feathers does not provide useful meta for get; return only the item

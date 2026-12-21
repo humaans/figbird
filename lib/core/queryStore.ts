@@ -597,6 +597,7 @@ export class QueryStore<
         defaultSort: this.#defaultSort,
         compare: this.#compare,
         operators: this.#operators.get(desc.serviceName),
+        isIdField: field => this.#adapter.isIdField?.(desc.serviceName, field) ?? false,
         localOperators: locallySupportedOperators(this.#adapter, desc.serviceName),
         matcher: filters => this.#resolveMatcher(desc.serviceName, storedConfig, filters),
       })
@@ -931,13 +932,7 @@ export class QueryStore<
     service: serviceName => this.#state.get(serviceName),
     hasOptimisticCreate: (serviceName, id) =>
       this.#mutationExecutor.hasOptimisticCreate(serviceName, id),
-    isIdField: (serviceName, field) => {
-      if (!this.#adapter.isIdField?.(serviceName, field)) return false
-      // A custom predicate can match rows outside the requested set of ids.
-      const operators = this.#operators.get(serviceName)
-      if (operators && (operators === 'server' || Object.hasOwn(operators, field))) return false
-      return !locallySupportedOperators(this.#adapter, serviceName).has(field)
-    },
+    isIdField: (serviceName, field) => this.#adapter.isIdField?.(serviceName, field) ?? false,
     now: () => this.#clock.now(),
     findMeta: window => this.#adapter.findMeta(window),
   }
@@ -1185,7 +1180,7 @@ export class QueryStore<
   // Realtime event handling
   #subscribeToRealtime(queryId: string): void {
     const query = this.#getQuery(queryId)
-    if (!query) return
+    if (!query || query.config.skip) return
 
     this.#subscribeToRealtimeService(query.desc.serviceName)
   }
@@ -1485,7 +1480,7 @@ export class QueryStore<
     const service = this.#state.get(serviceName)
     if (!service) return
     for (const query of service.queries.values()) {
-      if (query.config.skip || queryPolicy(query.maintenance).responseMode === 'snapshot') continue
+      if (queryPolicy(query.maintenance).realtimeStrategy === 'manual') continue
       for (const event of invalidations) {
         if (query.desc.method === 'get' && entityKey(query.desc.resourceId) !== event.itemId)
           continue

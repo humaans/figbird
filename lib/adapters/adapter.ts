@@ -112,6 +112,8 @@ export interface Adapter<
     serviceName: string,
     resourceId: string | number,
     params?: TParams,
+    /** False when a find by ID can have different semantics or fields. */
+    options?: { allowFindByIds: boolean },
   ): Promise<QueryResponse<unknown, TMeta | undefined>>
 
   find(serviceName: string, params?: TParams): Promise<QueryResponse<unknown[], TMeta>>

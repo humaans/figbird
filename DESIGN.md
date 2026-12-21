@@ -92,6 +92,13 @@ Pagination and local predicates constrain membership or ordering. Server-only in
 can also change the returned fields, so Figbird treats these reads as projections.
 They cannot confirm or delete shared rows. A pending edit can overlay changed fields
 already present in the response while the query waits for its next server answer.
+A confirmed removal can still invalidate a pending detail response. A dotted
+filter that reads a computed relation must ask the server about parent membership.
+
+Three optimizations require an ordinary ID filter. Seeding an ID lookup from cache,
+batching gets and verifying rows omitted from a page walk all use the same check.
+A custom ID operator rules out all three. Skipped reads disable event processing
+even when a sibling keeps the service subscription open.
 
 A query result may still start from the entity cache when it names its rows by id. A plain get whose
 row some query already loaded can do this, including a row the client just created

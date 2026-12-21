@@ -6,6 +6,7 @@ import type { FetchReason, TraceCause } from './events.js'
 import type { StoreResponse } from './fetchCommit.js'
 import type { FetchEventJournal } from './fetchRebase.js'
 import type { LocalAnswer } from './localQueryRead.js'
+import { queryPolicy } from './queryMaintenance.js'
 import type { QueryTelemetry } from './queryTelemetry.js'
 import {
   entityKey,
@@ -377,7 +378,9 @@ export class QueryFetchRunner<
     const { desc, config } = query
 
     if (desc.method === 'get') {
-      return this.#host.adapter.get(desc.serviceName, desc.resourceId, desc.params as TParams)
+      return this.#host.adapter.get(desc.serviceName, desc.resourceId, desc.params as TParams, {
+        allowFindByIds: queryPolicy(query.maintenance).canUseIdFilter,
+      })
     }
     if (desc.page) {
       const pageSource = this.#host.adapter.pageSource?.(desc.serviceName)
@@ -437,6 +440,8 @@ export class QueryFetchRunner<
     if (unlisted.size === 0) return result
 
     const missing = () => new Set(unlisted.keys())
+    if (!queryPolicy(query.maintenance).canUseIdFilter)
+      return { ...result, omissions: { kind: 'unknown', ids: missing() } }
     if (!this.#host.adapter.findByIds)
       return { ...result, omissions: { kind: 'removed', ids: missing() } }
     let found: unknown[]

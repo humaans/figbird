@@ -210,6 +210,15 @@ export function buildFetchCommit<TMeta>({
     getId,
     isItemStale,
   )
+  // A projection cannot take fields from the replica, but a confirmed removal
+  // still invalidates an in-flight detail response, even if it omitted its ID.
+  if (
+    mode === 'projection' &&
+    ownKey !== undefined &&
+    data != null &&
+    changes.some(event => event.mode === 'server' && event.type === 'removed')
+  )
+    return null
 
   // A detail can overtake a change that itself overtook this request.
   // Keep the obligation to refresh, but never replay the superseded change
