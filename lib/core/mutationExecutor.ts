@@ -18,7 +18,6 @@ import {
 } from './mutationQueue.js'
 import type { QueryTelemetry } from './queryTelemetry.js'
 import type { ForeignKey } from './schema.js'
-import { datesToIso } from './wireDates.js'
 import {
   entityKey,
   type ItemId,
@@ -408,8 +407,9 @@ export class MutationExecutor {
     optimistic: boolean,
     control?: ScheduledMutationControl,
   ): RegisteredMutation {
-    // Dates in wire form, like the lane projections of keyed creates.
-    const optimisticItem = datesToIso(resolveCreateOptimisticItem(desc))
+    const optimisticItem = optimistic
+      ? this.#cache.replica(desc.serviceName).optimisticData(desc).data
+      : undefined
     let rolledBack = false
     const rollback = (cause?: MutationTraceCause) => {
       if (rolledBack) return

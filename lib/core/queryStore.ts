@@ -1183,10 +1183,14 @@ export class QueryStore<
     })
 
     this.#require(queryId)
-    this.#reconciliation.request(queryId, {
-      force: false,
-      ...this.#causeContext('fetch-rebase'),
-    })
+    // A queued explicit refresh satisfies the recheck even in a hidden tab.
+    if (execution?.followup) this.#finishFetch(queryId, execution.inFlight)
+    else {
+      this.#reconciliation.request(queryId, {
+        force: false,
+        ...this.#causeContext('fetch-rebase'),
+      })
+    }
     // An immediate reconciliation has already restored isFetching=true; hidden
     // or inactive queries expose the settled state and remain pending instead.
     this.#notify(touched)

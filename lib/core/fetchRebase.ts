@@ -6,6 +6,7 @@ import {
   type ItemId,
   type ProcessedCacheEvent,
   type ProcessedProjectionEvent,
+  type ProcessedServerEvent,
 } from './queryTypes.js'
 import { sameValue } from './valueEquality.js'
 
@@ -130,6 +131,18 @@ export function changesToReplay(
     if (event && event.type !== 'removed' && isItemStale(row, event.item)) latest.delete(key)
   }
   return events.filter(event => latest.has(event.itemId))
+}
+
+/** A projection owns its fields. Only the last confirmed change for an ID
+ * can rule that ID out of the response. A later create starts a new lifetime. */
+export function confirmedRemovals(events: readonly ProcessedCacheEvent[]): ProcessedServerEvent[] {
+  const removed = new Map<EntityKey, ProcessedServerEvent>()
+  for (const event of events) {
+    if (event.mode !== 'server') continue
+    if (event.type === 'removed') removed.set(event.itemId, event)
+    else removed.delete(event.itemId)
+  }
+  return [...removed.values()]
 }
 
 export function overlayProjectionItem(

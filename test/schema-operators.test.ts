@@ -93,6 +93,62 @@ for (const method of ['create', 'patch'] as const) {
   })
 }
 
+for (const registration of ['schema', 'global'] as const) {
+  test(`batch creates keep partial rows out of ${registration} predicates`, async t => {
+    const seen: string[] = []
+    const $prefix = (value: unknown) => (row: Person) => {
+      seen.push(row.name)
+      return row.name.startsWith(String(value))
+    }
+    const people = service<{ item: Person }>()
+    const { figbird, feathers } = createTestApp(
+      createSchema({
+        services: { people: registration === 'schema' ? people.operators({ $prefix }) : people },
+      }),
+      { people: { data: {} } },
+      registration === 'global'
+        ? { operators: { $prefix: value => row => $prefix(value)(row as Person) } }
+        : {},
+    )
+    t.teardown(() => figbird.dispose())
+    const ref =
+      registration === 'schema'
+        ? figbird.query(figbird.q.people.where({ $prefix: 'A' }).all())
+        : figbird.queryDesc(
+            {
+              serviceName: 'people',
+              method: 'find',
+              params: { query: { $prefix: 'A' } },
+            },
+            { fetchPolicy: 'network-only' },
+          )
+    t.teardown(ref.subscribe(() => {}))
+    await flushTasks()
+    const gate = deferred<Person[]>()
+    const api = feathers.service('people')
+    let calls = 0
+    Object.assign(api, {
+      create: () => {
+        calls++
+        return gate.promise
+      },
+    })
+    const write = figbird.m.people.create([{ id: 1 }, { id: 2 }])
+    await flushTasks()
+    t.is(calls, 1)
+    t.deepEqual(seen, [])
+    t.deepEqual(ref.getSnapshot()?.data, [])
+    api.data[1] = person
+    gate.resolve([person, { ...person, id: 2, name: 'Bea' }])
+    await write
+    await flushTasks()
+    t.deepEqual(figbird.mutating.getSnapshot(), [])
+    t.deepEqual(ref.getSnapshot()?.data, [person])
+    t.true(seen.includes('Ada'))
+    t.true(seen.includes('Bea'))
+  })
+}
+
 test('a queued patch keeps a create draft partial until the server supplies its missing fields', async t => {
   const { figbird, people } = fixture()
   t.teardown(() => figbird.dispose())

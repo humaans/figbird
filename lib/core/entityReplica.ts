@@ -190,7 +190,7 @@ export class EntityReplica {
     getId: (item: unknown) => ItemId | undefined,
   ): unknown {
     if (desc.method === 'remove') return undefined
-    const { data, explicit } = this.#optimisticData(desc)
+    const { data, explicit } = this.optimisticData(desc)
     if (desc.method === 'create' || explicit) return data
 
     const currentRecord =
@@ -210,7 +210,7 @@ export class EntityReplica {
    * the descriptor (one per call), not the app's data object, which an app may reuse
    * and mutate between writes.
    */
-  #optimisticData(desc: Exclude<MutationDescriptor, { method: 'remove' }>): OptimisticData {
+  optimisticData(desc: Exclude<MutationDescriptor, { method: 'remove' }>): OptimisticData {
     let wire = this.#wireForms.get(desc)
     if (!wire) {
       const explicit = desc.optimistic != null && typeof desc.optimistic !== 'boolean'
@@ -222,10 +222,14 @@ export class EntityReplica {
       let data = datesToIso(value)
       // A create input need not contain server defaults. Own the draft so
       // returning the input object as the server reply can still confirm it.
-      if (desc.method === 'create' && !explicit && data && typeof data === 'object') {
-        const draft = { ...data }
-        this.#drafts.add(draft)
-        data = draft
+      if (desc.method === 'create' && !explicit) {
+        const asDraft = (item: unknown) => {
+          if (!item || typeof item !== 'object') return item
+          const draft = { ...item }
+          this.#drafts.add(draft)
+          return draft
+        }
+        data = Array.isArray(data) ? data.map(asDraft) : asDraft(data)
       }
       wire = { data, explicit }
       this.#wireForms.set(desc, wire)

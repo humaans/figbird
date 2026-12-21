@@ -2,7 +2,12 @@ import { servedLimit, servedPageCap } from '../adapters/queryPage.js'
 import { sameValue } from './valueEquality.js'
 import type { PageResponse, QueryResponse } from '../adapters/adapter.js'
 import { replicaOf } from './entityReplica.js'
-import { changesToReplay, overlayProjectionItem, MAX_FETCH_JOURNAL_EVENTS } from './fetchRebase.js'
+import {
+  changesToReplay,
+  confirmedRemovals,
+  overlayProjectionItem,
+  MAX_FETCH_JOURNAL_EVENTS,
+} from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
 import {
   entityKey,
@@ -212,10 +217,8 @@ export function buildFetchCommit<TMeta>({
   )
   // A server-owned row has private fields but shares identity. Replay only
   // confirmed removals. A get or an unidentifiable list needs a new answer.
-  const projectionRemovals =
-    mode === 'projection'
-      ? changes.filter(event => event.mode === 'server' && event.type === 'removed')
-      : []
+  const projectionRemovals: ProcessedCacheEvent[] =
+    mode === 'projection' && changes.length ? confirmedRemovals(changes) : []
   if (
     projectionRemovals.length &&
     rows.length &&
@@ -296,8 +299,12 @@ export function buildFetchCommit<TMeta>({
       if (id === undefined) continue
       const key = entityKey(id)
       const change = latestEventById.get(key)
-      if (mode === 'projection' && change?.mode === 'optimistic')
-        rows[index] = overlayProjectionItem(item, change)
+      if (mode === 'projection' && change?.mode === 'optimistic') {
+        // Remove visible list members through the same path that adjusts
+        // metadata. A get has no list membership to replay.
+        if (change.type === 'removed' && ownKey === undefined) projectionRemovals.push(change)
+        else rows[index] = overlayProjectionItem(item, change)
+      }
 
       const confirmed = replica.getSynced(key)
       if (

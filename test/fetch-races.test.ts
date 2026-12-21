@@ -817,6 +817,103 @@ for (const source of ['mutation', 'realtime'] as const) {
   }
 }
 
+for (const projection of ['select', 'server'] as const) {
+  test(`a pending removal updates the total of an incoming ${projection} list exactly once`, async t => {
+    const original = { id: 1, content: 'deleted', rank: 1 }
+    const { figbird, notes } = createApp({ 1: original }, { retry: false })
+    t.teardown(() => figbird.dispose())
+    const detail = figbird.query(figbird.q.notes.get(1))
+    t.teardown(detail.subscribe(() => {}))
+    await flushTasks()
+    const gate = deferred<Note>()
+    notes.remove = () => gate.promise
+    const removing = figbird.m.notes.remove(1)
+    let attempts = 0
+    notes.find = async () => {
+      if (++attempts > 1) throw new Error('refresh failed')
+      return { data: [original], total: 1, limit: 10, skip: 0 }
+    }
+    const ref = figbird.query(
+      projection === 'select'
+        ? figbird.q.notes.where({ $select: ['id', 'content', 'rank'] })
+        : figbird.q.notes.server(),
+    )
+    t.teardown(ref.subscribe(() => {}))
+    await flushTasks()
+    t.deepEqual(ref.getSnapshot().data, [])
+    t.is(ref.rootMetadata().total, 0)
+    gate.resolve(original)
+    await removing
+    await flushTasks()
+    t.is(ref.getSnapshot().error?.message, 'refresh failed')
+    t.deepEqual(ref.getSnapshot().data, [])
+    t.is(ref.rootMetadata().total, 0)
+  })
+
+  test(`a ${projection} list keeps the server's replacement for a deleted ID`, async t => {
+    const { figbird, notes } = createApp({}, { retry: false })
+    t.teardown(() => figbird.dispose())
+    const gate = deferred<void>()
+    const replacement = { id: 1, content: 'new', updatedAt: 2, rank: 1 }
+    let attempts = 0
+    notes.find = async () => {
+      if (++attempts > 1) throw new Error('refresh failed')
+      await gate.promise
+      return { data: [replacement], total: 1, limit: 10, skip: 0 }
+    }
+    const ref = figbird.query(
+      projection === 'select'
+        ? figbird.q.notes.where({ $select: ['id', 'content', 'updatedAt', 'rank'] })
+        : figbird.q.notes.server(),
+    )
+    t.teardown(ref.subscribe(() => {}))
+    await flushTasks()
+    notes.emit('removed', { id: 1, content: 'old', updatedAt: 1 })
+    notes.emit('created', replacement)
+    gate.resolve()
+    await flushTasks()
+    t.deepEqual(ref.getSnapshot().data, [replacement])
+    t.is(ref.rootMetadata().total, 1)
+    t.is(ref.getSnapshot().error?.message, 'refresh failed')
+  })
+}
+
+test('a discarded projected get honors a queued manual refresh even while hidden', async t => {
+  const feathers = mockFeathers({ notes: { data: {} } })
+  const notes = feathers.service('notes')
+  const figbird = new Figbird({
+    schema,
+    adapter: new FeathersAdapter(feathers),
+    eventBatchInterval: 0,
+    clock: new TestClock(),
+    visibility: { isHidden: () => true, onChange: () => () => {} },
+    retry: false,
+  })
+  t.teardown(() => figbird.dispose())
+  const gate = deferred<void>()
+  let attempts = 0
+  notes.get = async () => {
+    if (++attempts > 1) throw new Error('gone')
+    await gate.promise
+    return { id: 1, content: 'deleted', rank: 1 }
+  }
+  const ref = figbird.query(figbird.q.notes.get(1).where({ $select: ['id', 'content'] }))
+  const seen: unknown[] = []
+  t.teardown(
+    ref.subscribe(state => {
+      if (state.data) seen.push(state.data)
+    }),
+  )
+  await flushTasks()
+  notes.emit('removed', { id: 1 })
+  ref.refetch()
+  gate.resolve()
+  await flushTasks()
+  t.is(attempts, 2)
+  t.deepEqual(seen, [])
+  t.is(ref.getSnapshot().error?.message, 'gone')
+})
+
 test('an overlapping deletion makes an ID-less projection wait for a fresh list', async t => {
   const { figbird, notes } = createApp({}, { retry: false })
   t.teardown(() => figbird.dispose())
