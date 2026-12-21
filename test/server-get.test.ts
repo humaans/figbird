@@ -45,6 +45,45 @@ function includes(params: { query?: Record<string, unknown> } | undefined, name:
 
 const serverParams = { status: 'all', include: ['reports'] }
 
+test('a failed optimistic patch cannot mask a removal from a server list', async t => {
+  const { figbird, people } = createApp()
+  t.teardown(() => figbird.dispose())
+  const list = figbird.query(figbird.q.people.server())
+  t.teardown(list.subscribe(() => {}))
+  await list.suspensePromise()
+  t.deepEqual(list.getSnapshot().data, [person])
+  const gate = deferred<Person>()
+  people.patch = () => gate.promise
+  const write = figbird.m.people.patch(1, { name: 'Grace' })
+  await flushTasks()
+  delete people.data[1]
+  people.emit('removed', person)
+  gate.reject(Object.assign(new Error('gone'), { code: 404 }))
+  await t.throwsAsync(write, { message: 'gone' })
+  await flushTasks()
+  t.deepEqual(list.getSnapshot().data, [])
+})
+
+for (const mode of ['optimistic', 'confirmed'] as const) {
+  test(`${mode} removal without a response body refreshes a server list`, async t => {
+    const { figbird, people } = createApp()
+    t.teardown(() => figbird.dispose())
+    const list = figbird.query(figbird.q.people.server())
+    t.teardown(list.subscribe(() => {}))
+    await list.suspensePromise()
+    t.deepEqual(list.getSnapshot().data, [person])
+    Object.assign(people, {
+      remove: async () => {
+        delete people.data[1]
+      },
+    })
+    const mutations = mode === 'confirmed' ? figbird.m.people.confirmed : figbird.m.people
+    await mutations.remove(1)
+    await flushTasks()
+    t.deepEqual(list.getSnapshot().data, [])
+  })
+}
+
 test('skipped reads stay idle while a sibling listens for realtime changes', async t => {
   const { figbird, people } = createApp()
   t.teardown(() => figbird.dispose())

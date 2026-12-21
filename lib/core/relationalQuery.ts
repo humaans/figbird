@@ -225,6 +225,8 @@ export class RelationalQueryRef<
   #singleRootRef: QueryRef<unknown[], unknown, TMeta> | null = null
   #relationPlans: RelationPlan[]
   #filters: ReturnType<typeof planRelationalFilters>
+  #localOperatorsFor = (service: string) =>
+    locallySupportedOperators(this.#host.adapter, resolveServicePath(this.#schema, service))
 
   constructor(
     host: RelationalQueryHost<TParams, TMeta, TQuery>,
@@ -237,9 +239,7 @@ export class RelationalQueryRef<
     this.#ast = ast
     this.#schema = schema
     this.#relationPlans = compileRelations(ast, schema, ast.snapshot ? 'disabled' : 'merge')
-    this.#filters = planRelationalFilters(schema, ast, this.#relationPlans, service =>
-      locallySupportedOperators(host.adapter, resolveServicePath(schema, service)),
-    )
+    this.#filters = planRelationalFilters(schema, ast, this.#relationPlans, this.#localOperatorsFor)
     this.#queryId = `rq/${hashObject(options?.root ? { ast, root: options.root } : ast)}`
     this.#onIdle = options?.onIdle ?? null
     this.#onLeaseExpired = options?.onLeaseExpired ?? null
@@ -770,7 +770,7 @@ export class RelationalQueryRef<
 
   #rootQueryContext() {
     const serviceName = resolveServicePath(this.#schema, this.#ast.service)
-    const matcherConfig = this.#filters.hasFilters
+    const matcherConfig = this.#filters.dependencies.length
       ? {
           matcher: this.#createRelationalMatcher(this.#ast),
           matcherKey: `relfilter:${serviceName}:${hashObject(this.#ast.query)}`,
@@ -818,7 +818,8 @@ export class RelationalQueryRef<
       schema: this.#schema,
       ast: this.#ast,
       relationPlans: this.#relationPlans,
-      projectedServices: this.#filters.projectedServices,
+      rootDependencies: this.#filters.dependencies,
+      localOperatorsFor: this.#localOperatorsFor,
       store: this.#host.queryStore,
       isOwned: () => this.#lifetime.owned,
       reconcileRoot: () => this.#root?.reconcile(),

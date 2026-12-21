@@ -200,6 +200,98 @@ for (const policy of ['service', 'relation', 'parameter'] as const) {
   })
 }
 
+test('computed dependencies refresh both child filters and junction filters', async t => {
+  const { figbird, feathers } = createTestApp(
+    createSchema({
+      services: {
+        projects: service<{ item: { id: number } }>(),
+        teams: service<{ item: { id: number; projectId: number; leadId: number } }>(),
+        people: api('api/people').server(),
+      },
+      relationships: {
+        projects: ({ many }) => ({
+          teams: many({ sourceField: 'id', destService: 'teams', destField: 'projectId' }),
+          leads: many(
+            {
+              sourceField: 'id',
+              destService: 'teams',
+              destField: 'projectId',
+              query: { 'lead.name': 'computed' },
+            },
+            { sourceField: 'leadId', destService: 'people', destField: 'id' },
+          ),
+        }),
+        teams: ({ one }) => ({
+          lead: one({ sourceField: 'leadId', destService: 'people', destField: 'id' }),
+        }),
+      },
+    }),
+    {
+      projects: { data: { 1: { id: 1 } } },
+      teams: { data: { 1: { id: 1, projectId: 1, leadId: 1 } } },
+      'api/people': { data: { 1: { ...person, name: 'computed' } } },
+    },
+  )
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(
+    figbird.q.projects
+      .related('teams', teams => teams.where({ 'lead.name': 'computed', id: 1 }).related('lead'))
+      .related('leads'),
+  )
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  const people = feathers.service('api/people')
+  people.emit('patched', person)
+  await flushTasks()
+  t.is(ref.getSnapshot().data?.[0]?.teams.length, 1)
+  t.is(ref.getSnapshot().data?.[0]?.leads.length, 1)
+  delete feathers.service('teams').data[1]
+  people.emit('patched', { ...person, status: 'offboarded' })
+  await flushTasks()
+  t.deepEqual(ref.getSnapshot().data?.[0]?.teams, [])
+  t.deepEqual(ref.getSnapshot().data?.[0]?.leads, [])
+  t.is(feathers.service('projects').counts.find, 1)
+})
+
+test('a server-owned junction can change membership without changing either foreign key', async t => {
+  const { figbird, feathers } = createTestApp(
+    createSchema({
+      services: {
+        teams: service<{ item: { id: number } }>(),
+        memberships: service<{ item: { id: number; teamId: number; userId: number } }>().server(),
+        people: api('api/people'),
+      },
+      relationships: {
+        teams: ({ many }) => ({
+          members: many(
+            { sourceField: 'id', destService: 'memberships', destField: 'teamId' },
+            { sourceField: 'userId', destService: 'people', destField: 'id' },
+          ),
+        }),
+      },
+    }),
+    {
+      teams: { data: { 1: { id: 1 } } },
+      memberships: { data: { 1: { id: 1, teamId: 1, userId: 1 } } },
+      'api/people': { data: { 1: person } },
+    },
+  )
+  t.teardown(() => figbird.dispose())
+  const ref = figbird.query(figbird.q.teams.where({ 'members.name': 'Ada' }).related('members'))
+  t.teardown(ref.subscribe(() => {}))
+  await ref.suspensePromise()
+  const memberships = feathers.service('memberships')
+  const row = memberships.data[1]
+  memberships.emit('patched', { ...row, active: true })
+  await flushTasks()
+  t.deepEqual(ref.getSnapshot().data?.[0]?.members, [person])
+  delete memberships.data[1]
+  delete feathers.service('teams').data[1]
+  memberships.emit('patched', { ...row, active: false })
+  await flushTasks()
+  t.deepEqual(ref.getSnapshot().data, [])
+})
+
 function customIdFixture() {
   const feathers = mockFeathers({ 'api/people': { data: { 1: person, 2: { ...person, id: 2 } } } })
   const people = feathers.service('api/people')

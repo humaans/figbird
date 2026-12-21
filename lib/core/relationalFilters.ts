@@ -1,7 +1,7 @@
 import { replicaOf } from './entityReplica.js'
 import type { QueryAST } from './queryBuilder.js'
 import { explainQueryNode, type ClassificationReason } from './queryClassification.js'
-import type { RelationPlan } from './relationPlan.js'
+import type { RelationPlan, RelationQueryPlan } from './relationPlan.js'
 import type { RelationshipDef, Schema } from './schema.js'
 import { resolveServicePath } from './schema.js'
 import {
@@ -253,38 +253,66 @@ function isLocalRelation(relDef: RelationshipDef): boolean {
  */
 export function planRelationalFilters(
   schema: Schema,
-  ast: QueryAST,
+  ast: Pick<QueryAST, 'service' | 'query'>,
   relations: RelationPlan[],
   localOperatorsFor: (service: string) => ReadonlySet<string>,
 ) {
   const reasons: ClassificationReason[] = []
-  const projectedServices = new Set<string>()
+  const byService = new Map<string, RelationalFilterDependency>()
+  const add = (service: string, fields: string[], related: boolean) => {
+    const serviceName = resolveServicePath(schema, service)
+    let dependency = byService.get(serviceName)
+    if (!dependency) {
+      dependency = { serviceName, fields: new Set(), relatedFields: new Set() }
+      byService.set(serviceName, dependency)
+    }
+    for (const field of fields) {
+      dependency.fields.add(field)
+      if (related) dependency.relatedFields.add(field)
+    }
+    return dependency
+  }
+  const addHop = (
+    hop: NonNullable<RelationshipDef['via']>,
+    plan: RelationQueryPlan | undefined,
+    fields: string[],
+  ) => {
+    const { destService, destField } = hop
+    // A filter can traverse a relation without requesting it for display.
+    const query = plan?.query ?? { [destField]: { $in: [] }, ...hop.query }
+    const { isProjection } = explainQueryNode(query, {
+      server: plan?.config.server,
+      operators: schema.services[destService]?.queryOperators,
+      localOperators: localOperatorsFor(destService),
+    })
+    const dependency = add(destService, [destField, ...fields], true)
+    if (isProjection) dependency.projected = true
+    return isProjection
+  }
   const paths = collectRelationalFilterPaths(schema, ast.service, ast.query)
   for (const { path, field } of paths) {
     let currentService = ast.service
     let children = relations
     let local = true
-    for (const relName of path) {
+    for (const [index, relName] of path.entries()) {
       const relDef = schema.relationships?.[currentService]?.[relName]
       if (!relDef) break
       const plan = children.find(child => child.name === relName)
       const relation = plan?.kind === 'missing' ? undefined : plan
-      const destination = relation?.destination
+      add(currentService, [(relDef.via ?? relDef).sourceField], index > 0)
+      if (relDef.via) {
+        const junction = relation?.kind === 'junction' ? relation.junction : undefined
+        addHop(relDef.via, junction, [relDef.sourceField])
+      }
+      const fields = index === path.length - 1 ? [field] : []
+      const projected = addHop(relDef, relation?.destination, fields)
+      if (projected || !isLocalRelation(relDef)) local = false
       currentService = relDef.destService
       children = relation?.children ?? []
-      // A dotted filter can name a relation even when it isn't requested for display.
-      const query = destination?.query ?? { [relDef.destField]: { $in: [] }, ...relDef.query }
-      const { isProjection } = explainQueryNode(query, {
-        server: destination?.config.server,
-        operators: schema.services[currentService]?.queryOperators,
-        localOperators: localOperatorsFor(currentService),
-      })
-      if (isProjection) projectedServices.add(resolveServicePath(schema, currentService))
-      if (isProjection || !isLocalRelation(relDef)) local = false
     }
     if (!local) reasons.push({ code: 'relational-filter', detail: [...path, field].join('.') })
   }
-  return { reasons, projectedServices, hasFilters: paths.length > 0 }
+  return { reasons, dependencies: Array.from(byService.values()) }
 }
 
 /**
@@ -314,56 +342,6 @@ function dedupeRelationalPaths(paths: RelationalFilterPath[]): RelationalFilterP
     deduped.push(path)
   }
   return deduped
-}
-
-export function collectRelationalFilterDependencies(
-  schema: Schema,
-  service: string,
-  query: unknown,
-): RelationalFilterDependency[] {
-  const byService = new Map<string, RelationalFilterDependency>()
-  const add = (service: string, fields: string[], related: boolean) => {
-    const serviceName = resolveServicePath(schema, service)
-    let dependency = byService.get(serviceName)
-    if (!dependency) {
-      dependency = { serviceName, fields: new Set(), relatedFields: new Set() }
-      byService.set(serviceName, dependency)
-    }
-    for (const field of fields) {
-      dependency.fields.add(field)
-      if (related) dependency.relatedFields.add(field)
-    }
-  }
-
-  for (const filterPath of collectRelationalFilterPaths(schema, service, query)) {
-    let currentService = service
-    for (let i = 0; i < filterPath.path.length; i++) {
-      const relName = filterPath.path[i]!
-      const relDef = schema.relationships?.[currentService]?.[relName]
-      if (!relDef) break
-
-      // Past the first hop, the row holding the FK is itself a related row.
-      const related = i > 0
-      if (relDef.via) {
-        // Two hops: parent → intermediate (junction) → destination.
-        add(currentService, [relDef.via.sourceField], related)
-        add(relDef.via.destService, [relDef.via.destField, relDef.sourceField], true)
-      } else {
-        add(currentService, [relDef.sourceField], related)
-      }
-
-      const isLeaf = i === filterPath.path.length - 1
-      add(
-        relDef.destService,
-        isLeaf ? [relDef.destField, filterPath.field] : [relDef.destField],
-        true,
-      )
-
-      currentService = relDef.destService
-    }
-  }
-
-  return Array.from(byService.values())
 }
 
 export function shouldRefetchRelationalFilterQuery(

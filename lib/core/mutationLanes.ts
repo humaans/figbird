@@ -263,7 +263,8 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
         entry.desc.method === 'remove' ? (outcome.item ?? state.lastPresent) : outcome.item
       if (type === 'removed') replica.deleteSynced(key)
       else replica.writeSynced(key, outcome.item)
-      if (eventItem !== null && eventItem !== undefined) {
+      // A remove confirms the lane's ID even without a response body or a cached row.
+      if (type === 'removed' || eventItem != null) {
         authoritativeEvent = {
           mode: 'server',
           source: 'mutation',
@@ -341,7 +342,10 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
     }
     const next = replica.project(event.itemId, state.entries, this.#getId)
     if (next !== undefined) state.lastPresent = next
-    if (next === undefined && previous == null) return null
+    // A server-owned result may be the only copy. With no previous row to
+    // project, no optimistic change has scheduled its refresh.
+    if (next === undefined && previous == null)
+      return event.type === 'removed' && state.lastPresent == null ? event : null
     if (next === previous && !event.membershipOnly) return null
     return {
       ...event,

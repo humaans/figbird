@@ -7,7 +7,7 @@ import type {
   RealtimeInvalidation,
 } from './queryTypes.js'
 import {
-  collectRelationalFilterDependencies,
+  planRelationalFilters,
   shouldRefetchRelationalFilterQuery,
   type RelationalFilterDependency,
 } from './relationalFilters.js'
@@ -30,7 +30,8 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   schema,
   ast,
   relationPlans,
-  projectedServices,
+  rootDependencies,
+  localOperatorsFor,
   store,
   isOwned,
   reconcileRoot,
@@ -40,7 +41,8 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   schema: Schema
   ast: QueryAST
   relationPlans: RelationPlan[]
-  projectedServices: ReadonlySet<string>
+  rootDependencies: RelationalFilterDependency[]
+  localOperatorsFor: (service: string) => ReadonlySet<string>
   store: RelationalFilterInvalidationStore
   isOwned: () => boolean
   reconcileRoot: () => void
@@ -56,13 +58,12 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
     root: boolean
   }> = []
 
-  const add = (service: string, query: unknown, reconcile: () => void, root = false) => {
-    const dependencies = collectRelationalFilterDependencies(schema, service, query)
-    if (root) {
-      for (const dep of dependencies) {
-        if (projectedServices.has(dep.serviceName)) dep.projected = true
-      }
-    }
+  const add = (
+    service: string,
+    dependencies: RelationalFilterDependency[],
+    reconcile: () => void,
+    root = false,
+  ) => {
     if (dependencies.length) {
       targets.push({
         servicePath: resolveServicePath(schema, service),
@@ -73,17 +74,24 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
     }
   }
 
-  add(ast.service, ast.query, reconcileRoot, true)
+  add(ast.service, rootDependencies, reconcileRoot, true)
   const visit = (plans: RelationPlan[]) => {
     for (const plan of plans) {
       if (plan.kind === 'missing') continue
-      add(plan.destination.service, plan.destination.query, () => {
+      const destination = planRelationalFilters(
+        schema,
+        plan.destination,
+        plan.children,
+        localOperatorsFor,
+      )
+      add(plan.destination.service, destination.dependencies, () => {
         for (const { queryRef, path, role } of leaves()) {
           if (path === plan.key && !role) queryRef.reconcile()
         }
       })
       if (plan.kind === 'junction') {
-        add(plan.junction.service, plan.junction.query, () => {
+        const junction = planRelationalFilters(schema, plan.junction, [], localOperatorsFor)
+        add(plan.junction.service, junction.dependencies, () => {
           for (const { queryRef, path, role } of leaves()) {
             if (path === plan.key && role === 'junction') queryRef.reconcile()
           }
