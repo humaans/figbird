@@ -695,7 +695,7 @@ figbird.explain(q.issues.where({ title: { $regex: term } }).limit(30).related('c
 - **`staleTime`** — how long successful data stays fresh before a new mount revalidates in the background (default: **5 minutes**). Set globally on `new Figbird({ staleTime })` or per hook (`useQuery(q.roles, { staleTime: Infinity })`, or `0` to revalidate every mount).
 - **`retry` & `retryDelay`** — failed network/timeout/`408`/`429`/`5xx` fetches retry 3 times with exponential backoff (1s, 2s, 4s, max 30s). Other `4xx` errors fail immediately. Pass `retry: false` to disable, or `retry: Infinity` to keep retrying while the query is mounted, prepared or prefetched. A suspended render that hasn't committed gets up to its 5-minute render lease, then its boundary sees the error.
 - **`gcTime` & `dispose()`** — idle queries stay cached for **30 minutes** by default (`gcTime`). Call `figbird.dispose()` when tearing down an instance (SSR requests, logout, tests) to clean up subscriptions and timers.
-- **`figbird.refetch(service?)`** — manual escape hatch for out-of-band server changes without realtime events.
+- **`figbird.refetch(service?)`** — refresh after out-of-band server changes without realtime events. Refreshing one service also rechecks live queries whose dotted filters depend on that service.
 
 Event-driven refetches are automatically throttled (`reconcileCooldown`, default 2s: the first event refetches immediately, later events within the cooldown coalesce into one trailing refetch), paused while the browser tab is hidden (catching up when it becomes visible again), and staggered after reconnects (`reconnectJitter`, default `[0, 3000]` ms).
 

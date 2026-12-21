@@ -200,46 +200,91 @@ for (const policy of ['service', 'relation', 'parameter'] as const) {
   })
 }
 
-test('a local predicate can change which related row a dotted filter sees', async t => {
+test('a self-referential get rechecks a computed manager even when their raw name is unchanged', async t => {
   const { figbird, feathers } = createTestApp(
     createSchema({
-      services: {
-        people: api('api/people'),
-        roles: service<{
-          item: { id: number; personId: number; title: string; active: boolean }
-        }>().operators({ $current: value => role => role.active === value }),
-      },
+      services: { people: service<{ item: { id: number; managerId?: number; name: string } }>() },
       relationships: {
         people: ({ one }) => ({
-          currentRole: one({
-            sourceField: 'id',
-            destService: 'roles',
-            destField: 'personId',
-            query: { $current: true },
-          }),
+          manager: one({ sourceField: 'managerId', destService: 'people', destField: 'id' }),
         }),
       },
     }),
     {
-      'api/people': { data: { 1: person } },
-      roles: { data: { 2: { id: 2, personId: 1, title: 'Engineer', active: true } } },
+      people: { data: { 1: { id: 1, name: 'Ada', managerId: 2 }, 2: { id: 2, name: 'computed' } } },
     },
   )
   t.teardown(() => figbird.dispose())
-  const query = figbird.q.people.where({ 'currentRole.title': 'Engineer' }).related('currentRole')
+  const query = figbird.q.people
+    .get(1)
+    .where({ 'manager.name': 'computed' })
+    .related('manager', p => p.server())
   const ref = figbird.query(query)
   t.teardown(ref.subscribe(() => {}))
   await ref.suspensePromise()
-  t.is(ref.getSnapshot().data?.[0]?.currentRole?.title, 'Engineer')
-  delete feathers.service('api/people').data[1]
-  const roles = feathers.service('roles')
-  roles.data[2] = { ...roles.data[2], active: false }
-  roles.emit('patched', roles.data[2])
+  const people = feathers.service('people')
+  people.emit('patched', { id: 2, name: 'raw', active: true })
   await flushTasks()
-  t.deepEqual(ref.getSnapshot().data, [])
-  t.is(figbird.explain(query).nodes[0]?.class, 'server-authoritative')
-  t.is(roles.counts.find, 1)
+  const calls = people.counts.get
+  people.data[1] = { id: 1, name: 'updated', managerId: 2 }
+  people.emit('patched', { id: 2, name: 'raw', active: false })
+  await flushTasks()
+  t.is(people.counts.get, calls + 1)
+  t.is(ref.getSnapshot().data?.name, 'updated')
 })
+
+for (const change of ['event', 'sibling get', 'scoped refetch'] as const) {
+  test(`filtered relation updates parent membership (${change})`, async t => {
+    const { figbird, feathers } = createTestApp(
+      createSchema({
+        services: {
+          people: api('api/people'),
+          roles: service<{
+            item: { id: number; personId: number; title: string; active: boolean }
+          }>().operators({ $current: value => role => role.active === value }),
+        },
+        relationships: {
+          people: ({ one }) => ({
+            currentRole: one({
+              sourceField: 'id',
+              destService: 'roles',
+              destField: 'personId',
+              query: { $current: true },
+            }),
+          }),
+        },
+      }),
+      {
+        'api/people': { data: { 1: person } },
+        roles: { data: { 2: { id: 2, personId: 1, title: 'Engineer', active: true } } },
+      },
+    )
+    t.teardown(() => figbird.dispose())
+    const query = figbird.q.people
+      .where({ 'currentRole.title': 'Engineer' })
+      .related('currentRole', r => (change === 'scoped refetch' ? r.server() : r))
+    const ref = figbird.query(query)
+    t.teardown(ref.subscribe(() => {}))
+    await ref.suspensePromise()
+    t.is(ref.getSnapshot().data?.[0]?.currentRole?.title, 'Engineer')
+    delete feathers.service('api/people').data[1]
+    const roles = feathers.service('roles')
+    roles.data[2] = { ...roles.data[2], active: false }
+    if (change === 'event') roles.emit('patched', roles.data[2])
+    else if (change === 'scoped refetch') {
+      delete roles.data[2]
+      figbird.refetch('roles')
+    } else {
+      const detail = figbird.query(figbird.q.roles.get(2))
+      t.teardown(detail.subscribe(() => {}))
+      detail.refetch()
+    }
+    await flushTasks()
+    t.deepEqual(ref.getSnapshot().data, [])
+    t.is(figbird.explain(query).nodes[0]?.class, 'server-authoritative')
+    if (change === 'event') t.is(roles.counts.find, 1)
+  })
+}
 
 test('computed dependencies refresh both child filters and junction filters', async t => {
   const { figbird, feathers } = createTestApp(

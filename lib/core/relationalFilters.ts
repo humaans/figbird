@@ -377,8 +377,9 @@ export function shouldRefetchRelationalFilterQuery(
   // `manager.status` on users, the row is also a related row of other root rows, and
   // only the fields read off related rows can move those.
   const isRootEvent = event.serviceName === servicePath
-  if (!isRootEvent && dep.opaque && !(event.mode === 'server' && event.source === 'fetch'))
-    return true
+  // A self-relation can depend on another ID in the same service. A
+  // refreshed sibling can change an input to a predicate just like a patch.
+  if (dep.opaque) return true
   const fields = isRootEvent ? dep.relatedFields : dep.fields
   if (fields.size === 0) return false
 

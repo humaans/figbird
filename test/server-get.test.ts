@@ -66,6 +66,24 @@ test('a failed optimistic patch cannot mask a removal from a server list', async
 })
 
 for (const mode of ['optimistic', 'confirmed'] as const) {
+  test(`${mode} patch without a response body refreshes a server list`, async t => {
+    const { figbird, people } = createApp()
+    t.teardown(() => figbird.dispose())
+    const list = figbird.query(figbird.q.people.server())
+    t.teardown(list.subscribe(() => {}))
+    await list.suspensePromise()
+    t.deepEqual(list.getSnapshot().data, [person])
+    Object.assign(people, {
+      patch: async () => {
+        people.data[1] = { ...person, name: 'Grace' }
+      },
+    })
+    const mutations = mode === 'confirmed' ? figbird.m.people.confirmed : figbird.m.people
+    await mutations.patch(1, { name: 'Grace' })
+    await flushTasks()
+    t.deepEqual(list.getSnapshot().data, [{ ...person, name: 'Grace' }])
+  })
+
   test(`${mode} removal without a response body refreshes a server list`, async t => {
     const { figbird, people } = createApp()
     t.teardown(() => figbird.dispose())

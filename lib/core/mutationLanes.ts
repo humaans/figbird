@@ -253,7 +253,7 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       entry.desc.method === 'remove' ? replaced : removedDuring || older || ambiguous
     // A create might also be an old echo, and clocks can restart with an ID.
     // Confirm membership from the server after settling the delete.
-    const recheck =
+    let recheck =
       ambiguous ||
       (outcome.ok && entry.desc.method === 'remove' && (recreation !== undefined || replaced))
 
@@ -261,10 +261,14 @@ export class MutationLanes<TEntry extends MutationLaneEntry> {
       const type = MUTATION_EVENT_TYPE[entry.desc.method]
       const eventItem =
         entry.desc.method === 'remove' ? (outcome.item ?? state.lastPresent) : outcome.item
-      if (type === 'removed') replica.deleteSynced(key)
-      else replica.writeSynced(key, outcome.item)
-      // A remove confirms the lane's ID even without a response body or a cached row.
-      if (type === 'removed' || eventItem != null) {
+      // An empty reply confirms a removal by ID. Other writes confirm
+      // neither the fields nor membership, so ask the server for them.
+      if (type !== 'removed' && eventItem == null) {
+        replica.invalidateRow(key)
+        recheck = true
+      } else {
+        if (type === 'removed') replica.deleteSynced(key)
+        else replica.writeSynced(key, eventItem)
         authoritativeEvent = {
           mode: 'server',
           source: 'mutation',

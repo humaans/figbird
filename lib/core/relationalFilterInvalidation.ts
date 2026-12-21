@@ -4,6 +4,7 @@ import type { RelationPlan } from './relationPlan.js'
 import type {
   ProcessedCacheEvent,
   ProcessedProjectionEvent,
+  QueryInvalidation,
   RealtimeInvalidation,
 } from './queryTypes.js'
 import {
@@ -15,6 +16,7 @@ import { resolveServicePath, type Schema } from './schema.js'
 
 export interface RelationalFilterInvalidationStore {
   subscribeToProcessedEvents(fn: (event: ProcessedCacheEvent) => void): () => void
+  subscribeToInvalidations(fn: (event: QueryInvalidation) => void): () => void
   subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void
   subscribeToProjectionSettlements(fn: (event: ProcessedProjectionEvent) => void): () => void
   ensureRealtimeSubscription(serviceName: string): () => void
@@ -134,8 +136,9 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
       }
     }
   })
-  const unsubscribeInvalidations = store.subscribeToRealtimeInvalidations(event => {
+  const unsubscribeInvalidations = store.subscribeToInvalidations(event => {
     for (const target of targets) {
+      if (event.mode === 'service' && event.serviceName === target.servicePath) continue
       if (target.dependencies.some(dep => dep.serviceName === event.serviceName))
         queue(target.reconcile)
     }

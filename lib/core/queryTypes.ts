@@ -151,6 +151,8 @@ export interface RealtimeInvalidation {
   cause?: TraceCause
 }
 
+export type QueryInvalidation = RealtimeInvalidation | { mode: 'service'; serviceName: string }
+
 export type QueryStatus = 'loading' | 'success' | 'error'
 
 type QueryStatusState = {

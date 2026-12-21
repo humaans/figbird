@@ -65,6 +65,7 @@ import {
   type QueryExecutionOptions,
   type QueryState,
   type QueuedEvent,
+  type QueryInvalidation,
   type RealtimeInvalidation,
   type ServiceState,
 } from './queryTypes.js'
@@ -170,7 +171,7 @@ export class QueryStore<
   #unreferencedEntities = new Map<string, Set<EntityKey>>()
   #globalListeners: Set<(state: Map<string, ServiceState<TMeta>>) => void> = new Set()
   #processedEventListeners: Set<(event: ProcessedCacheEvent) => void> = new Set()
-  #invalidationListeners: Set<(event: RealtimeInvalidation) => void> = new Set()
+  #invalidationListeners: Set<(event: QueryInvalidation) => void> = new Set()
   #projectionSettlementListeners: Set<(event: ProcessedProjectionEvent) => void> = new Set()
 
   #state: Map<string, ServiceState<TMeta>> = new Map()
@@ -684,9 +685,16 @@ export class QueryStore<
     return subscribe(this.#processedEventListeners, fn)
   }
 
+  /** Row and service changes that bypass the entity cache. */
+  subscribeToInvalidations(fn: (event: QueryInvalidation) => void): () => void {
+    return subscribe(this.#invalidationListeners, fn)
+  }
+
   /** Subscribe to realtime notifications that deliberately bypassed the entity cache. */
   subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void {
-    return subscribe(this.#invalidationListeners, fn)
+    return this.subscribeToInvalidations(event => {
+      if (event.mode === 'invalidation') fn(event)
+    })
   }
 
   /** Subscribe to cumulative optimistic transitions after their record lane drains. */
@@ -1643,6 +1651,10 @@ export class QueryStore<
         this.#refetchGet(query.queryId)
       }
     }
+    // A scoped refresh can change a filter on another service without
+    // publishing a shared row. A global refresh already covers those queries.
+    if (serviceName !== undefined)
+      deliver('invalidation', this.#invalidationListeners, { mode: 'service', serviceName })
   }
 
   #ensureService(serviceName: string): ServiceState<TMeta> {
