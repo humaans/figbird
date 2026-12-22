@@ -16,6 +16,7 @@ import type {
   RealtimeEventContext,
 } from './adapter.js'
 import { matcher, type PrepareQueryOptions, type Query } from './matcher.js'
+import { parseTransaction, readSnapshot, requestSnapshot, RowStamps } from './snapshots.js'
 import type { Schema, ServiceDefinitionByPath, ServicePaths } from '../core/schema.js'
 
 // Helper types for field extraction
@@ -473,7 +474,14 @@ export interface FeathersAdapterOptions {
    * `get` does work of its own.
    */
   batchGets?: boolean | ((serviceName: string) => boolean)
+  /**
+   * Experimental. Ask the server which transactions each read has seen, and skip the
+   * realtime events it already includes. See TRANSACTIONS.md for what the server must send.
+   */
+  snapshots?: boolean | ((serviceName: string) => boolean)
 }
+
+const EVENT_TYPES = ['created', 'updated', 'patched', 'removed'] as const
 
 /**
  * Helper function to normalize timestamps to epoch milliseconds
@@ -496,6 +504,8 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   #idField: IdFieldType
   #idFieldNames: ReadonlySet<string>
   #batchGets: (serviceName: string) => boolean
+  readonly #snapshots: (serviceName: string) => boolean
+  readonly #stamps = new RowStamps()
   readonly #getBatches = new Map<string, Map<string | number, PendingGet>>()
   #updatedAtField: UpdatedAtFieldType
   #defaultPageSize: number | undefined
@@ -540,6 +550,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       isInvalidationEvent,
       connectionEvents,
       batchGets = false,
+      snapshots = false,
     }: FeathersAdapterOptions = {},
   ) {
     this.feathers = feathers as unknown as FeathersClient
@@ -564,6 +575,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     this.#isInvalidationEvent = isInvalidationEvent
     this.#connectionEvents = connectionEvents
     this.#batchGets = typeof batchGets === 'function' ? batchGets : () => batchGets
+    this.#snapshots = typeof snapshots === 'function' ? snapshots : () => snapshots
     if (transactions) {
       this.transaction = operations => transactions(this.feathers, operations)
     }
@@ -617,11 +629,21 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
       this.findByIds &&
       isPlainGet(params) &&
       this.#batchGets(serviceName)
-    const res = batch
-      ? await this.#batchedGet(serviceName, service, resourceId)
-      : await service.get(resourceId, params as FeathersParams)
     // Feathers does not provide useful meta for get; return only the item
-    return { data: res }
+    if (batch) return { data: await this.#batchedGet(serviceName, service, resourceId) }
+    const { result, ...stamp } = readSnapshot(
+      await service.get(resourceId, this.#readParams(serviceName, params)),
+    )
+    this.#stamps.set(result, stamp.sees && { sees: stamp.sees })
+    return { data: result, ...stamp }
+  }
+
+  #readParams(
+    serviceName: string,
+    params: FeathersParams<TQuery> | undefined,
+  ): FeathersParams | undefined {
+    const plain = params as FeathersParams | undefined
+    return this.#snapshots(serviceName) ? requestSnapshot(plain) : plain
   }
 
   /**
@@ -692,12 +714,16 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (typeof service.find !== 'function') {
       throw new Error(`Method find not found on service ${serviceName}`)
     }
-    const res = await service.find(params as FeathersParams)
+    const { result, ...stamp } = readSnapshot(
+      await service.find(this.#readParams(serviceName, params)),
+    )
     const requested = (params?.query as Record<string, unknown> | undefined)?.$limit
-    return this.#normalizeFind(
-      res as FeathersFindResult,
+    const page = this.#normalizeFind(
+      result as FeathersFindResult,
       typeof requested === 'number' ? requested : undefined,
     )
+    this.#stamps.set(page.data, stamp.sees && { sees: stamp.sees })
+    return { ...page, ...stamp }
   }
 
   /**
@@ -758,10 +784,13 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (typeof service.find !== 'function') {
       throw new Error(`Method find not found on service ${serviceName}`)
     }
-    const raw = await service.find(
-      this.#mergeQueryParams(params, pagination.query(page)) as FeathersParams,
+    const { result: raw, ...stamp } = readSnapshot(
+      await service.find(
+        this.#readParams(serviceName, this.#mergeQueryParams(params, pagination.query(page))),
+      ),
     )
     const normalized = this.#normalizeFind(raw as FeathersFindResult)
+    this.#stamps.set(normalized.data, stamp.sees && { sees: stamp.sees })
     const pageInfo = pagination.pageInfo(raw)
     if (typeof pageInfo.hasMore !== 'boolean') {
       throw new Error(`Cursor pagination for "${serviceName}" did not return hasMore`)
@@ -774,6 +803,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     }
     return {
       ...normalized,
+      ...stamp,
       pageInfo,
       meta:
         pageInfo.total === undefined
@@ -827,10 +857,10 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     let $skip = 0
 
     while (true) {
-      const { data, meta } = await this.#_find(
-        serviceName,
-        this.#mergeQueryParams(baseParams, { $skip }),
-      )
+      const page = await this.#_find(serviceName, this.#mergeQueryParams(baseParams, { $skip }))
+      const { data, meta } = page
+      // Every later page was read after the first one.
+      if ($skip === 0) result.sees = page.sees
 
       result.meta = { ...result.meta, ...meta }
       let progressed = false
@@ -899,6 +929,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
         ...(after !== undefined ? { after } : {}),
         includeTotal: false,
       })
+      if (after === undefined) result.sees = page.sees
       for (const item of page.data) {
         const id = this.getId(item)
         if (id !== undefined) {
@@ -938,16 +969,18 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   subscribe(serviceName: string, handlers: EventHandlers): () => void {
     const service = this.#service(serviceName)
 
-    service.on('created', handlers.created)
-    service.on('updated', handlers.updated)
-    service.on('patched', handlers.patched)
-    service.on('removed', handlers.removed)
-
+    const stamped = this.#snapshots(serviceName)
+    const listeners = EVENT_TYPES.map(type => {
+      const listener = (item: unknown, _sequence?: unknown, stamp?: unknown) => {
+        const transaction = stamped ? parseTransaction(stamp) : undefined
+        this.#stamps.set(item, transaction)
+        handlers[type](item, transaction)
+      }
+      service.on(type, listener)
+      return { type, listener }
+    })
     return () => {
-      service.off('created', handlers.created)
-      service.off('updated', handlers.updated)
-      service.off('patched', handlers.patched)
-      service.off('removed', handlers.removed)
+      for (const { type, listener } of listeners) service.off(type, listener)
     }
   }
 
@@ -1171,6 +1204,8 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   }
 
   isItemStale(currItem: unknown, nextItem: unknown): boolean {
+    const older = this.#stamps.isOlder(currItem, nextItem)
+    if (older !== undefined) return older
     const currMs = toEpochMs(this.#getUpdatedAt(currItem))
     const nextMs = toEpochMs(this.#getUpdatedAt(nextItem))
 

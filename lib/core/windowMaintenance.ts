@@ -12,12 +12,14 @@ import {
 } from './queryClassification.js'
 import { ItemRemovedError } from './errors.js'
 import {
+  alreadySees,
   entityKey,
   isFetchedValue,
   type EntityKey,
   type ItemId,
   queryOfParams,
   type ProcessedCacheEvent,
+  type ProcessedServerEvent,
   type Query,
   type QueryState,
   type ServiceState,
@@ -287,9 +289,11 @@ function windowHistory(
     // A verified omission carries an old cached copy.
     if (event.mode === 'server' && event.source === 'fetch') return { previousItem: null }
     // Removal notifications can include metadata but omit the fields we filter on.
-    // Only use the payload when it can answer this particular filter.
+    // Only use the payload when it can answer this particular filter. It can also
+    // hold an edit whose own event is skipped once this removal has seen it.
     const { item } = event
-    if (item != null && filterKeys?.every(key => Object.hasOwn(item, key)))
+    const skipsEdits = event.mode === 'server' && event.transactionId !== undefined
+    if (item != null && !skipsEdits && filterKeys?.every(key => Object.hasOwn(item, key)))
       return { previousItem: item }
   }
   const { previousItem, previousSource } = event
@@ -301,6 +305,31 @@ function windowHistory(
         typeof previousSource === 'object' &&
         previousSource.fetchTick > sentAt),
   }
+}
+
+/** Both the list and the change say where they stand, so a refetch settles their order exactly. */
+function isOrderedChange<TMeta>(
+  query: Query<unknown, TMeta>,
+  event: ProcessedServerEvent,
+): boolean {
+  return (
+    query.desc.method === 'find' && query.sees !== undefined && event.transactionId !== undefined
+  )
+}
+
+/** Show the new value of a row on screen, and leave membership and order to the server. */
+function refetchDecision<TMeta>(
+  query: Query<unknown, TMeta>,
+  { type, item, previousItem, previousSource }: ProcessedServerEvent,
+  hasItem: boolean,
+): QueryDecision {
+  if (hasItem) return { type: 'reconcile', interim: type === 'removed' ? 'hide' : 'replace' }
+  const { classification, matches } = query.maintenance
+  const outsideBefore =
+    previousSource === 'live' && previousItem != null && matches(previousItem) === false
+  return classification !== 'server-authoritative' && outsideBefore && matches(item) === false
+    ? { type: 'ignore' }
+    : { type: 'reconcile' }
 }
 
 /** Decide against the old snapshot. Only a query's own answer or a live change
@@ -324,6 +353,8 @@ function decideQueryChange<TMeta>(
       return hasItem ? { type: 'replace' } : { type: 'ignore' }
     if (!hasItem && query.maintenance.matches(previousItem) !== false) return { type: 'ignore' }
   }
+  if (event.mode === 'server' && isOrderedChange(query, event))
+    return refetchDecision(query, event, hasItem)
   const position = !hasItem ? hiddenPositions(query, event)?.get(event.itemId) : undefined
   if (
     !hasItem &&
@@ -519,7 +550,7 @@ export function updateQueriesFromEvent<TMeta>(
   },
 ): void {
   for (const [queryId, query] of context.service.queries) {
-    if (queryId === plan?.excludeQueryId) continue
+    if (queryId === plan?.excludeQueryId || alreadySees(query, event)) continue
     const policy = queryPolicy(query.maintenance)
     if (policy.refetchEvents && plan?.refetch) plan.record(queryId, 'reconcile')
     if (!policy.mergeEvents) continue

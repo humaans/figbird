@@ -1,7 +1,12 @@
 import type { QueryRows } from './queryRows.js'
 import type { AnySchema, Schema, ServiceDefinitionByPath, ServicePaths } from './schema.js'
 import type { QueryMaintenance } from './queryMaintenance.js'
-import type { PageInfo, PageRequest } from '../adapters/adapter.js'
+import type {
+  ChangeTransaction,
+  PageInfo,
+  PageRequest,
+  SeesTransaction,
+} from '../adapters/adapter.js'
 
 export type ItemId = string | number
 export type EntityKey = string
@@ -32,6 +37,7 @@ export type EventType = 'created' | 'updated' | 'patched' | 'removed'
 export interface Event {
   type: EventType
   item: unknown
+  transaction?: ChangeTransaction | undefined
 }
 
 export type TraceCause =
@@ -88,6 +94,10 @@ export type QueuedEvent = CacheEventBase & {
   fetchQueryId?: string
   /** For a fetched row, the replica's stamp of the request that returned it. */
   sentAt?: number
+  /** The transactions this row's value had already seen. */
+  sees?: SeesTransaction | undefined
+  /** For a realtime event, the transaction that made the change. */
+  transactionId?: string | undefined
 }
 
 // A live change reached all queries. A fetch only established membership for
@@ -133,6 +143,7 @@ export type ProcessedServerEvent = ProcessedEventBase & {
   mode: 'server'
   source: 'realtime' | 'mutation' | 'fetch'
   fetchQueryId?: string
+  transactionId?: string | undefined
 }
 
 export type ProcessedCacheEvent =
@@ -151,6 +162,7 @@ export interface RealtimeInvalidation {
   mode: 'invalidation'
   serviceName: string
   itemId?: EntityKey
+  transactionId?: string | undefined
   cause?: TraceCause
 }
 
@@ -245,6 +257,23 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
   fetchedAt?: number
   /** Replica stamp of the request that established this query's membership. */
   membershipSentAt?: number | undefined
+  /** The transactions this query's last server answer had already seen. */
+  sees?: SeesTransaction | undefined
+}
+
+/** Anything that can prompt a query to check with the server. */
+export type QueryChange = ProcessedCacheEvent | QueryInvalidation
+
+/** The answer on screen already includes this change, so it has nothing to add. */
+export function alreadySees(
+  answer: { sees?: SeesTransaction | undefined } | undefined,
+  change: QueryChange | QueuedEvent,
+): boolean {
+  return (
+    'transactionId' in change &&
+    change.transactionId !== undefined &&
+    answer?.sees?.(change.transactionId) === true
+  )
 }
 
 /**

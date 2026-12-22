@@ -49,6 +49,11 @@ export class SyncLedger {
     service.requiredAt.set(queryId, service.seq)
   }
 
+  /** The query's last answer turned out to include everything it was asked to check. */
+  satisfyQuery(serviceName: string, queryId: string): void {
+    this.#ensure(serviceName).requiredAt.delete(queryId)
+  }
+
   /** Record an answer for `queryId` that was requested when the service's count was `seq`. */
   recordAnswer(serviceName: string, queryId: string, seq: number): void {
     const service = this.#ensure(serviceName)

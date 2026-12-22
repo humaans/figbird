@@ -1,3 +1,13 @@
+/** `true` promises the data includes every effect of the transaction. */
+export type SeesTransaction = (transactionId: string) => boolean
+
+/** The transaction behind a realtime event. */
+export interface ChangeTransaction {
+  id: string
+  /** The transactions that had committed before this change, and the change itself. */
+  sees: SeesTransaction
+}
+
 /**
  * Generic response wrapper for all operations
  * - For find-like operations, include meta (e.g. pagination info)
@@ -5,6 +15,8 @@
  */
 export type QueryResponse<TData, TMeta = undefined> = {
   data: TData
+  /** Whether this answer was read after the transaction committed. Omit when unknown. */
+  sees?: SeesTransaction | undefined
 } & (TMeta extends undefined ? Record<never, never> : { meta: TMeta })
 
 /** A native page response always carries normalized continuation information. */
@@ -55,10 +67,10 @@ export interface PageSource<TParams, TMeta> {
  * Event handlers for real-time updates
  */
 export interface EventHandlers {
-  created: (item: unknown) => void
-  updated: (item: unknown) => void
-  patched: (item: unknown) => void
-  removed: (item: unknown) => void
+  created: (item: unknown, transaction?: ChangeTransaction) => void
+  updated: (item: unknown, transaction?: ChangeTransaction) => void
+  patched: (item: unknown, transaction?: ChangeTransaction) => void
+  removed: (item: unknown, transaction?: ChangeTransaction) => void
 }
 
 /** A transport event before Figbird decides whether its payload is a complete entity. */

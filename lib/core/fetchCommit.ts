@@ -5,6 +5,7 @@ import { replicaOf } from './entityReplica.js'
 import { changesToReplay, confirmedRemovals, MAX_FETCH_JOURNAL_EVENTS } from './fetchRebase.js'
 import { queryPolicy } from './queryMaintenance.js'
 import {
+  alreadySees,
   entityKey,
   queryOfParams,
   type EntityKey,
@@ -205,7 +206,9 @@ export function buildFetchCommit<TMeta>({
   const ownKey = query.desc.method === 'get' ? entityKey(query.desc.resourceId) : undefined
   const replica = replicaOf(service)
   const changes = changesToReplay(
-    ownKey === undefined ? journalEvents : journalEvents.filter(event => event.itemId === ownKey),
+    journalEvents.filter(
+      event => (ownKey === undefined || event.itemId === ownKey) && !alreadySees(result, event),
+    ),
     rows,
     getId,
     isItemStale,
@@ -366,6 +369,7 @@ export function buildFetchCommit<TMeta>({
         fetchQueryId: query.queryId,
         item,
         ...(sentAt === undefined ? {} : { sentAt }),
+        sees: result.sees,
         ...(cause === undefined ? {} : { cause }),
       })
     }
@@ -414,6 +418,7 @@ export function buildFetchCommit<TMeta>({
       hiddenRows: source === 'server' ? undefined : query.hiddenRows,
       fetchedAt,
       membershipSentAt: source === 'server' ? sentAt : query.membershipSentAt,
+      sees: source === 'server' ? result.sees : query.sees,
       state: {
         status: 'success',
         data: rebased,
