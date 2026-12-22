@@ -193,11 +193,12 @@ test('a change delivered after a later removal does not bring the row back', asy
   t.deepEqual(all.getSnapshot().data, [])
 })
 
-test('without stamps every event refetches, as before', async t => {
-  const { figbird, queries, emit } = await listOf(() => page([row]))
+test('without stamps a list still merges events, as before', async t => {
+  const { figbird, queries, titles, emit } = await listOf(() => page([row]))
   t.teardown(() => figbird.dispose())
-  await emit('patched', row)
-  t.is(queries.length, 2)
+  await emit('patched', { ...row, title: 'second', updatedAt: 11 })
+  t.is(queries.length, 1)
+  t.deepEqual(titles(), ['second'])
 })
 
 const SEEDS = Number(process.env.FUZZ_RUNS ?? 60)
