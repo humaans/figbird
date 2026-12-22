@@ -106,6 +106,8 @@ test('a snapshot includes only the transactions that had committed', t => {
 
 const row = { id: 1, rank: 1, active: true, title: 'first', updatedAt: 10 }
 
+const page = (data: Row[]) => ({ data, total: data.length, limit: 100, skip: 0 })
+
 /** One list over a service whose answers and events the test writes by hand. */
 async function listOf(answer: () => unknown) {
   const clock = new TestClock()
@@ -126,7 +128,7 @@ async function listOf(answer: () => unknown) {
     }),
     clock,
   })
-  const list = figbird.query(figbird.q.items.orderBy('rank').server())
+  const list = figbird.query(figbird.q.items.orderBy('rank').all())
   list.subscribe(() => {})
   await clock.advance(100)
   return {
@@ -143,7 +145,7 @@ async function listOf(answer: () => unknown) {
 test('an event the list already includes does not refetch it, and a newer one does', async t => {
   const { figbird, queries, emit } = await listOf(() => ({
     $snapshot: '105:105:',
-    result: [row],
+    result: page([row]),
   }))
   t.teardown(() => figbird.dispose())
   t.deepEqual((queries[0] as { __meta: unknown }).__meta, { snapshot: true })
@@ -154,34 +156,45 @@ test('an event the list already includes does not refetch it, and a newer one do
 })
 
 test('commit order decides which row is newer when timestamps disagree', async t => {
-  const { figbird, titles, emit } = await listOf(() => ({ $snapshot: '100:100:', result: [row] }))
+  let answer: unknown = { $snapshot: '100:100:', result: page([row]) }
+  const { figbird, titles, emit } = await listOf(() => answer)
   t.teardown(() => figbird.dispose())
-  const detail = figbird.query(figbird.q.items.orderBy('rank').all())
-  detail.subscribe(() => {})
+  // No later read lands, so only the events can decide.
+  answer = new Promise(() => {})
   await emit('patched', { ...row, title: 'late' }, { id: '102', snapshot: '101:103:102' })
   await emit(
     'patched',
     { ...row, title: 'last', updatedAt: 9 },
     { id: '101', snapshot: '101:103:101' },
   )
-  t.is((detail.getSnapshot().data as readonly Row[])[0]?.title, 'last')
-  t.deepEqual(titles(), ['first'])
+  t.deepEqual(titles(), ['last'])
+})
+
+test('a list leaves its members to the server', async t => {
+  let answer: unknown = { $snapshot: '100:100:', result: page([row]) }
+  const { figbird, queries, titles, emit } = await listOf(() => answer)
+  t.teardown(() => figbird.dispose())
+  const added = { ...row, id: 2, rank: 2, title: 'added' }
+  answer = { $snapshot: '101:101:', result: page([row, added]) }
+  await emit('created', added, { id: '100', snapshot: '100:101:100' })
+  t.is(queries.length, 2)
+  t.deepEqual(titles(), ['first', 'added'])
 })
 
 test('a change delivered after a later removal does not bring the row back', async t => {
-  let answer: unknown = { $snapshot: '100:100:', result: [row] }
+  let answer: unknown = { $snapshot: '100:100:', result: page([row]) }
   const { figbird, emit } = await listOf(() => answer)
   t.teardown(() => figbird.dispose())
   const all = figbird.query(figbird.q.items.orderBy('rank').all())
   all.subscribe(() => {})
-  answer = { $snapshot: '103:103:', result: [] }
+  answer = { $snapshot: '103:103:', result: page([]) }
   await emit('removed', row, { id: '102', snapshot: '102:103:102' })
   await emit('patched', { ...row, title: 'ghost' }, { id: '101', snapshot: '101:102:101' })
   t.deepEqual(all.getSnapshot().data, [])
 })
 
 test('without stamps every event refetches, as before', async t => {
-  const { figbird, queries, emit } = await listOf(() => [row])
+  const { figbird, queries, emit } = await listOf(() => page([row]))
   t.teardown(() => figbird.dispose())
   await emit('patched', row)
   t.is(queries.length, 2)
@@ -189,7 +202,7 @@ test('without stamps every event refetches, as before', async t => {
 
 const SEEDS = Number(process.env.FUZZ_RUNS ?? 60)
 const BASE = Number(process.env.FUZZ_BASE ?? 1)
-test('screens match the server after random transactions, with fewer reads', async t => {
+test('screens match the server after random transactions', async t => {
   const totals = { plain: 0, stamped: 0, plainRollbacks: 0, stampedRollbacks: 0 }
   const failures: string[] = []
   for (let seed = BASE; seed < BASE + SEEDS; seed++) {
@@ -207,5 +220,4 @@ test('screens match the server after random transactions, with fewer reads', asy
     stampedFailures: failures.filter(f => f.startsWith('stamped')).length,
   })
   t.deepEqual(failures.filter(f => f.startsWith('stamped')).slice(0, 4), [])
-  t.true(totals.stamped < totals.plain)
 })

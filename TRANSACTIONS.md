@@ -39,6 +39,10 @@ select pg_current_xact_id_if_assigned()::text, -- in the transaction, after its 
 103 were still running. Figbird asks one question of it: has this answer seen that transaction?
 If it has, the event is skipped for that query and older versions of a row are dropped.
 
+A list with a snapshot no longer works out its own members from events. It shows new values for rows
+on screen at once, and refetches when a change might add, remove or move a row. Unsaved edits still
+apply immediately.
+
 ## Rules
 
 - The snapshot must come before every query behind the answer, including permission checks.

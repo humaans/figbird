@@ -19,6 +19,7 @@ import {
   type ItemId,
   queryOfParams,
   type ProcessedCacheEvent,
+  type ProcessedServerEvent,
   type Query,
   type QueryState,
   type ServiceState,
@@ -306,6 +307,31 @@ function windowHistory(
   }
 }
 
+/** Both the list and the change say where they stand, so a refetch settles their order exactly. */
+function isOrderedChange<TMeta>(
+  query: Query<unknown, TMeta>,
+  event: ProcessedServerEvent,
+): boolean {
+  return (
+    query.desc.method === 'find' && query.sees !== undefined && event.transactionId !== undefined
+  )
+}
+
+/** Show the new value of a row on screen, and leave membership and order to the server. */
+function refetchDecision<TMeta>(
+  query: Query<unknown, TMeta>,
+  { type, item, previousItem, previousSource }: ProcessedServerEvent,
+  hasItem: boolean,
+): QueryDecision {
+  if (hasItem) return { type: 'reconcile', interim: type === 'removed' ? 'hide' : 'replace' }
+  const { classification, matches } = query.maintenance
+  const outsideBefore =
+    previousSource === 'live' && previousItem != null && matches(previousItem) === false
+  return classification !== 'server-authoritative' && outsideBefore && matches(item) === false
+    ? { type: 'ignore' }
+    : { type: 'reconcile' }
+}
+
 /** Decide against the old snapshot. Only a query's own answer or a live change
  * can introduce a member. A sibling fetch can change a row already on screen. */
 function decideQueryChange<TMeta>(
@@ -327,6 +353,8 @@ function decideQueryChange<TMeta>(
       return hasItem ? { type: 'replace' } : { type: 'ignore' }
     if (!hasItem && query.maintenance.matches(previousItem) !== false) return { type: 'ignore' }
   }
+  if (event.mode === 'server' && isOrderedChange(query, event))
+    return refetchDecision(query, event, hasItem)
   const position = !hasItem ? hiddenPositions(query, event)?.get(event.itemId) : undefined
   if (
     !hasItem &&
