@@ -24,8 +24,10 @@ snapshot before the first query that contributes to the answer, and wrap the res
 **Events.** Send the transaction as the third socket argument. The second is left to the application:
 
 ```js
-socket.emit('api/people patched', row, undefined, { id: '103', snapshot: '100:105:100,103' })
+socket.emit('api/people patched', row, undefined, { id: '103', snapshot: '100:105:100' })
 ```
+
+Postgres leaves the current transaction out of its own snapshot. Figbird always counts it as seen.
 
 Both use Postgres's own text form, so no table, counter or lock is needed:
 
