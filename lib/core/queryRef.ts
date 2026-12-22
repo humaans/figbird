@@ -3,6 +3,7 @@ import { createQueryId } from './queryIdentity.js'
 import type { QueryStore } from './queryStore.js'
 import type {
   ProcessedCacheEvent,
+  QueryChange,
   QueryConfig,
   QueryDescriptor,
   QueryExecutionOptions,
@@ -142,9 +143,9 @@ export class QueryRef<
   }
 
   /** Route an event-driven refetch through the store's reconciliation gate. @internal */
-  reconcile(): void {
+  reconcile(changes?: readonly QueryChange[]): void {
     this.#queryStore.materialize(this)
-    this.#queryStore.reconcile(this.#queryId)
+    this.#queryStore.reconcile(this.#queryId, changes)
   }
 
   /** Apply a value-only update to an already-visible row. @internal */

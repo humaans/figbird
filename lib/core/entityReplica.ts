@@ -10,7 +10,8 @@ import type {
   RowSource,
   ServiceState,
 } from './queryTypes.js'
-import { entityKey, isIdOnlyPayload } from './queryTypes.js'
+import { alreadySees, entityKey, isIdOnlyPayload } from './queryTypes.js'
+import type { SeesTransaction } from '../adapters/adapter.js'
 import { datesToIso } from './wireDates.js'
 import { isPlainRecord, sameValue } from './valueEquality.js'
 
@@ -35,6 +36,7 @@ interface Confirmation extends StampedRow {
   requestedAt: number | undefined
   source: RowSource
   invalidatedAt: number | undefined
+  sees: SeesTransaction | undefined
 }
 
 /** Independent evidence for an ID. Only confirmed values establish freshness.
@@ -48,6 +50,8 @@ interface RecordBase {
   creation?: ProcessedProjectionEvent
 }
 
+const MAX_REMEMBERED_REMOVALS = 1000
+
 /** Project pending intents over the latest accepted or confirmed value. */
 export class EntityReplica {
   readonly #wireForms = new WeakMap<MutationDescriptor, OptimisticData>()
@@ -55,6 +59,8 @@ export class EntityReplica {
   // after a complete reply has replaced it under the same ID.
   readonly #drafts = new WeakSet<object>()
   readonly #bases = new Map<EntityKey, RecordBase>()
+  /** What a removal had seen, so an older change delivered later can't bring the row back. */
+  readonly #removals = new Map<EntityKey, { sees: SeesTransaction }>()
   readonly #overlay = new Map<EntityKey, OptimisticOverlayEntry>()
   readonly #visible: Map<EntityKey, unknown>
   /** Counts confirmations and invalidations, so each can be ordered against the others. */
@@ -373,12 +379,26 @@ export class EntityReplica {
     processedEvents: ProcessedCacheEvent[]
     rebase?: (event: ProcessedServerEvent, previousVisible: unknown) => ProcessedServerEvent | null
   }): void {
-    for (const queued of events) {
-      const id = getId(queued.item)
+    for (const received of events) {
+      const id = getId(received.item)
       if (id === undefined) continue
       const itemId = entityKey(id)
 
       const previousSynced = this.getSynced(itemId) ?? null
+      const superseded =
+        alreadySees(this.#bases.get(itemId)?.confirmed, received) ||
+        alreadySees(this.#removals.get(itemId), received)
+      // Every query already heard about a newer change to this row.
+      if (superseded && (previousSynced === null || this.sourceOf(itemId) === 'live')) continue
+      // Only one query's read is known to be newer. The others may still need the row.
+      const queued: QueuedEvent = superseded
+        ? {
+            ...received,
+            type: received.type === 'created' ? 'created' : 'patched',
+            item: previousSynced,
+            membershipOnly: true,
+          }
+        : received
       if (isInvalidation?.(queued, itemId, previousSynced)) {
         this.invalidateRow(itemId)
         continue
@@ -401,7 +421,7 @@ export class EntityReplica {
         !this.hasPrivateBase(itemId) &&
         sameValue(previousSynced, event.item)
       ) {
-        this.#confirm(itemId, previousSynced, sentAt)
+        this.#confirm(itemId, previousSynced, sentAt, queued.sees)
         continue
       }
 
@@ -409,8 +429,9 @@ export class EntityReplica {
       const previousVisible = this.getProjected(itemId) ?? null
       if (event.type === 'removed') {
         this.forget(itemId)
+        this.#rememberRemoval(itemId, event.sees)
       } else if (!event.membershipOnly) {
-        this.#confirm(itemId, event.item, sentAt)
+        this.#confirm(itemId, event.item, sentAt, event.sees)
         this.#syncVisible(itemId)
       }
       const confirmed: ProcessedServerEvent = {
@@ -425,8 +446,16 @@ export class EntityReplica {
     }
   }
 
+  #rememberRemoval(key: EntityKey, sees: SeesTransaction | undefined): void {
+    if (!sees) return
+    this.#removals.delete(key)
+    this.#removals.set(key, { sees })
+    if (this.#removals.size > MAX_REMEMBERED_REMOVALS)
+      this.#removals.delete(this.#removals.keys().next().value!)
+  }
+
   /** Store a confirmed row. `sentAt` is the stamp of the request that fetched it, if one did. */
-  #confirm(key: EntityKey, item: unknown, sentAt?: number): void {
+  #confirm(key: EntityKey, item: unknown, sentAt?: number, sees?: SeesTransaction): void {
     const at = ++this.#tick
     let source: RowSource = 'live'
     let invalidatedAt: number | undefined
@@ -438,7 +467,9 @@ export class EntityReplica {
       // Equal responses preserve when the current version first appeared.
       source = prior !== 'stale' && this.getSynced(key) === item ? prior : { fetchTick: at }
     }
-    this.#bases.set(key, { confirmed: { item, at, requestedAt: sentAt, source, invalidatedAt } })
+    this.#bases.set(key, {
+      confirmed: { item, at, requestedAt: sentAt, source, invalidatedAt, sees },
+    })
   }
 
   #syncVisible(key: EntityKey): void {

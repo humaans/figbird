@@ -12,6 +12,7 @@ import {
 } from './queryClassification.js'
 import { ItemRemovedError } from './errors.js'
 import {
+  alreadySees,
   entityKey,
   isFetchedValue,
   type EntityKey,
@@ -519,7 +520,7 @@ export function updateQueriesFromEvent<TMeta>(
   },
 ): void {
   for (const [queryId, query] of context.service.queries) {
-    if (queryId === plan?.excludeQueryId) continue
+    if (queryId === plan?.excludeQueryId || alreadySees(query, event)) continue
     const policy = queryPolicy(query.maintenance)
     if (policy.refetchEvents && plan?.refetch) plan.record(queryId, 'reconcile')
     if (!policy.mergeEvents) continue

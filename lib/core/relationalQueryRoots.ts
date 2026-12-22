@@ -4,6 +4,7 @@ import type { QueryRef } from './queryRef.js'
 import type {
   PageRemovalListener,
   ProcessedCacheEvent,
+  QueryChange,
   QueryExecutionOptions,
   QueryGraphRef,
   QueryState,
@@ -29,7 +30,8 @@ export interface RootSource {
   ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void
   refetch(graph?: QueryGraphRef): void
   /** Refetch the loaded rows through the store's reconcile gate (cooldown, hidden tab). */
-  reconcile(): void
+  /** Skips a query whose answer already includes every change. */
+  reconcile(changes: readonly QueryChange[]): void
   teardown(): void
   queryIds(): string[]
 }
@@ -160,8 +162,8 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
     this.#queryRef.refetch({ graph })
   }
 
-  reconcile(): void {
-    this.#queryRef.reconcile()
+  reconcile(changes: readonly QueryChange[]): void {
+    this.#queryRef.reconcile(changes)
   }
 
   teardown(): void {
@@ -262,7 +264,7 @@ export class PagedQueryRoot<
     subscribeToRemovals?: (fn: PageRemovalListener) => () => void
     cursorRealtime?: {
       subscribe(fn: (event: ProcessedCacheEvent) => void): () => void
-      subscribeToInvalidations(fn: () => void): () => void
+      subscribeToInvalidations(fn: (event: QueryChange) => void): () => void
       canKeepPrefix(event: ProcessedCacheEvent): boolean
     }
     realtime: InspectedPagination['realtime']
@@ -313,14 +315,14 @@ export class PagedQueryRoot<
             !onSettledPage &&
             !(event.mode === 'server' && event.source === 'fetch')
           ) {
-            this.#pages[0]?.ref.reconcile()
+            this.#pages[0]?.ref.reconcile([event])
           }
         } else if (event.mode === 'server') {
-          this.#pages[0]?.ref.reconcile()
+          this.#pages[0]?.ref.reconcile([event])
         }
       })
-      this.#cursorInvalidationUnsub = cursorRealtime.subscribeToInvalidations(() => {
-        this.#pages[0]?.ref.reconcile()
+      this.#cursorInvalidationUnsub = cursorRealtime.subscribeToInvalidations(event => {
+        this.#pages[0]?.ref.reconcile([event])
       })
     }
   }
@@ -581,9 +583,9 @@ export class PagedQueryRoot<
    * Keep the loaded pages: offset pages reconcile independently, and a sequential
    * chain rebuilds its loaded prefix once page zero starts fetching.
    */
-  reconcile(): void {
+  reconcile(changes: readonly QueryChange[]): void {
     for (const page of this.#sequential ? this.#pages.slice(0, 1) : this.#pages) {
-      page.ref.reconcile()
+      page.ref.reconcile(changes)
     }
   }
 

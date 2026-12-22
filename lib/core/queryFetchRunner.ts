@@ -15,6 +15,7 @@ import {
   type ItemId,
   type ProcessedCacheEvent,
   type Query,
+  type QueryChange,
   type QueryGraphRef,
   type ServiceState,
 } from './queryTypes.js'
@@ -55,6 +56,8 @@ export interface FetchExecution {
   cancelRetry?: () => void
   stats?: QueryFetchStats
   followup?: FetchContext
+  /** Changes that asked for another read since this one was sent. Absent when something else did. */
+  unseen?: readonly QueryChange[] | undefined
   /** Requests out now: none while backing off to retry. A follow-up overlaps the attempt that started it. */
   attempts?: number
   /** Token of the dispatch currently running (fetch or retry backoff), if any. */
@@ -157,6 +160,8 @@ export class QueryFetchRunner<
   dispatch(queryId: string, context: FetchContext): void {
     const execution = this.#host.getExecution(queryId)
     if (execution?.inFlight && this.#host.getQuery(queryId)?.state.isFetching) {
+      // Someone who asks for a refresh gets one sent after they asked.
+      if (context.reason !== 'reconcile') delete execution.unseen
       execution.followup = context
     } else {
       void this.#queue(queryId, context)

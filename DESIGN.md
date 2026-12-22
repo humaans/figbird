@@ -1702,6 +1702,9 @@ Design notes for whoever picks this up:
   joins actually need; a single global version is simpler to reason about. Decide once, early —
   the stamp format leaks into adapter contracts.
 
+A prototype of rung 2 uses Postgres's own transaction ids and snapshots, which need no counter,
+table or lock. See [TRANSACTIONS.md](TRANSACTIONS.md).
+
 Status: **open**. The recommended first step is rungs 1–2: one sequence number on events, one
 version header on responses — protocol additions an adapter can carry without touching the
 architecture. Together they close missed-event detection, the stale-response membership race, and

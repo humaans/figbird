@@ -4,6 +4,7 @@ import type { RelationPlan } from './relationPlan.js'
 import type {
   ProcessedCacheEvent,
   ProcessedProjectionEvent,
+  QueryChange,
   QueryInvalidation,
   RealtimeInvalidation,
 } from './queryTypes.js'
@@ -13,6 +14,8 @@ import {
   type RelationalFilterDependency,
 } from './relationalFilters.js'
 import { resolveServicePath, type Schema } from './schema.js'
+
+type Reconcile = (changes: readonly QueryChange[]) => void
 
 export interface RelationalFilterInvalidationStore {
   subscribeToProcessedEvents(fn: (event: ProcessedCacheEvent) => void): () => void
@@ -47,7 +50,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   localOperators: ReadonlySet<string>
   store: RelationalFilterInvalidationStore
   isOwned: () => boolean
-  reconcileRoot: () => void
+  reconcileRoot: Reconcile
   rootQueryIds: () => readonly string[]
   leaves: () => Iterable<RelationLeaf<TMeta>>
 }): (() => void) | null {
@@ -56,14 +59,14 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
   const targets: Array<{
     servicePath: string
     dependencies: RelationalFilterDependency[]
-    reconcile: () => void
+    reconcile: Reconcile
     root: boolean
   }> = []
 
   const add = (
     service: string,
     dependencies: RelationalFilterDependency[],
-    reconcile: () => void,
+    reconcile: Reconcile,
     root = false,
   ) => {
     if (dependencies.length) {
@@ -86,16 +89,16 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
         plan.children,
         localOperators,
       )
-      add(plan.destination.service, destination.dependencies, () => {
+      add(plan.destination.service, destination.dependencies, changes => {
         for (const { queryRef, path, role } of leaves()) {
-          if (path === plan.key && !role) queryRef.reconcile()
+          if (path === plan.key && !role) queryRef.reconcile(changes)
         }
       })
       if (plan.kind === 'junction') {
         const junction = planRelationalFilters(schema, plan.junction, [], localOperators)
-        add(plan.junction.service, junction.dependencies, () => {
+        add(plan.junction.service, junction.dependencies, changes => {
           for (const { queryRef, path, role } of leaves()) {
-            if (path === plan.key && role === 'junction') queryRef.reconcile()
+            if (path === plan.key && role === 'junction') queryRef.reconcile(changes)
           }
         })
       }
@@ -112,16 +115,16 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
 
   // Batch invalidations before looking up the live leaves: a parent update in
   // the same batch may have replaced the per-parent refs or the fan-in chunks.
-  const pending = new Set<() => void>()
-  const queue = (reconcile: () => void) => {
+  const pending = new Map<Reconcile, QueryChange[]>()
+  const queue = (reconcile: Reconcile, change: QueryChange) => {
     if (!pending.size) {
       queueMicrotask(() => {
         const batch = [...pending]
         pending.clear()
-        if (isOwned()) for (const run of batch) run()
+        if (isOwned()) for (const [run, changes] of batch) run(changes)
       })
     }
-    pending.add(reconcile)
+    pending.set(reconcile, [...(pending.get(reconcile) ?? []), change])
   }
 
   const unsubscribeEvents = store.subscribeToProcessedEvents(event => {
@@ -135,7 +138,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
           if (rootQueryIds().includes(event.fetchQueryId)) return
           for (const leaf of leaves()) if (leaf.queryRef.hash() === event.fetchQueryId) return
         }
-        queue(target.reconcile)
+        queue(target.reconcile, event)
       } else if (target.root) {
         // Only the root has a matcher that can evaluate a projected relation locally.
         for (const queryId of rootQueryIds()) store.reapplyQuery(queryId, event)
@@ -146,13 +149,13 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
     for (const target of targets) {
       if (event.mode === 'service' && event.serviceName === target.servicePath) continue
       if (target.dependencies.some(dep => dep.serviceName === event.serviceName))
-        queue(target.reconcile)
+        queue(target.reconcile, event)
     }
   })
   const unsubscribeSettlements = store.subscribeToProjectionSettlements(event => {
     for (const target of targets) {
       if (shouldRefetchRelationalFilterQuery(target.servicePath, target.dependencies, event))
-        queue(target.reconcile)
+        queue(target.reconcile, event)
     }
   })
 

@@ -19,6 +19,7 @@ import type {
   MatchResult,
   PageRemovalListener,
   ProcessedCacheEvent,
+  QueryChange,
   QueryConfig,
   QueryDescriptor,
   QueryGraphRef,
@@ -698,9 +699,9 @@ export class RelationalQueryRef<
                   }
                   fn(event)
                 }),
-              subscribeToInvalidations: (fn: () => void) =>
+              subscribeToInvalidations: (fn: (event: QueryChange) => void) =>
                 this.#host.queryStore.subscribeToRealtimeInvalidations(event => {
-                  if (event.serviceName === serviceName) fn()
+                  if (event.serviceName === serviceName) fn(event)
                 }),
               canKeepPrefix: (event: ProcessedCacheEvent) =>
                 (event.type === 'patched' || event.type === 'updated') &&
@@ -835,7 +836,7 @@ export class RelationalQueryRef<
       localOperators: this.#host.queryStore.localOperators,
       store: this.#host.queryStore,
       isOwned: () => this.#lifetime.owned,
-      reconcileRoot: () => this.#root?.reconcile(),
+      reconcileRoot: changes => this.#root?.reconcile(changes),
       rootQueryIds: () => this.#root?.queryIds() ?? [],
       leaves: () => this.#relations.leaves(),
     })
