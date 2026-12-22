@@ -50,7 +50,7 @@ interface RecordBase {
   creation?: ProcessedProjectionEvent
 }
 
-const MAX_REMEMBERED_REMOVALS = 1000
+const MAX_REMEMBERED_GONE = 1000
 
 /** Project pending intents over the latest accepted or confirmed value. */
 export class EntityReplica {
@@ -59,8 +59,8 @@ export class EntityReplica {
   // after a complete reply has replaced it under the same ID.
   readonly #drafts = new WeakSet<object>()
   readonly #bases = new Map<EntityKey, RecordBase>()
-  /** What a removal had seen, so an older change delivered later can't bring the row back. */
-  readonly #removals = new Map<EntityKey, { sees: SeesTransaction }>()
+  /** What the last event for a row we no longer hold had seen, so an older one can't bring it back. */
+  readonly #gone = new Map<EntityKey, { sees: SeesTransaction }>()
   readonly #overlay = new Map<EntityKey, OptimisticOverlayEntry>()
   readonly #visible: Map<EntityKey, unknown>
   /** Counts confirmations and invalidations, so each can be ordered against the others. */
@@ -266,6 +266,8 @@ export class EntityReplica {
   }
 
   forget(key: EntityKey): void {
+    if (this.sourceOf(key) === 'live')
+      this.#rememberGone(key, this.#bases.get(key)?.confirmed?.sees)
     this.#bases.delete(key)
     this.#syncVisible(key)
   }
@@ -387,7 +389,7 @@ export class EntityReplica {
       const previousSynced = this.getSynced(itemId) ?? null
       const superseded =
         alreadySees(this.#bases.get(itemId)?.confirmed, received) ||
-        alreadySees(this.#removals.get(itemId), received)
+        alreadySees(this.#gone.get(itemId), received)
       // Every query already heard about a newer change to this row.
       if (superseded && (previousSynced === null || this.sourceOf(itemId) === 'live')) continue
       // Only one query's read is known to be newer. The others may still need the row.
@@ -429,7 +431,7 @@ export class EntityReplica {
       const previousVisible = this.getProjected(itemId) ?? null
       if (event.type === 'removed') {
         this.forget(itemId)
-        this.#rememberRemoval(itemId, event.sees)
+        this.#rememberGone(itemId, event.sees)
       } else if (!event.membershipOnly) {
         this.#confirm(itemId, event.item, sentAt, event.sees)
         this.#syncVisible(itemId)
@@ -446,12 +448,11 @@ export class EntityReplica {
     }
   }
 
-  #rememberRemoval(key: EntityKey, sees: SeesTransaction | undefined): void {
+  #rememberGone(key: EntityKey, sees: SeesTransaction | undefined): void {
     if (!sees) return
-    this.#removals.delete(key)
-    this.#removals.set(key, { sees })
-    if (this.#removals.size > MAX_REMEMBERED_REMOVALS)
-      this.#removals.delete(this.#removals.keys().next().value!)
+    this.#gone.delete(key)
+    this.#gone.set(key, { sees })
+    if (this.#gone.size > MAX_REMEMBERED_GONE) this.#gone.delete(this.#gone.keys().next().value!)
   }
 
   /** Store a confirmed row. `sentAt` is the stamp of the request that fetched it, if one did. */

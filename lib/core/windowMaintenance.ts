@@ -288,9 +288,11 @@ function windowHistory(
     // A verified omission carries an old cached copy.
     if (event.mode === 'server' && event.source === 'fetch') return { previousItem: null }
     // Removal notifications can include metadata but omit the fields we filter on.
-    // Only use the payload when it can answer this particular filter.
+    // Only use the payload when it can answer this particular filter. It can also
+    // hold an edit whose own event is skipped once this removal has seen it.
     const { item } = event
-    if (item != null && filterKeys?.every(key => Object.hasOwn(item, key)))
+    const skipsEdits = event.mode === 'server' && event.transactionId !== undefined
+    if (item != null && !skipsEdits && filterKeys?.every(key => Object.hasOwn(item, key)))
       return { previousItem: item }
   }
   const { previousItem, previousSource } = event
