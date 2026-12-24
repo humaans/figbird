@@ -69,7 +69,6 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
     subscribeToPageRemovals(serviceName: string, fn: PageRemovalListener): () => void
     isObservabilityActive(): boolean
     getFetchedRevision(queryId: string): number
-    readonly fetchRevision: number
     readonly localOperators: ReadonlySet<string>
     readonly boundaryFailures: BoundaryFailures
     /** The instance's value comparator, shared with every store-side sort. */
@@ -141,8 +140,6 @@ export interface RelationalRootOverride {
 }
 
 interface RelationalQueryOptions {
-  onIdle?: () => void
-  onLeaseExpired?: () => void
   defaultStaleTime?: number
   root?: RelationalRootOverride
 }
@@ -207,7 +204,7 @@ export class RelationalQueryRef<
   #lastGatherWasPartial = false
   #assembleRelations: ReturnType<typeof createRelationAssembler> | null = null
 
-  /** @internal Queries suspended together share one abandoned-read retention unit. */
+  /** @internal Queries suspended together release their failures together. */
   get coldReadGroup(): ColdReadGroup {
     return this.#lifetime.coldReadGroup
   }
@@ -216,8 +213,6 @@ export class RelationalQueryRef<
     this.#lifetime.setColdReadGroup(group)
   }
 
-  #onIdle: (() => void) | null
-  #onLeaseExpired: (() => void) | null
   #onEvict: (() => void) | null = null
   #name: string | undefined
   #rootOverride: RelationalRootOverride | null
@@ -243,14 +238,16 @@ export class RelationalQueryRef<
       host.queryStore.localOperators,
     )
     this.#queryId = `rq/${hashObject(options?.root ? { ast, root: options.root } : ast)}`
-    this.#onIdle = options?.onIdle ?? null
-    this.#onLeaseExpired = options?.onLeaseExpired ?? null
     this.#onEvict = onEvict ?? null
     this.#defaultStaleTime = options?.defaultStaleTime ?? 0
     this.#lifetime = new RelationalQueryLifetime(
       host.clock,
       this.#defaultStaleTime,
       host.queryStore.boundaryFailures,
+      // A read still in flight is held again for its render when it settles.
+      () => {
+        if (this.#lifetime.canAbandon()) this.#cleanup()
+      },
     )
     this.#rootOverride = options?.root ?? null
     this.#relations = new RelationTree<TMeta>({
@@ -367,29 +364,24 @@ export class RelationalQueryRef<
       staleTime?: number | undefined
       /** @internal Identifies non-UI pins in devtools. */
       source?: 'subscriber' | 'prepare' | 'prefetch'
-      /** @internal Fetch revision checkpoint from a composite render-read claim. */
-      fetchedAfter?: number | undefined
       /** @internal Whether this owner is still in use; see `QueryExecutionOptions.holdsRetry`. */
       holdsRetry?: (() => boolean) | undefined
     },
   ): () => void {
-    const freshness = this.#lifetime.retain(fn, options)
-    this.#staleTime = this.#lifetime.staleTime()
-    if (!this.#root) {
-      this.#setupRoot()
+    const shared = this.#lifetime.owned
+    const { staleTime } = this.#lifetime.retain(fn, options)
+    if (this.#root) {
+      // Every reader of a failed query sees the failure, and any of them can retry it.
+      if (!shared || this.getSnapshot().status !== 'error') this.#ensureFresh()
     } else {
-      this.#root.setStaleTime(this.#staleTime)
-      if (freshness.kind === 'check') {
-        this.#ensureFresh(freshness.staleTime, options?.fetchedAfter ?? freshness.fetchedAfter)
-      }
+      this.#staleTime = staleTime
+      this.#setupRoot()
     }
 
     // Don't call fn synchronously - useSyncExternalStore will call getSnapshot() instead
 
     return () => {
       this.#lifetime.release(fn)
-      this.#staleTime = this.#lifetime.staleTime()
-      this.#root?.setStaleTime(this.#staleTime)
 
       // Clean up if no more listeners — but not synchronously. React StrictMode
       // unsubscribes and immediately resubscribes every mount; tearing down on the
@@ -429,11 +421,12 @@ export class RelationalQueryRef<
     }
   }
 
-  #ensureFresh(staleTime: number, fetchedAfter?: number): void {
+  /** Another reader arrived. Events keep the graph current, so only failed or owed reads run. */
+  #ensureFresh(): void {
     if (!this.#graphRunId) this.#beginGraphRun()
-    this.#root?.ensureFresh(staleTime, this.#graph('(root)'), fetchedAfter)
+    this.#root?.ensureFresh(this.#graph('(root)'))
     for (const { queryRef, path, role } of this.#relations.leaves()) {
-      queryRef.ensureFresh({ staleTime, graph: this.#graph(path, role), fetchedAfter })
+      queryRef.ensureFresh({ graph: this.#graph(path, role) })
     }
     this.#scheduleGraphRunCompletion(this.getSnapshot())
   }
@@ -445,9 +438,7 @@ export class RelationalQueryRef<
         if (!this.#lifetime.awaited) return true
         // A render is suspended on this read. Tearing the graph down would leave its
         // promise unsettled, so the read stays and is handed over to that render.
-        this.#lifetime.handoffToAwaitingRender(() =>
-          this.#handleLeaseExpired(() => this.#onLeaseExpired?.()),
-        )
+        this.#lifetime.holdForRender()
         return false
       },
       () => this.#cleanup(),
@@ -653,7 +644,6 @@ export class RelationalQueryRef<
   }
 
   #setupRoot(): void {
-    this.#lifetime.graphStarted(this.#staleTime, this.#host.queryStore.fetchRevision)
     this.#beginGraphRun()
     this.#subscribeToRelationalFilterInvalidations()
 
@@ -879,10 +869,7 @@ export class RelationalQueryRef<
    */
   #settleSuspense(snapshot: RelationalQueryState<T>): void {
     if (snapshot.status !== 'success' && snapshot.status !== 'error') return
-    const wasPending = this.#lifetime.settleSuspense(
-      snapshot.status === 'error' ? snapshot.error : null,
-    )
-    if (wasPending) this.#onIdle?.()
+    this.#lifetime.settleSuspense(snapshot.status === 'error' ? snapshot.error : null)
   }
 
   /**
@@ -931,25 +918,9 @@ export class RelationalQueryRef<
     })
   }
 
-  /** @internal Protect uncommitted reads before budget-driven eviction. */
-  retainRenderRead(onExpire: () => void): void {
-    this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
-  }
-
-  /** Drop an unowned failed read when its render lease expires; otherwise defer to `fallback`. */
-  #handleLeaseExpired(fallback: () => void): void {
-    if (!this.#lifetime.owned && this.getSnapshot().status === 'error') this.#cleanup()
-    else fallback()
-  }
-
-  canEvictAbandonedRead(): boolean {
-    return this.#lifetime.canEvict()
-  }
-
-  evictAbandonedRead(): boolean {
-    if (!this.canEvictAbandonedRead()) return false
-    this.#cleanup()
-    return true
+  /** @internal */
+  holdForRender(): void {
+    this.#lifetime.holdForRender()
   }
 
   /** @internal Release readers and pending Suspense work when the instance closes. */
@@ -973,7 +944,6 @@ export class RelationalQueryRef<
     this.#lastRelationAssembly = null
     this.#lastGatherWasPartial = false
     this.#assembleRelations = null
-    this.#staleTime = 0
     this.#lifetime.reset()
     this.#onEvict?.()
   }

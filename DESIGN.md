@@ -575,25 +575,21 @@ render that read it. Every lifetime decision comes down to three facts:
 - **leased** — a render read the query recently and may still commit. The lease lasts five
   minutes and is renewed each time the render tries again.
 
-Nothing tears a query down while it is owned or awaited. The lease additionally protects it
-from cache-pressure eviction, but an explicit release (a failed parallel read letting go of
-its siblings) still drops a query that is only leased.
+Nothing tears a query down while it is owned or awaited. When the lease ends, nothing else
+holds the query and it closes; its result stays in the store's cache for `gcTime`. An explicit
+release (a failed parallel read letting go of its siblings) drops a query that is only leased.
 
 A parallel read throws its first failure to the boundary. Once a reader has observed
 that failure, a sibling that fails later must be ready for the next boundary reset,
 even if another request is still pending. Each sibling releases independently. A newer
 read can take ownership before cleanup runs.
 
-When the first owner arrives it takes over the read the render started. Within 30 seconds
-of that read settling it is treated as the owner's own and is not fetched again; a reader
-stricter than the one whose render started it still revalidates whatever came from cache.
-After that the read is ordinary cached data and the owner's `staleTime` decides. React
-cannot tell a render still waiting to commit from one it threw away, which is why both
-windows are measured in time.
-
-Unowned, unleased queries are bounded by a count budget per cache (20 entries, with the
-members of one parallel read counted together). That budget predates the lease and still
-does the bounding for window queries, which have no lease.
+A held query is current: events, writes, reconnects and hidden-tab checks maintain it. So
+`staleTime` is checked once, when a reader opens a query nothing holds. Every later reader
+shares the result, whether it is the component whose render started the read, a StrictMode
+replay, the screen a router prepared, or a second component. It only runs reads that are
+owed or whose refresh failed. A reader that joins a query with no data and a shown error
+leaves the retry to an error boundary or `refetch()`.
 
 ## Mutations And Optimism
 
@@ -796,11 +792,13 @@ Three read policies complete the maintenance picture, each placed by one rule: *
 builder** (it changes what the data means), **tolerance at the read site** (it changes only when
 we double-check).
 
-- **`staleTime`** controls when a new reader revalidates a cached result. Reads and
+- **`staleTime`** controls when a reader that opens a query nothing holds revalidates its
+  cached result. A query in use is kept current by events and is not read again. Reads and
   `prepare` default to five minutes, `prefetch` to 30 seconds. `0` requests revalidation
-  on mount and `Infinity` skips age-based checks. Readers share a result across tolerances.
+  when a query opens and `Infinity` skips age-based checks. Readers share a result across
+  tolerances.
 - **`.snapshot()`** gives the tree a separate cache entry that ignores realtime events.
-  A new reader can revalidate stale data. An explicit refresh updates every reader of
+  Opening it again after a while can revalidate it. An explicit refresh updates every reader of
   that snapshot. Historical data requires a versioned server answer.
 - **`.all()`** (builder verb) — exhaustive fetch: drain every page of every matching row, so
   the server's default page cap never truncates the result. The list is complete for its own

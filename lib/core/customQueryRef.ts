@@ -26,8 +26,6 @@ interface CustomQueryHost<T> {
   onChange(): void
   onActive(): void
   onIdle(): void
-  onSettled(): void
-  onLeaseExpired(): void
   onAbandoned(): void
 }
 
@@ -46,6 +44,8 @@ export class CustomQueryRef<T> {
   #pending = false
   #disposed = false
   #adopted = false
+  /** Something has held the result since it was last read. Its age matters only without that. */
+  #inUse = false
   #refetchRequested = false
   #invalidated = false
   #retryTimer: ClockTimer | null = null
@@ -68,7 +68,9 @@ export class CustomQueryRef<T> {
     this.#args = args
     this.#host = host
     this.#retry = normalizeRetry(host.retry)
-    this.#lifetime = new RelationalQueryLifetime(host.clock, staleTime, host.boundaryFailures)
+    this.#lifetime = new RelationalQueryLifetime(host.clock, staleTime, host.boundaryFailures, () =>
+      this.#leaseExpired(),
+    )
   }
 
   get serviceName(): string {
@@ -85,10 +87,11 @@ export class CustomQueryRef<T> {
   setDisplayName(name: string | undefined): void {
     this.#name ??= name
   }
-  /** @internal */
+  /** @internal Queries suspended together release their failures together. */
   get coldReadGroup(): ColdReadGroup {
     return this.#lifetime.coldReadGroup
   }
+
   /** @internal */
   setColdReadGroup(group: ColdReadGroup): void {
     this.#lifetime.setColdReadGroup(group)
@@ -104,16 +107,17 @@ export class CustomQueryRef<T> {
     this.#assertActive()
     this.#host.onActive()
     this.#adopted = true
-    const freshness = this.#lifetime.retain(fn, options)
+    const shared = this.#lifetime.owned
+    const { staleTime } = this.#lifetime.retain(fn, options)
     if (
       this.#state.status === 'idle' ||
       this.#invalidated ||
-      (this.#state.status === 'success' && this.#state.error !== null && !this.#pending) ||
-      (freshness.kind === 'check' &&
-        !isWithinStaleTime(this.#fetchedAt, freshness.staleTime, this.#host.clock.now()))
+      (this.#state.error !== null && !(shared && this.#state.status === 'error')) ||
+      (!this.#inUse && !isWithinStaleTime(this.#fetchedAt, staleTime, this.#host.clock.now()))
     ) {
       this.#start('subscription')
     }
+    this.#inUse = true
     this.#host.onChange()
     return () => {
       // A handle can outlive its reference, for example a failed preparation that a
@@ -124,16 +128,13 @@ export class CustomQueryRef<T> {
         () => {
           if (this.#pending) {
             // A render is suspended on this read; hand it over so settling keeps the lease.
-            if (this.#lifetime.awaited) {
-              this.#lifetime.handoffToAwaitingRender(() =>
-                this.#handleLeaseExpired(() => this.#host.onLeaseExpired()),
-              )
-            }
+            if (this.#lifetime.awaited) this.#lifetime.holdForRender()
             return false
           }
           return true
         },
         () => {
+          this.#inUse = false
           // Don't idle-retain a failed read: there is no cached value to reuse, and a
           // later Suspense mount would throw the stale error without fetching.
           if (this.#state.status === 'error') this.#host.onAbandoned()
@@ -202,43 +203,21 @@ export class CustomQueryRef<T> {
   }
 
   /** @internal */
-  retainRenderRead(onExpire: () => void): void {
-    this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
+  holdForRender(): void {
+    this.#lifetime.holdForRender()
   }
 
-  /** Abandon an unowned failed read when its render lease expires; otherwise defer to `fallback`. */
-  #handleLeaseExpired(fallback: () => void): void {
-    if (!this.#lifetime.owned && !this.#pending && this.#state.status === 'error') {
-      this.#host.onAbandoned()
-    } else {
-      fallback()
-    }
-  }
-
-  /** @internal */
-  canEvictAbandonedRead(): boolean {
-    return (
-      this.#lifetime.canEvict() &&
-      (!this.#adopted || this.#state.status === 'error') &&
-      !this.#pending
-    )
-  }
-
-  /** @internal A render that has not committed yet still expects this result. */
-  get renderReadRetained(): boolean {
-    return this.#lifetime.leased
+  #leaseExpired(): void {
+    // A read still in flight is held again for its render when it settles.
+    if (!this.#lifetime.canAbandon() || this.#pending) return
+    this.#inUse = false
+    if (this.#adopted && this.#state.status !== 'error') this.#host.onIdle()
+    else this.#host.onAbandoned()
   }
 
   /** @internal Idle retention may expire only results nothing holds or is fetching. */
   canExpire(): boolean {
-    return !this.#lifetime.owned && !this.#pending
-  }
-
-  /** @internal */
-  evictAbandonedRead(): boolean {
-    if (!this.canEvictAbandonedRead()) return false
-    this.#host.onAbandoned()
-    return true
+    return !this.#lifetime.inUse && !this.#pending
   }
 
   inspect(): InspectedQuery {
@@ -307,7 +286,7 @@ export class CustomQueryRef<T> {
     }
     this.#pending = true
     this.#invalidated = false
-    this.#lifetime.graphStarted()
+    this.#inUse = true
     this.#state =
       this.#state.status === 'success'
         ? { ...this.#state, error: null, isFetching: true }
@@ -392,14 +371,12 @@ export class CustomQueryRef<T> {
     this.#notify()
     if (!this.#lifetime.owned) {
       if (this.#state.status === 'error') {
-        if (this.#lifetime.leased) this.#host.onSettled()
+        if (this.#lifetime.leased) this.#lifetime.holdForRender()
         else this.#host.onAbandoned()
       } else if (this.#adopted) {
-        // Retention postpones expiry while renderReadRetained is true, so handed-off
-        // results stay alive for their lease and expire cleanly if the render abandons.
         this.#host.onIdle()
       } else {
-        this.#host.onSettled()
+        this.#lifetime.holdForRender()
       }
     }
   }

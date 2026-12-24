@@ -318,7 +318,7 @@ test('window query: abandoned ranges have a separate bounded retry cache', async
   visible.unsubscribe()
 })
 
-test('window query: retained pages follow the strictest active reader', async t => {
+test('window query: a second reader shares the pages on screen', async t => {
   const { figbird, feathers } = createTestApp(schema, {
     items: { data: keyed(makeRows(20)) },
     owners: { data: {} },
@@ -329,42 +329,14 @@ test('window query: retained pages follow the strictest active reader', async t 
     preloadPages: 0,
     maxPages: 2,
   })
-  const lenient = readSettledWindow(ref, range)
-  await lenient.promise
-  const service = feathers.service('items')
-  const initialFetches = service.counts.find
-
-  const addStrictReader = (expectedFetches: number) => {
-    let unsubscribe = () => {}
-    const settled = new Promise<void>(resolve => {
-      const check = () => {
-        const state = ref.getSnapshot(range)
-        if (
-          service.counts.find >= expectedFetches &&
-          state.status === 'success' &&
-          !state.isFetching
-        ) {
-          resolve()
-        }
-      }
-      unsubscribe = ref.subscribe(check, { range, staleTime: 0 })
-      check()
-    })
-    return { settled, unsubscribe: () => unsubscribe() }
-  }
-
-  const firstStrict = addStrictReader(initialFetches + 1)
-  await firstStrict.settled
-  t.is(service.counts.find, initialFetches + 1)
-  firstStrict.unsubscribe()
-  await new Promise<void>(resolve => queueMicrotask(resolve))
-
-  const secondStrict = addStrictReader(initialFetches + 2)
-  await secondStrict.settled
-  t.is(service.counts.find, initialFetches + 2)
-
-  secondStrict.unsubscribe()
-  lenient.unsubscribe()
+  const first = readSettledWindow(ref, range)
+  await first.promise
+  const finds = feathers.service('items').counts.find
+  const second = ref.subscribe(() => {}, { range, staleTime: 0 })
+  await flushTasks()
+  t.is(feathers.service('items').counts.find, finds)
+  second()
+  first.unsubscribe()
 })
 
 it('useWindowQuery: each hook gets an independent first-window Suspense lifecycle', async t => {
@@ -2046,7 +2018,7 @@ test('window query: a page retired with its request in flight is fetched again w
   )
 })
 
-test('window query: second subscriber joining after failed cursor revalidation never exposes stale rows', async t => {
+test('window query: retrying after failed cursor revalidation never exposes stale rows', async t => {
   const rows = makeRows(8)
   const app = createCursorWindowApp(rows)
   t.teardown(() => app.figbird.dispose())
@@ -2072,7 +2044,7 @@ test('window query: second subscriber joining after failed cursor revalidation n
   await new Promise(resolve => setTimeout(resolve, 20))
   t.is(ref.getSnapshot(range).status, 'error')
 
-  // A second subscriber joins with staleTime: 0 while page 2 is held/failing: stale [99, 1, 3, 4]
+  // A second subscriber joins and retries while page 2 is held: stale [99, 1, 3, 4]
   // must NEVER appear as a successful snapshot.
   const releaseRetry = app.holdNextCursor('cursor:2')
   app.failAt(null, null)
@@ -2087,6 +2059,7 @@ test('window query: second subscriber joining after failed cursor revalidation n
     { range, staleTime: 0 },
   )
   t.teardown(unsubSecond)
+  ref.refetch()
   await new Promise(resolve => setTimeout(resolve, 20))
 
   const duringRetry = ref.getSnapshot(range)

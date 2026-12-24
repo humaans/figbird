@@ -129,24 +129,15 @@ test.serial(
         { start: 4, end: 8 },
       ]
 
-      // Every relational and window ref handed out, so teardown can evict leftover
-      // un-adopted reads the way cache pressure would.
-      const readRefs = new Set<{ evictAbandonedRead(): boolean }>()
-      const track = <R extends { evictAbandonedRead(): boolean }>(ref: R): R => {
-        readRefs.add(ref)
-        return ref
-      }
       const getRelational = () => env.figbird.q.jobs.get(1)
-      const relationalRef = () => track(env.figbird.query(getRelational()))
+      const relationalRef = () => env.figbird.query(getRelational())
       const getCustom = () => env.figbird.q.jobs.summary(1)
       const getWindowRef = () =>
-        track(
-          env.figbird.window(env.figbird.q.jobs.orderBy('rank', 'asc'), {
-            pageSize: 4,
-            preloadPages: 0,
-            maxPages: 3,
-          }),
-        )
+        env.figbird.window(env.figbird.q.jobs.orderBy('rank', 'asc'), {
+          pageSize: 4,
+          preloadPages: 0,
+          maxPages: 3,
+        })
       // The same Suspense cold-read surface for every ref kind, so the ErrorBoundary oracle is written once.
       const coldReadHandle = () => {
         if (kind === 'window') {
@@ -305,16 +296,9 @@ test.serial(
 
           const ctx = trace.join(' -> ')
           t.is(env.pending.length, 0, `pending lifecycle calls did not drain: ${ctx}`)
-          // After teardown nothing may stay owned, prepared, prefetched, or fetching. The one
-          // by-design leftover is an un-adopted Suspense read, kept for React's retry until cache
-          // pressure evicts it (see figbird-instance.test.ts).
-          for (const row of env.figbird.inspectRelational()) {
-            t.deepEqual(
-              [row.subscriberCount, row.prepareCount, row.prefetchCount],
-              [0, 0, 0],
-              `no relational ref may stay held after teardown: ${ctx}`,
-            )
-          }
+          // After teardown and the render lease, nothing may stay owned, prepared, prefetched,
+          // or fetching, and no relational query may stay open.
+          t.deepEqual(env.figbird.inspectRelational(), [], `no graph may stay open: ${ctx}`)
           for (const row of env.figbird.inspect()) {
             // No failed cold reads may remain trapped after their render lease expires.
             t.not(row.status, 'error', `no trapped error query after lease expiry: ${ctx}`)
@@ -326,11 +310,6 @@ test.serial(
                 `no custom query may stay held after teardown: ${ctx}`,
               )
             }
-          }
-          // Evict leftovers as cache pressure would. Only an un-adopted read is evictable, and
-          // evicting it must free the store queries it held: any remaining one is a leak.
-          for (const ref of readRefs) {
-            t.true(ref.evictAbandonedRead(), `${kind} leftover must be an evictable read: ${ctx}`)
           }
           await env.clock.advance(gcTime)
           t.deepEqual(

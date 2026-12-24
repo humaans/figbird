@@ -339,7 +339,7 @@ export class QueryStore<
     this.#reconciliation = new ReconcileScheduler(
       reconcileCooldown,
       {
-        prepare: (queryId, force) => this.#prepareReconcile(queryId, force),
+        prepare: queryId => this.#prepareReconcile(queryId),
         notify: queryId => this.#notify(new Set([queryId])),
         fetch: (queryId, causes) => {
           this.#emitReconcileStarted(queryId, causes)
@@ -491,11 +491,6 @@ export class QueryStore<
     return this.#state
   }
 
-  /** Returns the state for a specific service by name. */
-  getServiceState(serviceName: string): ServiceState<TMeta> | undefined {
-    return this.#state.get(serviceName)
-  }
-
   /** Apply an in-memory entity edit from an attached devtool without touching the server. */
   editCacheEntity(serviceName: string, itemId: ItemId, item: unknown): DevtoolsCacheEditResult {
     const service = this.#state.get(serviceName)
@@ -579,11 +574,6 @@ export class QueryStore<
 
   /** @internal Shared by every Suspense-readable query of this instance. */
   readonly boundaryFailures = new BoundaryFailures()
-
-  /** @internal Checkpoint for distinguishing this render's fetches from cached results. */
-  get fetchRevision(): number {
-    return this.#fetchRevision
-  }
 
   /** @internal Position of a query's last committed fetch among all fetches; 0 before the first. */
   getFetchedRevision(queryId: string): number {
@@ -813,9 +803,8 @@ export class QueryStore<
   }
 
   /**
-   * Ensure a materialized query satisfies a subscriber's freshness tolerance.
-   * `staleTime` is not part of query identity: a later, stricter subscriber must be
-   * able to revalidate an already-live query without rebuilding its subscription.
+   * Read a query a subscriber opens, if it needs it. Events keep a query something else
+   * holds current, so its age matters only when it starts being used again.
    */
   ensureFresh(queryId: string, options: QueryExecutionOptions = {}): void {
     const q = this.#getQuery(queryId)
@@ -827,9 +816,8 @@ export class QueryStore<
 
     const staleTime = options.staleTime ?? this.#staleTime
     const isFresh =
-      isWithinStaleTime(q.fetchedAt, staleTime, this.#clock.now()) ||
-      (options.fetchedAfter !== undefined &&
-        (this.#executions.get(queryId)?.fetchedRevision ?? 0) > options.fetchedAfter)
+      this.#listenerCount(queryId) > 0 ||
+      isWithinStaleTime(q.fetchedAt, staleTime, this.#clock.now())
     if (
       this.#reconciliation.isPending(queryId) ||
       (q.state.status === 'success' &&
@@ -1357,10 +1345,7 @@ export class QueryStore<
     // A queued explicit refresh satisfies the recheck even in a hidden tab.
     if (execution?.followup) this.#finishFetch(queryId, execution.inFlight)
     else {
-      this.#reconciliation.request(queryId, {
-        force: false,
-        ...this.#causeContext('fetch-rebase'),
-      })
+      this.#reconciliation.request(queryId, this.#causeContext('fetch-rebase'))
     }
     // An immediate reconciliation has already restored isFetching=true; hidden
     // or inactive queries expose the settled state and remain pending instead.
@@ -1710,9 +1695,9 @@ export class QueryStore<
    *   edge — isolated changes stay as fast as today); further events within
    *   `reconcileCooldown` coalesce into one guaranteed trailing refetch.
    */
-  #prepareReconcile(queryId: string, force: boolean): ReconcilePreparation {
+  #prepareReconcile(queryId: string): ReconcilePreparation {
     if (!this.#getQuery(queryId)) return { kind: 'missing' }
-    if (!force && this.#listenerCount(queryId) === 0) return { kind: 'inactive' }
+    if (this.#listenerCount(queryId) === 0) return { kind: 'inactive' }
 
     let preparation: ReconcilePreparation | undefined
     this.#transactOverService(queryId, (service, query) => {

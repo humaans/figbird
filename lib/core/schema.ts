@@ -754,11 +754,6 @@ export function foreignKeys(
   return keys
 }
 
-// Type guard to check if schema is defined
-export function hasSchema<S extends Schema>(schema: S | undefined): schema is S {
-  return schema !== undefined
-}
-
 // Default schema type when no schema is provided
 // Use a branded subtype of Schema so we can detect "untyped schema" in conditional types
 declare const $anySchemaBrand: unique symbol

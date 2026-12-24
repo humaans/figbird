@@ -393,11 +393,13 @@ test('a prepared list warms its own readers and gets, while a plain find has its
   t.is(people.counts.find, 2)
 })
 
-test('snapshots ignore events but a new reader can revalidate stale data', async t => {
+test('snapshots ignore events until they are opened again after going stale', async t => {
   const clock = new TestClock()
   const { figbird, people } = createApp(clock)
   t.teardown(() => figbird.dispose())
-  const frozen = await load(t, figbird.query(q.people.where({ id: 1 }).snapshot()))
+  const frozen = figbird.query(q.people.where({ id: 1 }).snapshot())
+  const release = frozen.subscribe(() => {})
+  await clock.advance(0)
   const before = frozen.getSnapshot().data
   const changed = { ...ada, name: 'Ada L.' }
   people.data[1] = changed
@@ -405,9 +407,13 @@ test('snapshots ignore events but a new reader can revalidate stale data', async
   await clock.advance(301_000)
   t.is(frozen.getSnapshot().data, before)
   t.is(people.counts.find, 1)
-  t.teardown(frozen.subscribe(() => {}, { staleTime: Infinity }))
+  const second = frozen.subscribe(() => {}, { staleTime: 0 })
   await clock.advance(0)
-  t.is(people.counts.find, 1)
+  t.is(people.counts.find, 1, 'a second reader shares the snapshot on screen')
+
+  release()
+  second()
+  await clock.advance(0)
   t.teardown(frozen.subscribe(() => {}))
   await clock.advance(0)
   t.is(people.counts.find, 2)

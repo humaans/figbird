@@ -58,8 +58,6 @@ export interface QueryGraphRef {
 
 export interface QueryExecutionOptions {
   staleTime?: number | undefined
-  /** @internal A result committed after this fetch revision is fresh whatever its staleTime. */
-  fetchedAfter?: number | undefined
   graph?: QueryGraphRef | undefined
   /**
    * @internal Whether this listener still keeps a `retry: Infinity` chain going. A finite
@@ -517,21 +515,6 @@ export type MutationDescriptor =
   | UpdateMutationDescriptor
   | PatchMutationDescriptor
   | RemoveMutationDescriptor
-
-/**
- * Helper type to infer data type from schema and mutation descriptor
- */
-export type InferMutationData<S extends Schema, D extends MutationDescriptor> = S extends AnySchema
-  ? UntypedData
-  : D extends { serviceName: infer P extends string; data: readonly unknown[] }
-    ? P extends ServicePaths<S>
-      ? ServiceDefinitionByPath<S, P>['item'][]
-      : UntypedData
-    : D extends { serviceName: infer P extends string }
-      ? P extends ServicePaths<S>
-        ? ServiceDefinitionByPath<S, P>['item']
-        : UntypedData
-      : UntypedData
 
 /**
  * A helper to split the properties into a query descriptor `desc` (including 'params')

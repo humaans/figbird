@@ -1,7 +1,6 @@
 import { CustomQuery } from './customQuery.js'
 import { CustomQueryRef } from './customQueryRef.js'
 import { QueryRetention } from './queryRetention.js'
-import { RENDER_READ_LEASE_MS } from './renderReadLease.js'
 import { RefRegistry } from './refRegistry.js'
 import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import { explainQuery } from './relationPlan.js'
@@ -316,15 +315,11 @@ export class Figbird<
       key => {
         const ref = this.#customQueryCache.get(key)
         if (!ref) return undefined
-        // A result rendered by a boundary that has not committed yet has no subscriber.
-        // Keep it, and look again once its render lease has had time to end.
-        if (ref.renderReadRetained) return RENDER_READ_LEASE_MS
         // A held or fetching reference retains itself again when it next goes idle.
-        if (!ref.canExpire()) return undefined
+        if (!ref.canExpire()) return
         ref.dispose()
         this.#customQueryCache.deleteIfCurrent(key, ref)
         this.#notifyCustomState()
-        return undefined
       },
       clock,
     )
@@ -515,7 +510,7 @@ export class Figbird<
     const hash = builder.hash()
     const ref = this.#relationalQueryCache.getOrCreate(
       hash,
-      ({ onEvict, onIdle, onLeaseExpired }) =>
+      onEvict =>
         new RelationalQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>(
           // Figbird structurally satisfies the engine's narrow RelationalQueryHost contract.
           this,
@@ -524,8 +519,6 @@ export class Figbird<
           onEvict,
           {
             defaultStaleTime: this.#staleTime,
-            onIdle,
-            onLeaseExpired,
           },
         ),
     ) as RelationalQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>
@@ -535,7 +528,7 @@ export class Figbird<
 
   #customQuery(builder: CustomQuery<S, unknown>): CustomQueryRef<unknown> {
     const key = builder.hash()
-    return this.#customQueryCache.getOrCreate(key, ({ onIdle: trimRegistry, onLeaseExpired }) => {
+    return this.#customQueryCache.getOrCreate(key, () => {
       const serviceName = resolveServicePath(this.schema, builder.serviceName)
       const ref: CustomQueryRef<unknown> = new CustomQueryRef(
         key,
@@ -560,8 +553,6 @@ export class Figbird<
           onIdle: () => {
             if (this.#customQueryCache.isCurrent(key, ref)) this.#customRetention.retain(key)
           },
-          onSettled: trimRegistry,
-          onLeaseExpired,
           onAbandoned: () => {
             if (!this.#customQueryCache.deleteIfCurrent(key, ref)) return
             this.#customRetention.cancel(key)
@@ -617,7 +608,7 @@ export class Figbird<
     const hash = hashObject({ ast, window: config })
     const ref = this.#windowQueryCache.getOrCreate(
       hash,
-      ({ onEvict, onIdle, onLeaseExpired }) =>
+      onEvict =>
         new WindowQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>(
           this,
           ast,
@@ -626,8 +617,6 @@ export class Figbird<
           {
             defaultStaleTime: this.#staleTime,
             onEvict,
-            onIdle,
-            onLeaseExpired,
           },
         ),
     ) as WindowQueryRef<T, S, AdapterParams<A>, AdapterFindMeta<A>, AdapterQuery<A>>
@@ -645,10 +634,8 @@ export class Figbird<
    * Designed for router preparation, hover prefetch, and parents that can see child needs
    * earlier than the child itself. The component still reads via `useQuery(request)` —
    * preparation is an earlier read, not a different read. Keep the handle active through
-   * the destination's first subscriber commit. That subscriber wave adopts the prepared
-   * result without revalidation; retaining the handle longer only keeps the query pinned.
-   * An active prefetch can be adopted by one preparation, even with a zero instance
-   * staleTime. An explicit preparation staleTime overrides this handover.
+   * the destination's first subscriber commit, so that it shares the prepared result.
+   * Preparing a query that is already in use shares its result too.
    *
    * @example
    * ```ts

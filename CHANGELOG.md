@@ -3,6 +3,7 @@
 ## 0.28.0
 
 - **Breaking** — A query now changes only through its own reads, realtime events, your writes, and the checks after a reconnect or a hidden tab. Another query's read no longer updates, removes or refreshes its rows. If a service changes data without sending an event, call `figbird.refetch(service)`.
+- **Breaking** — `staleTime` now applies when a component opens a query nothing else is using. A query already on screen, prepared or prefetched is shared without another request, even with `staleTime: 0`. Call `refetch()` to read it again.
 - **Breaking** — `figbird.refetch(service)` and a reconnect now read every live `.get(id)`, even when a list shows the same row. Turn on `batchGets` to send them as one request.
 - **Breaking** — Custom adapters no longer need `findByIds`. Remove it.
 - **Breaking** — Edits queued behind a successful remove are always cancelled, even if the ID was created again meanwhile.
