@@ -90,6 +90,7 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
   start: number
   ref: RelationalQueryRef<T[], S, TParams, TMeta, TQuery>
   unsubscribe: () => void
+  staleTime: number
   lastUsed: number
   /** Set when the page loaded but broke the pagination protocol or failed revalidation. */
   failure: Error | undefined
@@ -156,6 +157,7 @@ export class WindowQueryRef<
   #removalUnsub: (() => void) | undefined
   #syncScheduled = false
   #notifyScheduled = false
+  #hasUnclaimedColdRead = false
   #cleanupFromOwnerUnmount = false
   #clock = 0
   #version = 0
@@ -238,20 +240,30 @@ export class WindowQueryRef<
     const range = normalizeRange(options.range)
     const staleTime = this.#resolveStaleTime(options.staleTime)
     const wasUnowned = this.#lifetime.owners.size === 0
+    const hadPagesBefore = this.#pages.size > 0
+    const hadUnclaimedColdRead = this.#hasUnclaimedColdRead
+    this.#hasUnclaimedColdRead = false
     this.#cleanupFromOwnerUnmount = false
     this.#lifetime.acquire(listener, {
       listener,
       range,
       staleTime,
     })
+    const claim = this.#lifetime.claimRenderRead(staleTime)
     const key = rangeKey(range)
     const coldRead = this.#lifetime.reads.get(key)
     if (coldRead?.status === 'settled') {
       this.#releaseColdRead(key)
     }
-    const openedOnError = wasUnowned && this.getSnapshot(range).status === 'error'
-    this.#syncPages()
-    if (openedOnError) this.#retryFailedPages()
+    const adoptingColdError = wasUnowned && this.getSnapshot(range).status === 'error'
+    this.#syncPages({
+      // Only re-check freshness when an unowned cold read expired past COLD_START_ADOPTION_MS;
+      // synchronous owner handoffs (range scroll or StrictMode resubscribe) keep retained pages.
+      forceFreshnessCheck:
+        (wasUnowned && hadPagesBefore && hadUnclaimedColdRead && claim === null) ||
+        adoptingColdError,
+      fetchedAfter: claim?.kind === 'check' ? claim.fetchedAfter : undefined,
+    })
 
     return () => {
       this.#lifetime.release(listener)
@@ -432,19 +444,38 @@ export class WindowQueryRef<
     this.#lifetime.clearFailedReadRetry(key)
     this.#lifetime.clearUnthrownFailure(key)
     return this.#lifetime.read(key, { range, staleTime }, () => {
+      if (this.#pages.size === 0) {
+        const unowned = !this.#lifetime.owned
+        if (unowned) this.#hasUnclaimedColdRead = true
+        this.#lifetime.startRenderRead(unowned, staleTime, this.#host.queryStore.fetchRevision)
+      }
       this.#syncPages()
       this.#settleColdReads()
     })
   }
 
-  /** The strictest tolerance among the readers opening pages. */
-  #staleTime(): number {
-    const readers = [...this.#lifetime.owners.values()]
-    const pending = [...this.#lifetime.reads.values()].flatMap(read =>
-      read.status === 'pending' ? [read.value] : [],
-    )
-    const times = [...readers, ...pending].map(reader => reader.staleTime)
-    return times.length > 0 ? Math.min(...times) : this.#defaultStaleTime
+  #effectiveStaleTime(): number {
+    let staleTime = Infinity
+    let hasReader = false
+    for (const owner of this.#lifetime.owners.values()) {
+      staleTime = Math.min(staleTime, owner.staleTime)
+      hasReader = true
+    }
+    for (const read of this.#lifetime.reads.values()) {
+      if (read.status === 'pending') {
+        staleTime = Math.min(staleTime, read.value.staleTime)
+        hasReader = true
+      }
+    }
+    // Once owners or pending reads exist, abandoned settled cold reads must not
+    // clamp page freshness below the active readers' staleTime.
+    if (!hasReader) {
+      for (const read of this.#lifetime.reads.values()) {
+        staleTime = Math.min(staleTime, read.value.staleTime)
+        hasReader = true
+      }
+    }
+    return hasReader ? staleTime : this.#defaultStaleTime
   }
 
   #desiredStarts(): Set<number> {
@@ -470,7 +501,9 @@ export class WindowQueryRef<
     return starts
   }
 
-  #syncPages(): void {
+  #syncPages(
+    options: { forceFreshnessCheck?: boolean; fetchedAfter?: number | undefined } = {},
+  ): void {
     const ensuredThisSync = new Set<number>()
     let desired = this.#desiredStarts()
     while (true) {
@@ -493,6 +526,7 @@ export class WindowQueryRef<
     }
     const rebuilt = this.#retired !== null && !this.#anyPageFetching()
     if (rebuilt) this.#retired = null
+    this.#syncPageFreshness(options.forceFreshnessCheck, options.fetchedAfter)
     const evicted = this.#evictPages(this.#pager.protectedStarts(desired, this.#pagerView))
     if (evicted || rebuilt) {
       this.#rebuildData()
@@ -522,18 +556,20 @@ export class WindowQueryRef<
       },
     )
     ref.setDisplayName(this.#name ? `${this.#name} [${start}]` : undefined)
+    const staleTime = this.#effectiveStaleTime()
     const slot = new PageChainSlot()
     const page: WindowPage<T, S, TParams, TMeta, TQuery> = {
       start,
       ref,
       unsubscribe: () => {},
+      staleTime,
       lastUsed: ++this.#clock,
       failure: undefined,
       slot,
     }
     this.#pages.set(start, page)
     page.unsubscribe = ref.subscribe(() => this.#pageChanged(start, page), {
-      staleTime: this.#staleTime(),
+      staleTime,
       holdsRetry: () => this.#lifetime.inUse,
     })
     if (!this.#removalUnsub && !this.#ast.snapshot) {
@@ -696,7 +732,9 @@ export class WindowQueryRef<
       settled = true
     }
     if (settled) {
-      this.#lifetime.holdForRender()
+      if (!this.#lifetime.owned) {
+        this.#lifetime.settledRenderRead(this.#hasOnlyFailedColdReads())
+      }
       // Settled render-phase reads stay warm independently of maxPages so
       // concurrent Suspense retries cannot evict one another. The separate cap
       // bounds abandoned renders until React commits and subscribes a reader.
@@ -704,23 +742,39 @@ export class WindowQueryRef<
     }
   }
 
-  #retryFailedPages(): void {
+  #syncPageFreshness(force = false, fetchedAfter?: number): void {
+    // Do not downgrade page staleTime when the last owner just left before cleanup,
+    // even if a leftover settled cold read is still in #lifetime.reads.
+    if (!this.#lifetime.owned && !this.#lifetime.hasPendingReads) return
+    const staleTime = this.#effectiveStaleTime()
     let clearedFailure = false
-    let refetched = false
+    let refetchedError = false
     for (const page of this.#pages.values()) {
-      if (!page.failure && page.ref.getSnapshot().status !== 'error') continue
-      if (page.failure) {
-        page.failure = undefined
-        page.slot.markRevalidating(page.ref.rootFetchedRevision())
-        clearedFailure = true
+      if (!force && page.staleTime === staleTime) continue
+      const pageState = page.ref.getSnapshot()
+      if (force && (page.failure || pageState.status === 'error')) {
+        if (page.failure) {
+          page.failure = undefined
+          page.slot.markRevalidating(page.ref.rootFetchedRevision())
+          clearedFailure = true
+        }
+        page.ref.refetch()
+        refetchedError = true
       }
-      page.ref.refetch()
-      refetched = true
+      const unsubscribe = page.ref.subscribe(() => this.#pageChanged(page.start, page), {
+        staleTime,
+        ...(fetchedAfter === undefined ? {} : { fetchedAfter }),
+        holdsRetry: () => this.#lifetime.inUse,
+      })
+      page.unsubscribe()
+      page.unsubscribe = unsubscribe
+      page.staleTime = staleTime
     }
-    if (!refetched) return
-    if (clearedFailure) this.#rebuildData()
-    this.#version += 1
-    this.#snapshotCache.clear()
+    if (clearedFailure || refetchedError) {
+      if (clearedFailure) this.#rebuildData()
+      this.#version += 1
+      this.#snapshotCache.clear()
+    }
   }
 
   #pagerPage(start: number): PagerPage | undefined {
@@ -751,6 +805,14 @@ export class WindowQueryRef<
       if (page.slot.isPending || page.ref.getSnapshot().isFetching) return true
     }
     return false
+  }
+
+  #hasOnlyFailedColdReads(): boolean {
+    if (this.#lifetime.reads.size === 0 || this.#lifetime.hasPendingReads) return false
+    for (const read of this.#lifetime.reads.values()) {
+      if (this.getSnapshot(read.value.range).status !== 'error') return false
+    }
+    return true
   }
 
   #pruneRecoveredFailedReadRetries(): void {
@@ -813,7 +875,8 @@ export class WindowQueryRef<
         const unmounted = this.#cleanupFromOwnerUnmount
         this.#cleanupFromOwnerUnmount = false
         if (this.#lifetime.hasPendingReads) {
-          this.#lifetime.holdForRender()
+          this.#hasUnclaimedColdRead = true
+          this.#lifetime.handoffToAwaitingRender()
           return false
         }
         // When the last owner unmounts, orphaned settled cold reads must not pin
@@ -847,6 +910,7 @@ export class WindowQueryRef<
     this.#total = undefined
     this.#totalSentAt = 0
     this.#snapshotCache.clear()
+    this.#hasUnclaimedColdRead = false
     this.#cleanupFromOwnerUnmount = false
     this.#lifetime.reset()
     this.#onEvict?.()

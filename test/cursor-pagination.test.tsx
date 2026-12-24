@@ -1296,11 +1296,8 @@ test('cursor paginate: a failed loadMore revalidation of a shared page cleans up
   await settle()
   plain.loadMore()
   await settle()
-  // Nothing holds the second page now, so opening it reads it again.
-  unsubPlain()
-  await settle()
 
-  // loadMore() shows the cached page's rows (syncing owner 20), then its revalidation fails.
+  // loadMore() shows the shared page's rows (syncing owner 20), then its revalidation fails.
   failCursor2 = true
   ref.loadMore()
   await settle()
@@ -1321,6 +1318,7 @@ test('cursor paginate: a failed loadMore revalidation of a shared page cleans up
   )
 
   // A refetched list loads the page again, without the earlier error.
+  unsubPlain()
   failCursor2 = false
   ref.refetch()
   await settle()

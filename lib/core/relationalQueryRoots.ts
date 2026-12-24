@@ -25,8 +25,8 @@ export type RootMetadata = Omit<QueryPage, 'rows'>
 export interface RootSource {
   snapshot(): RootSnapshot
   metadata(): RootMetadata
-  /** Run the reads that failed or are owed. Events keep the rest current. */
-  ensureFresh(graph?: QueryGraphRef): void
+  setStaleTime(staleTime: number): void
+  ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void
   refetch(graph?: QueryGraphRef): void
   /** Refetch the loaded rows through the store's reconcile gate (cooldown, hidden tab). */
   reconcile(): void
@@ -150,9 +150,11 @@ export class SingleQueryRoot<TMeta extends Record<string, unknown>> implements R
     }
   }
 
-  ensureFresh(graph?: QueryGraphRef): void {
-    this.#queryRef.ensureFresh({ graph })
+  ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void {
+    this.#queryRef.ensureFresh({ staleTime, graph, fetchedAfter })
   }
+
+  setStaleTime(_staleTime: number): void {}
 
   refetch(graph?: QueryGraphRef): void {
     this.#queryRef.refetch({ graph })
@@ -514,9 +516,16 @@ export class PagedQueryRoot<
     }
   }
 
-  ensureFresh(graph?: QueryGraphRef): void {
-    const pages = this.#sequential ? this.#pages.slice(0, 1) : this.#pages
-    for (const page of pages) page.ref.ensureFresh({ graph })
+  ensureFresh(staleTime?: number, graph?: QueryGraphRef, fetchedAfter?: number): void {
+    if (this.#sequential) {
+      this.#pages[0]?.ref.ensureFresh({ staleTime, graph, fetchedAfter })
+      return
+    }
+    for (const page of this.#pages) page.ref.ensureFresh({ staleTime, graph, fetchedAfter })
+  }
+
+  setStaleTime(staleTime: number): void {
+    this.#staleTime = staleTime
   }
 
   pagination(): RelationalPaginationState {

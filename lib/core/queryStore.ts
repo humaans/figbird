@@ -575,6 +575,11 @@ export class QueryStore<
   /** @internal Shared by every Suspense-readable query of this instance. */
   readonly boundaryFailures = new BoundaryFailures()
 
+  /** @internal Checkpoint for distinguishing this render's fetches from cached results. */
+  get fetchRevision(): number {
+    return this.#fetchRevision
+  }
+
   /** @internal Position of a query's last committed fetch among all fetches; 0 before the first. */
   getFetchedRevision(queryId: string): number {
     return this.#executions.get(queryId)?.fetchedRevision ?? 0
@@ -803,8 +808,9 @@ export class QueryStore<
   }
 
   /**
-   * Read a query a subscriber opens, if it needs it. Events keep a query something else
-   * holds current, so its age matters only when it starts being used again.
+   * Ensure a materialized query satisfies a subscriber's freshness tolerance.
+   * `staleTime` is not part of query identity: a later, stricter subscriber must be
+   * able to revalidate an already-live query without rebuilding its subscription.
    */
   ensureFresh(queryId: string, options: QueryExecutionOptions = {}): void {
     const q = this.#getQuery(queryId)
@@ -816,8 +822,9 @@ export class QueryStore<
 
     const staleTime = options.staleTime ?? this.#staleTime
     const isFresh =
-      this.#listenerCount(queryId) > 0 ||
-      isWithinStaleTime(q.fetchedAt, staleTime, this.#clock.now())
+      isWithinStaleTime(q.fetchedAt, staleTime, this.#clock.now()) ||
+      (options.fetchedAfter !== undefined &&
+        (this.#executions.get(queryId)?.fetchedRevision ?? 0) > options.fetchedAfter)
     if (
       this.#reconciliation.isPending(queryId) ||
       (q.state.status === 'success' &&
@@ -1901,11 +1908,11 @@ export class QueryStore<
     if (service) {
       const spared: EntityKey[] = []
       const replica = replicaOf(service)
-      for (const [key, base] of replica.bases) {
+      for (const key of replica.bases.keys()) {
         if (this.#isUnreferenced(service, serviceName, key)) {
-          // A confirmed create can return a version before any list holds its ID.
-          // Keep that evidence in the bounded pool while reads can verify it.
-          if (service.queries.size > 0 && base.ordering !== undefined) spared.push(key)
+          // A late notification can still name the row. While something reads the
+          // service, keep the newest version we know in the bounded pool.
+          if (service.queries.size > 0) spared.push(key)
           else replica.forget(key)
         }
       }

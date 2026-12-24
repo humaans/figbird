@@ -1,6 +1,6 @@
 import { TestClock } from './clock'
 import { suspensePromiseAll } from '../lib/core/relationalQuery'
-import { RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease'
+import { COLD_START_ADOPTION_MS, RENDER_READ_LEASE_MS } from '../lib/core/renderReadLease'
 import { Component, Suspense, type ReactNode } from 'react'
 import {
   createHooks,
@@ -229,10 +229,14 @@ it('entity queries: lease expiry during a long boundary refetches expired reads 
   }
 })
 
-it("entity queries: a render's read is held for it, and is cached data once the hold ends", async t => {
+it("entity queries: a read is adopted as the render's own only shortly after it settles", async t => {
   const cases = [
+    // A boundary held briefly by a sibling: the read is still this render's own.
     { elapsed: 10_000, staleTime: 0, calls: 1 },
-    { elapsed: RENDER_READ_LEASE_MS - 1000, staleTime: 0, calls: 1 },
+    // Later, it is cached data like any other and the reader's staleTime decides.
+    { elapsed: COLD_START_ADOPTION_MS + 1000, staleTime: 0, calls: 2 },
+    { elapsed: 290_000, staleTime: 60_000, calls: 2 },
+    { elapsed: 290_000, staleTime: 300_000, calls: 1 },
     { elapsed: RENDER_READ_LEASE_MS + 1000, staleTime: 1000, calls: 2 },
   ]
   for (const { elapsed, staleTime, calls: expected } of cases) {

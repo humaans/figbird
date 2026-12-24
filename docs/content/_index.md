@@ -642,7 +642,7 @@ prepared.release()
 ```
 
 - Routers can hold the handle without awaiting `prepared.promise` — failed preparations won't trigger unhandled promise rejections, while awaiting `prepared.promise` still rejects normally.
-- If the query is already in use (prefetched, prepared or on screen), `prepare()` shares it without refetching. A router can prepare the same route on every navigation.
+- If an active `prefetch()` already warmed the query, `prepare()` adopts it without refetching.
 
 ### `prefetch` (hover / speculative)
 
@@ -706,13 +706,13 @@ figbird.explain(q.issues.where({ title: { $regex: term } }).limit(30).related('c
 ### Common query & cache controls
 
 - **`.server()`** — force server-authoritative refetching on realtime events (for computed fields, permissions, or server-only params). Works on both finds and `.get(id)`.
-- **`.snapshot()`** — ignore live events for the query and its relations. Opening it again after `staleTime` revalidates it, and `refetch()` can refresh it. Use `staleTime: Infinity` to skip age-based refreshes. Readers of the same snapshot share any refresh. For a historical view, request a specific revision from your backend.
+- **`.snapshot()`** — ignore live events for the query and its relations. A new reader can still revalidate stale data and `refetch()` can refresh it. Use `staleTime: Infinity` for readers that should skip age-based refreshes. Readers of the same snapshot share any refresh. For a historical view, request a specific revision from your backend.
 - **`.all()`** — drain every page instead of stopping at the server's default page cap.
   - The list is complete for its filter, so realtime events keep it current locally (rows joining, leaving and re-sorting) with no refetch, as long as the client can evaluate the filter and sort.
   - A narrower filter or a page is a separate list and fetches its own membership.
   - A plain `.get(id)` can start from a cached full row and revalidate per `staleTime`.
   - An idle `.all()` expires with `gcTime` like any other query; to keep it loaded, hold `figbird.prepare(figbird.q.locations.all())` and release it when you no longer need it.
-- **`staleTime`** — how old a cached result may be when a component opens a query nothing else is using, before it revalidates in the background (default: **5 minutes**). A query already on screen, prepared or prefetched is kept current by events, so further components share it without a request. Set globally on `new Figbird({ staleTime })` or per hook (`useQuery(q.roles, { staleTime: Infinity })`, or `0` to revalidate every time a query opens).
+- **`staleTime`** — how long successful data stays fresh before a new mount revalidates in the background (default: **5 minutes**). Set globally on `new Figbird({ staleTime })` or per hook (`useQuery(q.roles, { staleTime: Infinity })`, or `0` to revalidate every mount).
 - **`retry` & `retryDelay`** — failed network/timeout/`408`/`429`/`5xx` fetches retry 3 times with exponential backoff (1s, 2s, 4s, max 30s). Other `4xx` errors fail immediately. Pass `retry: false` to disable, or `retry: Infinity` to keep retrying while the query is mounted, prepared or prefetched. A suspended render that hasn't committed gets up to its 5-minute render lease, then its boundary sees the error.
 - **`gcTime` & `dispose()`** — idle queries stay cached for **30 minutes** by default (`gcTime`). Call `figbird.dispose()` when tearing down an instance (SSR requests, logout, tests) to clean up subscriptions and timers.
 - **`figbird.refetch(service?)`** — refresh after out-of-band server changes without realtime events. Refreshing one service also rechecks live queries whose dotted filters depend on that service.

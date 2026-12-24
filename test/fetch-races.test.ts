@@ -1558,3 +1558,49 @@ test('a confirmed patch refreshes server queries before the next queued patch se
   t.is(server.getSnapshot().data?.[0]?.content, 'second')
   t.deepEqual(sources, ['mutation', 'mutation'])
 })
+
+test('a late created event cannot bring back the row as it was before your own edit', async t => {
+  const clock = new TestClock()
+  const old: Note = { id: 2, content: 'old', rank: 1, updatedAt: 1 }
+  const { figbird, notes } = createApp({ 2: old }, { clock })
+  const ref = figbird.query(figbird.q.notes.where({ content: 'old' }).all())
+  const unsubscribe = ref.subscribe(() => {})
+  await flushTasks()
+  // No list holds row 3 yet, and the edit keeps it out of this one.
+  notes.patch = async () => ({ ...old, id: 3, content: 'edited', updatedAt: 9 })
+  await figbird.m.notes.patch(3, { content: 'edited' })
+  notes.emit('created', { ...old, id: 3 })
+  await flushTasks()
+  t.deepEqual(
+    ref.getSnapshot()!.data?.map(({ id }) => id),
+    [2],
+  )
+  unsubscribe()
+  figbird.dispose()
+})
+
+test('a saved edit stays on screen when another read knew a newer row before the reply', async t => {
+  const clock = new TestClock()
+  const { figbird, notes } = createApp(
+    { 1: { id: 1, content: 'old', rank: 1, updatedAt: 1 } },
+    { clock },
+  )
+  const detail = figbird.query(figbird.q.notes.get(1))
+  const unsubscribe = detail.subscribe(() => {})
+  await flushTasks()
+  const reply = deferred<Note>()
+  notes.patch = () => reply.promise
+  const edit = figbird.m.notes.patch(1, { content: 'mine' })
+  notes.find = async () => ({
+    data: [{ id: 1, content: 'theirs', rank: 1, updatedAt: 5 }],
+    total: 1,
+    limit: 100,
+    skip: 0,
+  })
+  await figbird.query(figbird.q.notes).suspensePromise()
+  reply.resolve({ id: 1, content: 'mine', rank: 1, updatedAt: 3 })
+  await edit
+  t.is(detail.getSnapshot()!.data?.content, 'theirs')
+  unsubscribe()
+  figbird.dispose()
+})

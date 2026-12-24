@@ -69,6 +69,7 @@ export interface RelationalQueryHost<TParams, TMeta extends Record<string, unkno
     subscribeToPageRemovals(serviceName: string, fn: PageRemovalListener): () => void
     isObservabilityActive(): boolean
     getFetchedRevision(queryId: string): number
+    readonly fetchRevision: number
     readonly localOperators: ReadonlySet<string>
     readonly boundaryFailures: BoundaryFailures
     /** The instance's value comparator, shared with every store-side sort. */
@@ -364,24 +365,29 @@ export class RelationalQueryRef<
       staleTime?: number | undefined
       /** @internal Identifies non-UI pins in devtools. */
       source?: 'subscriber' | 'prepare' | 'prefetch'
+      /** @internal Fetch revision checkpoint from a composite render-read claim. */
+      fetchedAfter?: number | undefined
       /** @internal Whether this owner is still in use; see `QueryExecutionOptions.holdsRetry`. */
       holdsRetry?: (() => boolean) | undefined
     },
   ): () => void {
-    const shared = this.#lifetime.owned
-    const { staleTime } = this.#lifetime.retain(fn, options)
-    if (this.#root) {
-      // Every reader of a failed query sees the failure, and any of them can retry it.
-      if (!shared || this.getSnapshot().status !== 'error') this.#ensureFresh()
-    } else {
-      this.#staleTime = staleTime
+    const freshness = this.#lifetime.retain(fn, options)
+    this.#staleTime = this.#lifetime.staleTime()
+    if (!this.#root) {
       this.#setupRoot()
+    } else {
+      this.#root.setStaleTime(this.#staleTime)
+      if (freshness.kind === 'check') {
+        this.#ensureFresh(freshness.staleTime, options?.fetchedAfter ?? freshness.fetchedAfter)
+      }
     }
 
     // Don't call fn synchronously - useSyncExternalStore will call getSnapshot() instead
 
     return () => {
       this.#lifetime.release(fn)
+      this.#staleTime = this.#lifetime.staleTime()
+      this.#root?.setStaleTime(this.#staleTime)
 
       // Clean up if no more listeners — but not synchronously. React StrictMode
       // unsubscribes and immediately resubscribes every mount; tearing down on the
@@ -421,12 +427,11 @@ export class RelationalQueryRef<
     }
   }
 
-  /** Another reader arrived. Events keep the graph current, so only failed or owed reads run. */
-  #ensureFresh(): void {
+  #ensureFresh(staleTime: number, fetchedAfter?: number): void {
     if (!this.#graphRunId) this.#beginGraphRun()
-    this.#root?.ensureFresh(this.#graph('(root)'))
+    this.#root?.ensureFresh(staleTime, this.#graph('(root)'), fetchedAfter)
     for (const { queryRef, path, role } of this.#relations.leaves()) {
-      queryRef.ensureFresh({ graph: this.#graph(path, role) })
+      queryRef.ensureFresh({ staleTime, graph: this.#graph(path, role), fetchedAfter })
     }
     this.#scheduleGraphRunCompletion(this.getSnapshot())
   }
@@ -438,7 +443,7 @@ export class RelationalQueryRef<
         if (!this.#lifetime.awaited) return true
         // A render is suspended on this read. Tearing the graph down would leave its
         // promise unsettled, so the read stays and is handed over to that render.
-        this.#lifetime.holdForRender()
+        this.#lifetime.handoffToAwaitingRender()
         return false
       },
       () => this.#cleanup(),
@@ -644,6 +649,7 @@ export class RelationalQueryRef<
   }
 
   #setupRoot(): void {
+    this.#lifetime.graphStarted(this.#staleTime, this.#host.queryStore.fetchRevision)
     this.#beginGraphRun()
     this.#subscribeToRelationalFilterInvalidations()
 
@@ -944,6 +950,7 @@ export class RelationalQueryRef<
     this.#lastRelationAssembly = null
     this.#lastGatherWasPartial = false
     this.#assembleRelations = null
+    this.#staleTime = 0
     this.#lifetime.reset()
     this.#onEvict?.()
   }

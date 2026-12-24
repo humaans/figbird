@@ -44,8 +44,6 @@ export class CustomQueryRef<T> {
   #pending = false
   #disposed = false
   #adopted = false
-  /** Something has held the result since it was last read. Its age matters only without that. */
-  #inUse = false
   #refetchRequested = false
   #invalidated = false
   #retryTimer: ClockTimer | null = null
@@ -87,11 +85,10 @@ export class CustomQueryRef<T> {
   setDisplayName(name: string | undefined): void {
     this.#name ??= name
   }
-  /** @internal Queries suspended together release their failures together. */
+  /** @internal */
   get coldReadGroup(): ColdReadGroup {
     return this.#lifetime.coldReadGroup
   }
-
   /** @internal */
   setColdReadGroup(group: ColdReadGroup): void {
     this.#lifetime.setColdReadGroup(group)
@@ -107,17 +104,16 @@ export class CustomQueryRef<T> {
     this.#assertActive()
     this.#host.onActive()
     this.#adopted = true
-    const shared = this.#lifetime.owned
-    const { staleTime } = this.#lifetime.retain(fn, options)
+    const freshness = this.#lifetime.retain(fn, options)
     if (
       this.#state.status === 'idle' ||
       this.#invalidated ||
-      (this.#state.error !== null && !(shared && this.#state.status === 'error')) ||
-      (!this.#inUse && !isWithinStaleTime(this.#fetchedAt, staleTime, this.#host.clock.now()))
+      (this.#state.status === 'success' && this.#state.error !== null && !this.#pending) ||
+      (freshness.kind === 'check' &&
+        !isWithinStaleTime(this.#fetchedAt, freshness.staleTime, this.#host.clock.now()))
     ) {
       this.#start('subscription')
     }
-    this.#inUse = true
     this.#host.onChange()
     return () => {
       // A handle can outlive its reference, for example a failed preparation that a
@@ -128,13 +124,12 @@ export class CustomQueryRef<T> {
         () => {
           if (this.#pending) {
             // A render is suspended on this read; hand it over so settling keeps the lease.
-            if (this.#lifetime.awaited) this.#lifetime.holdForRender()
+            this.#lifetime.handoffToAwaitingRender()
             return false
           }
           return true
         },
         () => {
-          this.#inUse = false
           // Don't idle-retain a failed read: there is no cached value to reuse, and a
           // later Suspense mount would throw the stale error without fetching.
           if (this.#state.status === 'error') this.#host.onAbandoned()
@@ -210,7 +205,6 @@ export class CustomQueryRef<T> {
   #leaseExpired(): void {
     // A read still in flight is held again for its render when it settles.
     if (!this.#lifetime.canAbandon() || this.#pending) return
-    this.#inUse = false
     if (this.#adopted && this.#state.status !== 'error') this.#host.onIdle()
     else this.#host.onAbandoned()
   }
@@ -286,7 +280,7 @@ export class CustomQueryRef<T> {
     }
     this.#pending = true
     this.#invalidated = false
-    this.#inUse = true
+    this.#lifetime.graphStarted()
     this.#state =
       this.#state.status === 'success'
         ? { ...this.#state, error: null, isFetching: true }

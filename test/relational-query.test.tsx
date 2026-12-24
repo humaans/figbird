@@ -4457,58 +4457,132 @@ test('staleTime: public entry points reject invalid durations', t => {
   t.throws(() => figbird.prefetch(builder, { staleTime: Number.MAX_SAFE_INTEGER }))
 })
 
-test('a query something holds is read once, whatever staleTime its next readers ask for', async t => {
-  const { adapter, feathers } = createApp()
-  const figbird = new Figbird({ schema, adapter, staleTime: 0 })
-  t.teardown(() => figbird.dispose())
+test('prefetched result adoption covers one preparation and subscriber wave', async t => {
+  for (const completePrefetch of [false, true]) {
+    const { adapter, feathers } = createApp()
+    const figbird = new Figbird({ schema, adapter, staleTime: 0 })
+    const { q } = createHooks(schema)
+    const issueDetail = defineQuery('preparedIssueStaleTime', ({ id }: { id: number }) =>
+      q.issues.get(id).related('creator'),
+    )
+    const request = issueDetail({ id: 1 })
+
+    figbird.prefetch(request)
+    if (completePrefetch) {
+      await figbird.query(request).suspensePromise()
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const prepared = figbird.prepare(request)
+    await prepared.promise
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const ref = figbird.query(request)
+    const first = ref.subscribe(() => {}, { staleTime: 0 })
+    const sibling = ref.subscribe(() => {}, { staleTime: 0 })
+    first()
+    sibling()
+    const strictModeReplay = ref.subscribe(() => {}, { staleTime: 0 })
+    await new Promise<void>(resolve => queueMicrotask(resolve))
+
+    t.is(feathers.service('issues').counts.get, 1, 'the initial subscriber wave adopts the root')
+    t.is(
+      feathers.service('users').counts.find,
+      1,
+      'the initial subscriber wave adopts the relation',
+    )
+
+    strictModeReplay()
+    let releaseLaterMount = () => {}
+    await new Promise<void>(resolve => {
+      releaseLaterMount = ref.subscribe(
+        state => {
+          if (state.status === 'success' && !state.isFetching) resolve()
+        },
+        { staleTime: 0 },
+      )
+    })
+
+    t.is(feathers.service('issues').counts.get, 2, 'a later mount revalidates the root')
+    t.is(feathers.service('users').counts.find, 2, 'a later mount revalidates the relation')
+    prepared.release()
+    releaseLaterMount()
+
+    const laterPreparation = figbird.prepare(request)
+    await laterPreparation.promise
+    await new Promise(resolve => setTimeout(resolve, 10))
+    t.is(feathers.service('issues').counts.get, 3, 'a later preparation revalidates the root')
+    t.is(feathers.service('users').counts.find, 3, 'a later preparation revalidates the relation')
+    laterPreparation.release()
+  }
+})
+
+test('prepared result adoption orders overlapping and cancelled generations', async t => {
+  const { figbird, feathers } = createApp()
   const { q } = createHooks(schema)
-  const issueDetail = defineQuery('heldIssue', ({ id }: { id: number }) =>
+  const issueDetail = defineQuery('preparedIssueGeneration', ({ id }: { id: number }) =>
     q.issues.get(id).related('creator'),
   )
   const request = issueDetail({ id: 1 })
-  const reads = () => [feathers.service('issues').counts.get, feathers.service('users').counts.find]
-  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
 
-  // Hover, navigate, mount, StrictMode replay, a later sibling: one result all along.
-  figbird.prefetch(request)
-  await settle()
-  const prepared = figbird.prepare(request)
-  await prepared.promise
+  const older = figbird.prepare(request)
+  const cancelledBeforeClaim = figbird.prepare(request, { staleTime: Infinity })
+  cancelledBeforeClaim.release()
+  await older.promise
+
   const ref = figbird.query(request)
-  const first = ref.subscribe(() => {}, { staleTime: 0 })
-  prepared.release()
-  first()
-  const replay = ref.subscribe(() => {}, { staleTime: 0 })
-  await settle()
-  const sibling = ref.subscribe(() => {}, { staleTime: 0 })
-  const again = figbird.prepare(request)
-  await again.promise
-  t.deepEqual(reads(), [1, 1])
+  const firstMount = ref.subscribe(() => {}, { staleTime: 0 })
+  await new Promise<void>(resolve => queueMicrotask(resolve))
+  t.is(feathers.service('issues').counts.get, 1, 'the surviving older generation is adopted')
+  t.is(feathers.service('users').counts.find, 1)
+  firstMount()
 
-  // Events keep it current meanwhile.
-  await feathers.service('issues').patch(1, { title: 'Renamed elsewhere' })
-  await waitFor(() => ref.getSnapshot().data?.title === 'Renamed elsewhere', 'the event')
-  t.deepEqual(reads(), [1, 1])
+  const newer = figbird.prepare(request, { staleTime: Infinity })
+  await newer.promise
+  const secondMount = ref.subscribe(() => {}, { staleTime: 0 })
+  await new Promise<void>(resolve => queueMicrotask(resolve))
+  t.is(feathers.service('issues').counts.get, 1, 'a newer generation gets its own adoption wave')
+  t.is(feathers.service('users').counts.find, 1)
+  secondMount()
+  newer.release()
 
-  replay()
-  sibling()
-  again.release()
+  const cancelledAfterClaim = figbird.prepare(request, { staleTime: Infinity })
+  cancelledAfterClaim.release()
+  let releaseLaterMount = () => {}
+  await new Promise<void>(resolve => {
+    releaseLaterMount = ref.subscribe(
+      state => {
+        if (state.status === 'success' && !state.isFetching) resolve()
+      },
+      { staleTime: 0 },
+    )
+  })
+
+  t.is(feathers.service('issues').counts.get, 2, 'the consumed older generation stays closed')
+  t.is(feathers.service('users').counts.find, 2)
+  older.release()
+  releaseLaterMount()
 })
 
-test('staleTime decides whether a query nothing holds is read again', async t => {
+test('staleTime: stricter subscriber revalidates an already-live relational query', async t => {
   const { figbird, feathers } = createApp()
-  const ref = () => figbird.query(figbird.q.issues.get(1).related('creator'))
-  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
-  const open = async (staleTime: number) => {
-    const release = ref().subscribe(() => {}, { staleTime })
-    await settle()
-    release()
-    await settle()
-    return [feathers.service('issues').counts.get, feathers.service('users').counts.find]
-  }
-  t.deepEqual(await open(0), [1, 1])
-  t.deepEqual(await open(60_000), [1, 1])
-  t.deepEqual(await open(0), [2, 2])
+  const issueDetail = defineQuery('issueDetailStaleTime', ({ id }: { id: number }) =>
+    figbird.q.issues.get(id).related('creator'),
+  )
+
+  // A speculative read keeps the relational ref alive with a lenient freshness window.
+  figbird.prefetch(issueDetail({ id: 1 }), { staleTime: 60_000 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  t.is(feathers.service('issues').counts.get, 1)
+  t.is(feathers.service('users').counts.find, 1)
+
+  // An explicitly strict subscriber has staleTime 0. Even though it joins the already-live
+  // relational ref, its stricter tolerance must propagate to the root and relation refs.
+  const ref = figbird.query(issueDetail({ id: 1 }))
+  const unsub = ref.subscribe(() => {}, { staleTime: 0 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  t.is(feathers.service('issues').counts.get, 2, 'root get must revalidate')
+  t.is(feathers.service('users').counts.find, 2, 'relation find must revalidate')
+  unsub()
 })
 
 test('prefetch: idempotent within staleTime and warms the cache for a later read', async t => {

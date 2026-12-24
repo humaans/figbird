@@ -384,10 +384,11 @@ export class EntityReplica {
       }
       if (this.predatesAcceptedWrite(itemId, item, isItemStale)) return null
       if (older) {
-        // An older created still tells queries the row exists; they get the newer
-        // confirmed copy, since the row may have reached the cache without joining them.
-        if (type !== 'created') return null
-        if (!sameValue(previousItem, item)) this.invalidateRow(itemId)
+        // An older created still tells queries the row exists, and an older reply that
+        // the edit they show was saved. They get the newer confirmed copy, since it may
+        // have reached the cache without reaching them.
+        if (type !== 'created' && source !== 'mutation') return null
+        if (source !== 'mutation' && !sameValue(previousItem, item)) this.invalidateRow(itemId)
         item = previousItem
         membershipOnly = true
       }
