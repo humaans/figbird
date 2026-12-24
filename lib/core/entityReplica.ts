@@ -98,18 +98,17 @@ export class EntityReplica {
     return accepted !== undefined && accepted.at <= sentAt
   }
 
-  /** Only a row the server has accepted can be removed by a later omission. */
-  accepted(key: EntityKey) {
-    const base = this.#bases.get(key)
-    return base?.accepted ?? base?.confirmed
-  }
-
   getSynced(key: EntityKey): unknown {
     return this.#bases.get(key)?.confirmed?.item
   }
 
   hasSynced(key: EntityKey): boolean {
     return this.#bases.get(key)?.confirmed !== undefined
+  }
+
+  /** When the server accepted a write whose reply didn't carry the row. */
+  acceptedAt(key: EntityKey): number | undefined {
+    return this.#bases.get(key)?.accepted?.at
   }
 
   /** An accepted input can restore a reader, never establish new membership. */
@@ -170,9 +169,9 @@ export class EntityReplica {
     return ++this.#tick
   }
 
-  /** Whether the server confirmed the row after `tick`. */
-  confirmedSince(key: EntityKey, tick: number): boolean {
-    return (this.#bases.get(key)?.confirmed?.at ?? 0) > tick
+  /** Whether every query was told of the current version, by an event or by the user's own save. */
+  isAnnounced(key: EntityKey): boolean {
+    return this.#bases.get(key)?.confirmed?.source === 'live'
   }
 
   /** Whether the row was heard of since a write was sent. A read sent before can't show the write. */

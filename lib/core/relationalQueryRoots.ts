@@ -308,11 +308,7 @@ export class PagedQueryRoot<
               onSettledPage = true
             }
           }
-          if (
-            fetching &&
-            !onSettledPage &&
-            !(event.mode === 'server' && event.source === 'fetch')
-          ) {
+          if (fetching && !onSettledPage) {
             this.#pages[0]?.ref.reconcile()
           }
         } else if (event.mode === 'server') {

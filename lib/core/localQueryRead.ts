@@ -118,29 +118,6 @@ function* rowOwners<TMeta extends Record<string, unknown>>(
   }
 }
 
-type GetRefresh = { kind: 'confirmed'; at: number } | { kind: 'wait' } | { kind: 'fetch' }
-
-/** A pending find can save a get only if it already holds that row. */
-export function planGetRefresh<TMeta extends Record<string, unknown>>(
-  query: Query<unknown, TMeta, unknown>,
-  ctx: LocalReadContext<TMeta>,
-  hasRequest: (queryId: string) => boolean,
-): GetRefresh {
-  if (query.state.status !== 'success' || query.state.error !== null) return { kind: 'fetch' }
-  const cached = cachedGetRow(query, ctx)
-  if (!cached) return { kind: 'fetch' }
-  let confirmedAt: number | undefined
-  let waiting = false
-  for (const owner of rowOwners(cached.service, cached.id)) {
-    if (owner.queryId === query.queryId) continue
-    const at = ctx.sync.answeredSince(query.desc.serviceName, owner.queryId, query.queryId)
-    if (at !== undefined && (confirmedAt === undefined || at > confirmedAt)) confirmedAt = at
-    if (owner.desc.method === 'find' && hasRequest(owner.queryId)) waiting = true
-  }
-  if (confirmedAt !== undefined) return { kind: 'confirmed', at: confirmedAt }
-  return waiting ? { kind: 'wait' } : { kind: 'fetch' }
-}
-
 /**
  * Answer a get from a row the client created and the server has not confirmed yet:
  * asking the server for it would fail.

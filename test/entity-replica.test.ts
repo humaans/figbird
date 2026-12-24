@@ -93,12 +93,12 @@ test('EntityReplica: only a confirmed record establishes freshness and supersede
       previousItem: null,
     }),
   )
-  t.is(replica.accepted('1'), undefined)
+  t.is(replica.acceptedAt('1'), undefined)
   assertReplicaInvariants(t, replica)
   const sentAt = replica.stamp()
   t.true(replica.settleBatchCreate('1', draft, 'accepted'))
-  t.true(replica.accepted('1')!.at > sentAt)
-  t.false(replica.confirmedSince('1', sentAt))
+  t.true(replica.acceptedAt('1')! > sentAt)
+  t.false(replica.isAnnounced('1'))
   t.false(replica.isCurrent('1'))
   t.is(replica.getSynced('1'), undefined)
   t.is(replica.getProjected('1'), draft)
@@ -110,7 +110,7 @@ test('EntityReplica: only a confirmed record establishes freshness and supersede
   assertReplicaInvariants(t, replica)
   replica.forget('1')
   t.is(replica.getProjected('1'), undefined)
-  t.is(replica.accepted('1'), undefined)
+  t.is(replica.acceptedAt('1'), undefined)
   assertReplicaInvariants(t, replica)
 })
 
@@ -224,9 +224,12 @@ test('integration: server fetch updating another field during a failing optimist
   t.like(detail.getSnapshot().data, { title: 'draft', count: 42 })
   assertReplicaInvariants(t, replica)
 
-  // Now the optimistic patch fails: rollback lands on count=42, never stale count=10.
+  // Now the optimistic patch fails: the detail shows its own answer until the event.
   rejectPatch(new Error('rejected'))
   await pending
+  await flushTasks()
+  t.like(detail.getSnapshot().data, { title: 'v1', count: 10 })
+  notes.emit('patched', notes.data[1])
   await flushTasks()
   t.like(detail.getSnapshot().data, { title: 'v1', count: 42 })
   t.false(replica.hasOverlay('1'))
@@ -238,17 +241,14 @@ test('EntityReplica: a row cached before an invalidation is unconfirmed until th
   learn(replica, { id: 1, title: 'v1', count: 1, updatedAt: 1 })
   t.true(replica.isCurrent('1'))
 
-  const sentAt = replica.stamp()
   replica.invalidate()
   t.false(replica.isCurrent('1'))
-  t.false(replica.confirmedSince('1', sentAt))
 
   // The event that confirms the row says its previous copy could not be relied on.
   t.like(learn(replica, { id: 1, title: 'v2', count: 1, updatedAt: 2 }), {
     previousSource: 'stale',
   })
   t.true(replica.isCurrent('1'))
-  t.true(replica.confirmedSince('1', sentAt))
   t.like(learn(replica, { id: 1, title: 'v3', count: 1, updatedAt: 3 }), { previousSource: 'live' })
 })
 
@@ -257,11 +257,11 @@ test('a fetched row is confirmed when it lands, and is not current if sent befor
   const fetched = (item: { id: number; title: string; count: number }, sentAt: number) =>
     learn(replica, item, { source: 'fetch', sentAt })
 
-  // Two requests overlap: the first sent lands first, so the second must see it landed.
-  const first = replica.stamp()
-  const second = replica.stamp()
-  fetched({ id: 1, title: 'newer', count: 1 }, first)
-  t.true(replica.confirmedSince('1', second))
+  // Only the query that asked knows about a fetched version, until its event arrives.
+  fetched({ id: 1, title: 'newer', count: 1 }, replica.stamp())
+  t.false(replica.isAnnounced('1'))
+  learn(replica, { id: 1, title: 'newer', count: 1 })
+  t.true(replica.isAnnounced('1'))
 
   // A response whose request predates a gap confirms the row without making it current.
   const beforeGap = replica.stamp()
@@ -280,7 +280,6 @@ test('a fetched row is confirmed when it lands, and is not current if sent befor
   replica.invalidateRow('1')
   t.false(replica.isCurrent('1'))
   t.true(replica.isCurrent('2'))
-  t.false(replica.confirmedSince('1', inFlight))
   fetched({ id: 1, title: 'fresh', count: 1 }, inFlight)
   t.false(replica.isCurrent('1'))
   fetched({ id: 1, title: 'current', count: 1 }, replica.stamp())
@@ -292,10 +291,8 @@ test('a stale create proves membership without confirming the cached row after a
   const fresh = { id: 1, title: 'current', count: 1, updatedAt: 2 }
   learn(replica, fresh)
   replica.invalidate()
-  const sentAt = replica.stamp()
   t.like(learn(replica, { ...fresh, updatedAt: 1 }, { type: 'created' }), { item: fresh })
   t.false(replica.isCurrent('1'))
-  t.false(replica.confirmedSince('1', sentAt))
 })
 
 test('confirmed record, accepted input and pending intent have independent lifetimes', t => {

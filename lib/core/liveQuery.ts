@@ -17,7 +17,6 @@ import {
 import { queryPolicy } from './queryMaintenance.js'
 import {
   entityKey,
-  queryOfParams,
   type EntityKey,
   type EventType,
   type ItemId,
@@ -50,10 +49,6 @@ export interface RowChange {
   previousSource?: RowSource | undefined
   /** A removal notification can carry the row it removed. */
   removedItem?: unknown
-  /** Another query's read shows this value. Its own event is still to come. */
-  read?: boolean
-  /** The first full copy of a row the user wrote. No event has to follow. */
-  written?: boolean
   cause?: TraceCause | undefined
 }
 
@@ -72,18 +67,6 @@ export function joinChanges(first: RowChange | undefined, next: RowChange): RowC
 
 function isAllPages<TMeta>(query: Query<unknown, TMeta>): boolean {
   return 'allPages' in query.config && query.config.allPages === true
-}
-
-/** An unfiltered `.all()`, whose answer is the service's complete row set. */
-export function isCompleteSetQuery<TMeta>(query: Query<unknown, TMeta>): boolean {
-  const filters = Object.keys(queryOfParams(query.desc.params) ?? {})
-  return (
-    query.desc.method === 'find' &&
-    !query.maintenance.isProjection &&
-    !query.desc.page &&
-    isAllPages(query) &&
-    filters.every(key => key === '$sort')
-  )
 }
 
 /** An `.all()` query that would hold every row its filter matches, if the filter is the server's. */
@@ -212,7 +195,6 @@ export function applyChanges<TMeta>(
     const { itemId, row } = change
     if (ownKey !== undefined && ownKey !== itemId) continue
     const old = rowIn(itemId)
-    if (change.read && (opaque || (old === undefined && !change.written))) continue
 
     if (opaque) {
       reads.push(change)
@@ -402,17 +384,19 @@ export function showInAnswer<TMeta>(
   return { ...answer, rows, meta, hidden: answer.hidden + 1 }
 }
 
-interface Omissions {
-  kind: 'removed' | 'unknown'
-  ids: ReadonlySet<EntityKey>
-  /** Rows were added whose position only the server knows. */
-  unplaced?: boolean
-}
-
-export type StoreResponse<TMeta> = (
+export type StoreResponse<TMeta> =
   | QueryResponse<unknown, TMeta | undefined>
   | PageResponse<unknown[], TMeta>
-) & { omissions?: Omissions }
+
+/** Whether a query knows the current version itself, rather than from another query's read. */
+function wasTold<TMeta>(
+  service: ServiceState<TMeta>,
+  query: Query<unknown, TMeta>,
+  key: EntityKey,
+  row: unknown,
+): boolean {
+  return replicaOf(service).isAnnounced(key) || query.answer?.rows.includes(row) === true
+}
 
 /** Whether a list would hold the newer version elsewhere, or not at all. */
 function moves<TMeta>(query: Query<unknown, TMeta>, item: unknown, newer: unknown): boolean {
@@ -433,7 +417,6 @@ export function learnFromResponse<TMeta>({
   service,
   query,
   rows,
-  omissions,
   sentAt,
   changes,
   isItemStale,
@@ -442,27 +425,24 @@ export function learnFromResponse<TMeta>({
   service: ServiceState<TMeta>
   query: Query<unknown, TMeta>
   rows: readonly unknown[]
-  omissions: Omissions | undefined
   sentAt: number
   /** Confirmed changes since the request was sent. */
   changes: ReadonlyMap<EntityKey, RowChange>
   isItemStale: (current: unknown, next: unknown) => boolean
   cause: TraceCause | undefined
-}): { events: QueuedEvent[]; unsure: boolean; recheck: Set<string>; written: EntityKey[] } {
+}): { events: QueuedEvent[]; unsure: boolean; written: Map<EntityKey, number> } {
   const replica = replicaOf(service)
   const events: QueuedEvent[] = []
-  const recheck = new Set<string>()
-  const written: EntityKey[] = []
+  const written = new Map<EntityKey, number>()
   const { isProjection } = query.maintenance
   const isEntity = queryPolicy(query.maintenance).responseMode === 'entity'
-  let unsure = omissions?.unplaced ?? false
+  let unsure = false
   const learn = (type: EventType, item: unknown) =>
     events.push({
       mode: 'server',
       source: 'fetch',
       serviceName: query.desc.serviceName,
       type,
-      fetchQueryId: query.queryId,
       item,
       sentAt,
       ...(cause ? { cause } : {}),
@@ -475,7 +455,7 @@ export function learnFromResponse<TMeta>({
     if (changes.get(key)?.row === null) continue
     const newer = known !== undefined && isItemStale(known, item)
     // The server owns these values, so only the server can bring them up to date.
-    if (!isEntity && newer && replica.confirmedSince(key, sentAt)) unsure = true
+    if (!isEntity && newer && changes.has(key)) unsure = true
     if (isProjection) continue
     if (replica.hasPrivateBase(key, sentAt)) {
       unsure = true
@@ -485,37 +465,24 @@ export function learnFromResponse<TMeta>({
       isEntity &&
       !changes.has(key) &&
       (replica.predatesAcceptedWrite(key, item, isItemStale) ||
-        (newer && !replica.confirmedSince(key, sentAt) && moves(query, item, known)))
+        (newer && wasTold(service, query, key, known) && moves(query, item, known)))
     )
       throw new Error(
         `figbird: ${query.desc.serviceName} answered with an older row than one it already sent`,
       )
     if (newer) continue
-    if (
-      replica.confirmedSince(key, sentAt) &&
-      !isItemStale(item, known) &&
-      !sameValue(known, item)
-    ) {
+    if (changes.has(key) && !isItemStale(item, known) && !sameValue(known, item)) {
       unsure = true
       continue
     }
-    if (replica.hasPrivateBase(key)) written.push(key)
+    const acceptedAt = replica.acceptedAt(key)
+    if (acceptedAt !== undefined) written.set(key, acceptedAt)
     learn(known === undefined ? 'created' : 'updated', item)
   }
-  for (const key of omissions?.ids ?? []) {
-    const accepted = replica.accepted(key)
-    if (!accepted || changes.has(key)) continue
-    if (accepted.at > sentAt) unsure = true
-    else if (omissions?.kind === 'removed') learn('removed', accepted.item)
-    else
-      for (const id of service.itemQueryIndex.get(key) ?? [])
-        if (id !== query.queryId && service.queries.get(id)?.rows.kind === 'entities')
-          recheck.add(id)
-  }
-  return { events, unsure, recheck, written }
+  return { events, unsure, written }
 }
 
-/** A response's rows as the cache knows them, and the ones it knows another version of. */
+/** A response's rows, and the ones an event or a save already told us a newer version of. */
 export function matchKnownRows<TMeta>(
   service: ServiceState<TMeta>,
   query: Query<unknown, TMeta>,
@@ -531,7 +498,8 @@ export function matchKnownRows<TMeta>(
     const row = replica.getSynced(itemId)
     if (row === undefined || row === item) return item
     if (sameValue(row, item)) return row
-    newer.set(itemId, { itemId, row, type: 'updated', previousItem: item, read: true })
+    if (wasTold(service, query, itemId, row))
+      newer.set(itemId, { itemId, row, type: 'updated', previousItem: item })
     return item
   })
   return { rows: shared, newer }
@@ -559,14 +527,13 @@ export class ChangeLog {
     if (!log.requests.size) this.#services.delete(serviceName)
     else {
       const oldest = Math.min(...log.requests)
-      if (log.changes[0] && log.changes[0].at <= oldest)
+      if (log.changes.some(({ at }) => at <= oldest))
         log.changes = log.changes.filter(({ at }) => at > oldest)
     }
   }
 
-  record(serviceName: string, at: number, changes: Iterable<RowChange>): void {
-    const log = this.#services.get(serviceName)
-    if (log) for (const change of changes) if (!change.read) log.changes.push({ at, change })
+  record(serviceName: string, at: number, change: RowChange): void {
+    this.#services.get(serviceName)?.changes.push({ at, change })
   }
 
   since(serviceName: string, sentAt: number): Map<EntityKey, RowChange> {

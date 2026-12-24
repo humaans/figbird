@@ -13,6 +13,7 @@ import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMa
 import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
 import { explainQueryNode, rootAllPages, rootServerReasons } from './queryClassification.js'
+import { wasReadFirst } from './queryTypes.js'
 import type { QueryRef } from './queryRef.js'
 import { queryIdentityKey, type QueryLifecycleConfig } from './queryIdentity.js'
 import type {
@@ -685,18 +686,7 @@ export class RelationalQueryRef<
           ? {
               subscribe: (fn: (event: ProcessedCacheEvent) => void) =>
                 this.#host.queryStore.subscribeToProcessedEvents(event => {
-                  if (event.serviceName !== serviceName) return
-                  // Ignore newly fetch-discovered rows (cold fetch / loadMore); otherwise
-                  // loading a page self-reconciles. Fetch updates/removals still flow through
-                  // so sort or membership changes reconcile the cursor prefix.
-                  if (
-                    event.mode === 'server' &&
-                    event.source === 'fetch' &&
-                    event.type === 'created'
-                  ) {
-                    return
-                  }
-                  fn(event)
+                  if (event.serviceName === serviceName) fn(event)
                 }),
               subscribeToInvalidations: (fn: () => void) =>
                 this.#host.queryStore.subscribeToRealtimeInvalidations(event => {
@@ -705,6 +695,7 @@ export class RelationalQueryRef<
               canKeepPrefix: (event: ProcessedCacheEvent) =>
                 (event.type === 'patched' || event.type === 'updated') &&
                 event.previousItem !== null &&
+                !wasReadFirst(event) &&
                 cursorQueryInputsUnchanged(this.#ast.query, event.previousItem, event.item),
             }
           : undefined

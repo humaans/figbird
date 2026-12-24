@@ -13,7 +13,7 @@ const schema = createSchema({ services: { people: service<{ item: Person }>() } 
 const { q } = createHooks(schema)
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
-test('a list response sent before a get was sent does not replace the row the get fetched', async t => {
+test('a slow list response and a later get each keep their own row until the event', async t => {
   const feathers = mockFeathers(
     {
       people: {
@@ -48,12 +48,14 @@ test('a list response sent before a get was sent does not replace the row the ge
   t.is((one.getSnapshot().data as Person).teamId, 1)
 
   release()
-  await waitFor(() => list.getSnapshot().status === 'success' && finds === 2, 'list asks again')
-  await sleep(20)
+  await waitFor(() => list.getSnapshot().status === 'success', 'list')
+  t.is((one.getSnapshot().data as Person).teamId, 1, 'the get keeps the newer row')
+  people.emit('patched', people.data[1])
+  await sleep(300)
   t.is((one.getSnapshot().data as Person).teamId, 1, 'the get keeps the newer row')
   t.deepEqual(
     (list.getSnapshot().data as Person[]).map(person => person.id),
     [2],
-    'the list asked again and dropped the row',
+    'the event took the row off the list',
   )
 })

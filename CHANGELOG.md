@@ -2,7 +2,9 @@
 
 ## 0.28.0
 
-- **Breaking** — A list no longer refetches because another query happened to show a changed row. If a service changes data without sending an event, call `figbird.refetch(service)`.
+- **Breaking** — A query now changes only through its own reads, realtime events, your writes, and the checks after a reconnect or a hidden tab. Another query's read no longer updates, removes or refreshes its rows. If a service changes data without sending an event, call `figbird.refetch(service)`.
+- **Breaking** — `figbird.refetch(service)` and a reconnect now read every live `.get(id)`, even when a list shows the same row. Turn on `batchGets` to send them as one request.
+- **Breaking** — Custom adapters no longer need `findByIds`. Remove it.
 - **Breaking** — Edits queued behind a successful remove are always cancelled, even if the ID was created again meanwhile.
 - A row that leaves a full page disappears at once instead of staying until the refetch lands.
 - Lists no longer stay wrong when changes, refetches and your own edits overlap in an unlucky order.

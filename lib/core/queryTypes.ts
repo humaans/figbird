@@ -2,6 +2,7 @@ import type { QueryRows } from './queryRows.js'
 import type { AnySchema, Schema, ServiceDefinitionByPath, ServicePaths } from './schema.js'
 import type { QueryMaintenance } from './queryMaintenance.js'
 import type { PageInfo, PageRequest } from '../adapters/adapter.js'
+import { sameValue } from './valueEquality.js'
 
 export type ItemId = string | number
 export type EntityKey = string
@@ -83,7 +84,6 @@ export type OptimisticOverlayEntry = { kind: 'upsert'; item: unknown } | { kind:
 export type QueuedEvent = CacheEventBase & {
   mode: 'server'
   source: 'realtime' | 'mutation' | 'fetch'
-  fetchQueryId?: string
   /** For a fetched row, the replica's stamp of the request that returned it. */
   sentAt?: number
   /** For a reply, whether the row changed while the write was out. */
@@ -119,7 +119,6 @@ export type ProcessedProjectionEvent = ProcessedEventBase & {
 export type ProcessedServerEvent = ProcessedEventBase & {
   mode: 'server'
   source: 'realtime' | 'mutation' | 'fetch'
-  fetchQueryId?: string
 }
 
 export type ProcessedCacheEvent =
@@ -127,9 +126,9 @@ export type ProcessedCacheEvent =
   | ProcessedProjectionEvent
   | (ProcessedEventBase & { mode: 'local' })
 
-/** A sibling read shares row values. A verified deletion also changes membership. */
-export function isFetchedValue(event: ProcessedCacheEvent): boolean {
-  return event.mode === 'server' && event.source === 'fetch' && event.type !== 'removed'
+/** Whether some read had this version before its event told every query about it. */
+export function wasReadFirst({ previousSource, previousItem, item }: ProcessedCacheEvent): boolean {
+  return typeof previousSource === 'object' && sameValue(previousItem, item)
 }
 
 /** A write or realtime notification without a cacheable entity value.

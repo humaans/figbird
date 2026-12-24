@@ -158,7 +158,7 @@ test('figbird.refetch(service) reaches the server when an unmounted list holds t
     ['Ada', 'Alan T.'],
     'the page',
   )
-  t.is(people.counts.get, gets, "the page's refetch brought the get's row back")
+  t.is(people.counts.get, gets + 1, 'the get asked for itself')
 })
 
 function deferredP<T>() {

@@ -677,7 +677,7 @@ test('a self-referential get rechecks a computed manager even when their raw nam
   t.is(ref.getSnapshot().data?.name, 'updated')
 })
 
-for (const change of ['event', 'sibling get', 'scoped refetch'] as const) {
+for (const change of ['event', 'scoped refetch'] as const) {
   test(`filtered relation updates parent membership (${change})`, async t => {
     const { figbird, feathers } = createTestApp(
       createSchema({
@@ -715,13 +715,9 @@ for (const change of ['event', 'sibling get', 'scoped refetch'] as const) {
     const roles = feathers.service('roles')
     roles.data[2] = { ...roles.data[2], active: false }
     if (change === 'event') roles.emit('patched', roles.data[2])
-    else if (change === 'scoped refetch') {
+    else {
       delete roles.data[2]
       figbird.refetch('roles')
-    } else {
-      const detail = figbird.query(figbird.q.roles.get(2))
-      t.teardown(detail.subscribe(() => {}))
-      detail.refetch()
     }
     await flushTasks()
     t.deepEqual(ref.getSnapshot().data, [])
@@ -852,25 +848,6 @@ test('batched gets never substitute a custom id filter for plain gets', async t 
     ['Ada', 'Ada'],
   )
   t.like(people.counts, { get: 2, find: 0 })
-})
-
-test('an omission from .all() cannot confirm or remove an entity through a custom id filter', async t => {
-  const { people, figbird } = customIdFixture()
-  t.teardown(() => figbird.dispose())
-  const all = figbird.query(figbird.q.people.all())
-  t.teardown(all.subscribe(() => {}))
-  await all.suspensePromise()
-  const plain = figbird.query(figbird.q.people.get(1))
-  t.teardown(plain.subscribe(() => {}))
-  await plain.suspensePromise()
-  const find = people.find.bind(people)
-  people.find = async params =>
-    params?.query?.id ? find(params) : { data: [], total: 0, limit: 100, skip: 0 }
-  people.data[1] = { ...person, name: 'updated' }
-  await all.refetch()
-  await flushTasks()
-  t.deepEqual(plain.getSnapshot().data, people.data[1])
-  t.is(people.counts.find, 1)
 })
 
 test('offset pagination describes the same server policy that its pages use', async t => {

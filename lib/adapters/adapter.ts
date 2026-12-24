@@ -124,17 +124,6 @@ export interface Adapter<
   findAll(serviceName: string, params?: TParams): Promise<QueryResponse<unknown[], TMeta>>
 
   /**
-   * Optional: read the rows with these ids that still exist, in any order. A
-   * complete-set (`.all()`) response read page by page can miss a row when another
-   * is removed between pages; before reading a row it lacks as removed, the store
-   * asks here. Only ids this answer omits count as removed. A rejected lookup
-   * leaves those ids unverified. Without this method, the walk is authoritative.
-   */
-  findByIds?:
-    | ((serviceName: string, ids: readonly (string | number)[]) => Promise<unknown[]>)
-    | undefined
-
-  /**
    * Dispatch an arbitrary service method, passing the arguments through as given.
    * Custom query reads use this when present. Older adapters may omit it.
    */
