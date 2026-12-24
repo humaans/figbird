@@ -26,14 +26,10 @@ test('mutation queue: buffered patches coalesce while every call projects immedi
     schedule: () => ({ wait: 10_000, maxWait: 20_000 }),
   })
   let projectionEvents = 0
-  let projectionSettlements = 0
   const mutationEvents: FigbirdEvent[] = []
   const unsubscribeMutationEvents = figbird.events.subscribe(event => mutationEvents.push(event))
   const unsubscribeEvents = figbird.queryStore.subscribeToProcessedEvents(event => {
     if (event.mode === 'optimistic' && event.itemId === '1') projectionEvents += 1
-  })
-  const unsubscribeSettlements = figbird.queryStore.subscribeToProjectionSettlements(event => {
-    if (event.itemId === '1') projectionSettlements += 1
   })
   const first = queue.m.notes.patch(1, { content: 'e' })
   const second = queue.m.notes.patch(1, { content: 'edited' })
@@ -43,7 +39,6 @@ test('mutation queue: buffered patches coalesce while every call projects immedi
   t.is(latest?.data?.find(note => note.id === 1)?.content, 'edited')
   t.is(calls.length, 0)
   t.is(projectionEvents, 2)
-  t.is(projectionSettlements, 0)
   t.deepEqual(queue.getSnapshot(), { status: 'scheduled', pending: 1, error: null })
   const coalesced = mutationEvents.find(event => event.kind === 'mutate:update')
   t.deepEqual(coalesced && 'args' in coalesced ? coalesced.args : undefined, [
@@ -61,10 +56,8 @@ test('mutation queue: buffered patches coalesce while every call projects immedi
     3,
     'two local projections and the server acknowledgement are each emitted once',
   )
-  t.is(projectionSettlements, 1)
   t.deepEqual(queue.getSnapshot(), { status: 'idle', pending: 0, error: null })
   unsubscribeEvents()
-  unsubscribeSettlements()
   unsubscribeMutationEvents()
 })
 

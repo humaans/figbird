@@ -68,11 +68,6 @@ test('mutation lanes: a batched realtime patch during a confirmed write refetche
       if (event.kind === 'cache:updated') sources.push(event.source)
     }),
   )
-  let settlements = 0
-  figbird.queryStore.subscribeToProjectionSettlements(() => {
-    settlements += 1
-  })
-
   const pending = figbird.m.notes.confirmed.patch(1, { content: 'mine' })
   notes.data[1] = { id: 1, content: 'other client' }
   notes.emit('patched', notes.data[1])
@@ -80,7 +75,6 @@ test('mutation lanes: a batched realtime patch during a confirmed write refetche
   await t.throwsAsync(() => pending, { message: 'mine failed' })
   await waitFor(() => ref.getSnapshot()?.data?.[0]?.content === 'other client', 'remote edit')
 
-  t.is(settlements, 0)
   t.deepEqual(sources, ['realtime'])
   t.is(feathers.service('notes').counts.find, initialFindCount + 1)
   t.is(latest?.data?.find(note => note.id === 1)?.content, 'other client')
@@ -340,7 +334,8 @@ test('mutation lanes: a re-create after a mid-flight removal outranks the older 
   notes.patch = (() => ack.promise) as never
   const patching = figbird.m.notes.patch(2, { content: 'mine' })
   notes.emit('removed', { id: 2, content: 'world' })
-  notes.emit('created', { id: 2, content: 'recreated elsewhere' })
+  notes.data[2] = { id: 2, content: 'recreated elsewhere' }
+  notes.emit('created', notes.data[2])
   await new Promise(resolve => setTimeout(resolve, 10))
   ack.resolve({ id: 2, content: 'mine' })
   await patching
@@ -704,7 +699,7 @@ for (const optimistic of [false, true])
       })
 
 for (const echo of ['none', 'duplicate', 'stale'] as const)
-  test(`only edits queued after the recreation can target the replacement (${echo})`, async t => {
+  test(`edits queued behind a remove never reach the replacement (${echo})`, async t => {
     const clock = new TestClock()
     const { figbird, feathers } = createTestApp(schema, services(), { clock })
     const notes = feathers.service('notes')
@@ -721,14 +716,16 @@ for (const echo of ['none', 'duplicate', 'stale'] as const)
     notes.emit('created', replacement)
     await clock.advance(500)
     t.is(detail.getSnapshot().data?.content, 'new')
-    const after = figbird.m.notes.confirmed.patch(1, { content: 'after' })
+    const after = t.throwsAsync(figbird.m.notes.confirmed.patch(1, { content: 'after' }))
     if (echo === 'duplicate') notes.emit('created', replacement)
     if (echo === 'stale') notes.emit('created', { id: 1, content: 'echo', updatedAt: 1 })
     gate.resolve({ id: 1, content: 'hello' })
     await Promise.all([remove, cancelled, after])
-    await clock.advance(500)
-    t.is(notes.counts.patch, 1)
-    t.is(detail.getSnapshot().data?.content, 'after')
+    await clock.advance(5000)
+    t.is(notes.counts.patch, 0)
+    t.is(detail.getSnapshot().data?.content, 'new')
+    await figbird.m.notes.confirmed.patch(1, { content: 'later' })
+    t.is(detail.getSnapshot().data?.content, 'later')
     figbird.dispose()
   })
 
@@ -763,11 +760,11 @@ for (const first of ['old echo', 'stale echo', 'other creation', 'removed replac
     notes.data[1] = final
     notes.emit('created', final)
     await clock.advance(500)
-    const edit = figbird.m.notes.confirmed.patch(1, { content: 'correct lifetime' })
+    const edit = t.throwsAsync(figbird.m.notes.confirmed.patch(1, { content: 'too early' }))
     gate.resolve(old)
     await Promise.all([remove, cancelled, edit])
     await clock.advance(5000)
-    t.is(notes.counts.patch, 1)
-    t.is(detail.getSnapshot().data?.content, 'correct lifetime')
+    t.is(notes.counts.patch, 0)
+    t.is(detail.getSnapshot().data?.content, 'final')
     figbird.dispose()
   })

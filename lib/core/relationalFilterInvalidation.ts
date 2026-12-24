@@ -2,8 +2,8 @@ import type { QueryAST } from './queryBuilder.js'
 import type { RelationLeaf } from './relationTree.js'
 import type { RelationPlan } from './relationPlan.js'
 import type {
+  PreviousRows,
   ProcessedCacheEvent,
-  ProcessedProjectionEvent,
   QueryInvalidation,
   RealtimeInvalidation,
 } from './queryTypes.js'
@@ -15,12 +15,13 @@ import {
 import { resolveServicePath, type Schema } from './schema.js'
 
 export interface RelationalFilterInvalidationStore {
-  subscribeToProcessedEvents(fn: (event: ProcessedCacheEvent) => void): () => void
+  subscribeToProcessedEvents(
+    fn: (event: ProcessedCacheEvent, before: PreviousRows) => void,
+  ): () => void
   subscribeToInvalidations(fn: (event: QueryInvalidation) => void): () => void
   subscribeToRealtimeInvalidations(fn: (event: RealtimeInvalidation) => void): () => void
-  subscribeToProjectionSettlements(fn: (event: ProcessedProjectionEvent) => void): () => void
   ensureRealtimeSubscription(serviceName: string): () => void
-  reapplyQuery(queryId: string, event: ProcessedCacheEvent): void
+  reapplyQuery(queryId: string, event: ProcessedCacheEvent, before: PreviousRows): void
 }
 
 /**
@@ -124,7 +125,7 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
     pending.add(reconcile)
   }
 
-  const unsubscribeEvents = store.subscribeToProcessedEvents(event => {
+  const unsubscribeEvents = store.subscribeToProcessedEvents((event, before) => {
     for (const target of targets) {
       if (!shouldRefetchRelationalFilterQuery(target.servicePath, target.dependencies, event))
         continue
@@ -136,10 +137,10 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
           for (const leaf of leaves()) if (leaf.queryRef.hash() === event.fetchQueryId) return
         }
         queue(target.reconcile)
-      } else if (target.root) {
-        // Only the root has a matcher that can evaluate a projected relation locally.
-        for (const queryId of rootQueryIds()) store.reapplyQuery(queryId, event)
       }
+      // Only the root has a matcher that can evaluate a changed relation locally.
+      if (target.root)
+        for (const queryId of rootQueryIds()) store.reapplyQuery(queryId, event, before)
     }
   })
   const unsubscribeInvalidations = store.subscribeToInvalidations(event => {
@@ -149,18 +150,11 @@ export function subscribeRelationalFilterInvalidations<TMeta extends Record<stri
         queue(target.reconcile)
     }
   })
-  const unsubscribeSettlements = store.subscribeToProjectionSettlements(event => {
-    for (const target of targets) {
-      if (shouldRefetchRelationalFilterQuery(target.servicePath, target.dependencies, event))
-        queue(target.reconcile)
-    }
-  })
 
   return () => {
     pending.clear()
     unsubscribeEvents()
     unsubscribeInvalidations()
-    unsubscribeSettlements()
     for (const release of releases) release()
   }
 }

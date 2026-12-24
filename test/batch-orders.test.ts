@@ -310,13 +310,12 @@ for (const outcome of ['success', 'failure'] as const) {
               await clock.advance(0)
             }
             const needsAnother =
-              queued ||
-              reaction === 'refetch' ||
-              (outcome === 'success' && changed) ||
-              (reaction === 'detach' && outcome === 'failure')
+              queued || reaction === 'refetch' || (reaction === 'detach' && outcome === 'failure')
             t.is(tasks.counts.find, needsAnother ? 3 : 2, label)
             t.is(page.getSnapshot()?.isFetching, false, label)
-            if (needsAnother) t.deepEqual(page.getSnapshot()?.data, [tasks.data[1]], label)
+            // An event the answer missed is applied on top of it, without another request.
+            if (needsAnother || outcome === 'success')
+              t.deepEqual(page.getSnapshot()?.data, [tasks.data[1]], label)
           } finally {
             figbird.dispose()
           }

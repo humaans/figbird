@@ -3,8 +3,7 @@ import type { Adapter, QueryResponse } from '../adapters/adapter.js'
 import type { Clock } from './clock.js'
 import { normalizeError } from './errors.js'
 import type { FetchReason, TraceCause } from './events.js'
-import type { StoreResponse } from './fetchCommit.js'
-import type { FetchEventJournal } from './fetchRebase.js'
+import { isCompleteSetQuery, type StoreResponse } from './liveQuery.js'
 import type { LocalAnswer } from './localQueryRead.js'
 import { queryPolicy } from './queryMaintenance.js'
 import type { QueryTelemetry } from './queryTelemetry.js'
@@ -13,14 +12,12 @@ import {
   type EntityKey,
   type FindQueryConfig,
   type ItemId,
-  type ProcessedCacheEvent,
   type Query,
   type QueryGraphRef,
   type ServiceState,
 } from './queryTypes.js'
 import { computeRetryDelay } from './retryDelay.js'
-import { findInsertIndex } from './windowDecision.js'
-import { isCompleteSetQuery } from './windowMaintenance.js'
+import { findInsertIndex } from './sort.js'
 
 /** Delay before a retry. `attempt` is one-based: 1 is the first retry. */
 export type RetryDelay = number | ((attempt: number, error: Error) => number)
@@ -95,7 +92,6 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   readonly adapter: Adapter<TParams, TMeta, TQuery>
   readonly clock: Clock
   readonly telemetry: QueryTelemetry
-  readonly fetchEventJournal: FetchEventJournal
   flushPendingEvents(serviceName: string): void
   getExecution(queryId: string): FetchExecution | undefined
   getQuery(queryId: string): Query<unknown, TMeta, unknown> | undefined
@@ -105,16 +101,16 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   readLocal(query: Query<unknown, TMeta, unknown>): LocalAnswer<TMeta> | null
   /** The service's sync count now: a server answer requested now is current as of it. */
   syncSeq(serviceName: string): number
-  /** Stamp a request being sent, to order its rows against other confirmations. */
+  /** Stamp a request being sent, and log the changes it may miss until it ends. */
   stampRequest(serviceName: string): number
+  requestEnded(serviceName: string, sentAt: number): void
   markFetching(queryId: string): void
   commitResponse(input: {
     queryId: string
     result: StoreResponse<TMeta>
     source: 'cache' | 'server'
     syncedAt: number | undefined
-    sentAt: number | undefined
-    journalEvents: readonly ProcessedCacheEvent[]
+    sentAt: number
     cause?: TraceCause
   }): void
   discardResponse(queryId: string): void
@@ -125,7 +121,7 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
 /**
  * Owns single-flight fetch dispatch, follow-up coalescing, retry backoff,
  * adapter transport execution (including complete-set `findByIds` lookups),
- * journal cursor bracketing, and per-query fetch stats for `QueryStore`.
+ * and per-query fetch stats for `QueryStore`.
  */
 export class QueryFetchRunner<
   TParams = unknown,
@@ -248,7 +244,7 @@ export class QueryFetchRunner<
       ...(query.desc.method === 'get' ? { resourceId: query.desc.resourceId } : {}),
       params: query.desc.params,
     }
-    const journalCursor = this.#host.fetchEventJournal.begin(trace.serviceName)
+    const sentAt = this.#host.stampRequest(trace.serviceName)
     execution.attempts = (execution.attempts ?? 0) + 1
     const graph = [...graphRefs.values()]
     this.#host.telemetry.emit({
@@ -270,7 +266,6 @@ export class QueryFetchRunner<
     try {
       const local = this.#host.readLocal(query)
       const syncedAt = local ? undefined : this.#host.syncSeq(trace.serviceName)
-      const sentAt = local ? undefined : this.#host.stampRequest(trace.serviceName)
       const answered = await (local?.response ?? this.#fetch(queryId))
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt
@@ -280,14 +275,10 @@ export class QueryFetchRunner<
         this.#host.flushPendingEvents(trace.serviceName)
       const current = this.#host.getQuery(queryId)
       // A local answer is read again at commit: the pending create it came from may
-      // have settled or failed meanwhile. The re-read already reflects every event
-      // and pending write, so it skips journal replay.
+      // have settled or failed meanwhile.
       const refreshedLocal = local && current ? this.#host.readLocal(current) : undefined
       if (current && this.#host.getExecution(queryId) === execution) {
-        const journal = local
-          ? { overflowed: false, events: [] }
-          : this.#host.fetchEventJournal.read(journalCursor)
-        if (journal.overflowed || (local && !refreshedLocal)) {
+        if (local && !refreshedLocal) {
           this.#host.discardResponse(queryId)
         } else {
           const cacheCause = context.causes?.[0]
@@ -297,7 +288,6 @@ export class QueryFetchRunner<
             source: local ? 'cache' : 'server',
             syncedAt,
             sentAt,
-            journalEvents: journal.events,
             ...(cacheCause === undefined ? {} : { cause: cacheCause }),
           })
         }
@@ -355,7 +345,7 @@ export class QueryFetchRunner<
       })
       return isCurrent ? { kind: 'failed', error } : { kind: 'stale' }
     } finally {
-      this.#host.fetchEventJournal.end(journalCursor)
+      this.#host.requestEnded(trace.serviceName, sentAt)
       execution.attempts = (execution.attempts ?? 1) - 1
       this.#host.afterFetchAttempt(trace.serviceName)
     }
@@ -464,7 +454,9 @@ export class QueryFetchRunner<
       if (id === undefined || !unlisted.delete(entityKey(id))) continue
       data.splice(compare ? findInsertIndex(data, item, compare) : data.length, 0, item)
     }
-    return { ...result, data, omissions: { kind: 'removed', ids: missing() } }
+    // Without an order we can't tell where the rows found by ID belong.
+    const unplaced = !compare && data.length > result.data.length
+    return { ...result, data, omissions: { kind: 'removed', ids: missing(), unplaced } }
   }
 
   #recordFetchStats(execution: FetchExecution, entry: QueryFetchHistoryEntry): void {

@@ -1,5 +1,15 @@
 # Figbird Changelog
 
+## 0.28.0
+
+- **Breaking** — A list no longer refetches because another query happened to show a changed row. If a service changes data without sending an event, call `figbird.refetch(service)`.
+- **Breaking** — Edits queued behind a successful remove are always cancelled, even if the ID was created again meanwhile.
+- A row that leaves a full page disappears at once instead of staying until the refetch lands.
+- Lists no longer stay wrong when changes, refetches and your own edits overlap in an unlucky order.
+- A late event can no longer bring back a deleted row.
+- A rejected edit no longer refetches the lists it touched.
+- Large bursts of events use less CPU.
+
 ## 0.27.0
 
 - Gets with request parameters now fetch their own result and refetch on changes to that ID. You can remove `.server()` from these reads.

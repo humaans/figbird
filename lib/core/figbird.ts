@@ -42,7 +42,7 @@ import {
   type QueryNodeClass,
 } from './queryClassification.js'
 export type { ExplainNode, ExplainReport } from './queryClassification.js'
-import { inspectQueryMaintenance } from './windowMaintenance.js'
+import { inspectQueryMaintenance } from './liveQuery.js'
 import { QueryRef } from './queryRef.js'
 import {
   DEFAULT_GC_TIME,

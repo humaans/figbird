@@ -557,7 +557,9 @@ for (const changed of ['unrelated', 'normalized', 'both'] as const)
     for (const ref of [detail, list]) t.teardown(ref.subscribe(() => {}))
     await flushTasks()
     const ack = deferred<{ id: number }>()
-    Object.assign(people, { patch: () => ack.promise, find: offline, get: offline })
+    people.patch = () => ack.promise
+    // Nothing on the client says whether an unrelated change holds the edit. The read does.
+    if (changed !== 'unrelated') Object.assign(people, { find: offline, get: offline })
     const write = figbird.m.people.patch(
       1,
       { name: 'Grace', status: 'active' },
@@ -571,10 +573,11 @@ for (const changed of ['unrelated', 'normalized', 'both'] as const)
     }
     people.emit('patched', concurrent)
     await flushTasks()
+    const expected = { ...concurrent, name: changed === 'unrelated' ? 'Grace' : 'GRACE' }
+    people.data[1] = expected
     ack.resolve({ id: 1 })
     await write
     await flushTasks()
-    const expected = { ...concurrent, name: changed === 'unrelated' ? 'Grace' : 'GRACE' }
     t.deepEqual(detail.getSnapshot().data, expected)
     t.deepEqual(list.getSnapshot().data, [expected])
   })
@@ -670,7 +673,7 @@ test('a first read during an uncached patch cannot erase the accepted edit', asy
   t.teardown(list.subscribe(() => {}))
   await flushTasks()
   t.deepEqual(list.getSnapshot().data, [{ ...ada, name: 'accepted' }])
-  people.find = offline
+  people.data[1] = { ...ada, name: 'accepted' }
   ack.resolve({ id: 1 })
   await write
   await flushTasks()
@@ -723,9 +726,8 @@ for (const reader of ['get', 'list', 'both'] as const)
       let gets = 0,
         finds = 0
       Object.assign(people, {
-        get: async () => (++gets <= 2 ? stale : offline()),
-        find: async () =>
-          ++finds <= 2 ? { data: [stale], total: 1, limit: 10, skip: 0 } : offline(),
+        get: async () => (++gets, stale),
+        find: async () => (++finds, { data: [stale], total: 1, limit: 10, skip: 0 }),
         patch: async () => ({ id: 1, name: 'Grace', updatedAt: 3 }),
       })
       await figbird.m.people.patch(
@@ -736,8 +738,9 @@ for (const reader of ['get', 'list', 'both'] as const)
       await flushTasks()
       if (reader !== 'list') t.deepEqual(detail.getSnapshot().data, { ...original, name: 'Grace' })
       if (reader !== 'get') t.deepEqual(list.getSnapshot().data, [{ ...original, name: 'Grace' }])
-      t.is(gets, reader === 'list' ? 0 : 2)
-      t.is(finds, reader === 'get' ? 0 : 2)
+      // A failed read like any other, so the client's retry setting decides what follows.
+      t.is(gets, reader === 'list' ? 0 : 1)
+      t.is(finds, reader === 'get' ? 0 : 1)
       const failure = reader === 'list' ? list.getSnapshot().error : detail.getSnapshot().error
       t.regex(failure?.message ?? '', /older row/)
       t.false(figbird.getState().get('people')?.entities.has('1'))
@@ -814,11 +817,9 @@ for (const batch of [false, true])
     await flushTasks()
     const reply = { id: 1, name: 'computed', updatedAt: 3 }
     const stale = { ...ada, name: 'older', updatedAt: 2 }
-    let reads = 0
     Object.assign(people, {
       create: async () => (batch ? [reply] : reply),
-      find: async () =>
-        ++reads <= 2 ? { data: [stale], total: 1, limit: 10, skip: 0 } : offline(),
+      find: async () => ({ data: [stale], total: 1, limit: 10, skip: 0 }),
     })
     const opts = { params: { query: { $select: ['id', 'name', 'updatedAt'] } } }
     if (batch) await figbird.m.people.create([ada], opts)
@@ -912,15 +913,14 @@ for (const batch of [false, true])
     Object.assign(people, {
       create: async () => [reply],
       patch: async () => reply,
-      find: async () =>
-        ++reads <= 2 ? { data: [stale], total: 1, limit: 10, skip: 0 } : offline(),
+      find: async () => (++reads, { data: [stale], total: 1, limit: 10, skip: 0 }),
     })
     const opts = { params: { query: { $select: ['id', 'name', 'updatedAt'] } } }
     if (batch) await figbird.m.people.confirmed.create([{ ...ada, name: 'Grace' }], opts)
     else await figbird.m.people.confirmed.patch(1, { name: 'Grace' }, opts)
     await flushTasks()
     t.deepEqual(list.getSnapshot().data, batch ? [] : [original])
-    t.is(reads, 2)
+    t.is(reads, 1)
     t.regex(list.getSnapshot().error?.message ?? '', /older row/)
     people.emit(batch ? 'created' : 'patched', saved)
     await flushTasks()

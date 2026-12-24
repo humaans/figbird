@@ -590,8 +590,8 @@ test('id contract: keyed optimistic mutations serialize and rebase over each ack
   t.false(latest?.data?.some(n => n.id === 99))
   t.is(
     feathers.service('notes').counts.find,
-    initialFindCount + 1,
-    'the server window reconciles once after the lane drains',
+    initialFindCount + 4,
+    'the server window is read once for each change the server confirmed',
   )
 })
 
@@ -658,7 +658,7 @@ test('id contract: a failed optimistic create rolls the item back out of the cac
   createGate.reject(new Error('rejected'))
   await Promise.all([rejectedCreate, cancelledPatch])
   await waitForEmissions()
-  t.is(detail.getSnapshot().error?.message, 'Item with id 77 not found')
+  t.is(detail.getSnapshot().error?.message, 'Item 77 has been removed')
   t.false(latest?.data?.some(note => note.id === 77))
   t.is(latest?.data?.length, 2)
   t.is(patchCalls, 0)

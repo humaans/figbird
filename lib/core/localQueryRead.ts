@@ -1,6 +1,5 @@
 import type { QueryResponse } from '../adapters/adapter.js'
 import { queryPolicy } from './queryMaintenance.js'
-import { commitQuery } from './queryRows.js'
 import type { SyncLedger } from './syncLedger.js'
 import {
   entityKey,
@@ -159,27 +158,6 @@ export function readLocal<TMeta extends Record<string, unknown>>(
     return null
   }
   return { response: { data: cached.entity } as QueryResponse<unknown, TMeta | undefined> }
-}
-
-/** Commit a local answer onto `query`. */
-export function commitLocalAnswer<TMeta extends Record<string, unknown>>(
-  service: ServiceState<TMeta>,
-  query: Query<unknown, TMeta, unknown>,
-  answer: LocalAnswer<TMeta>,
-): 'changed' | 'unchanged' {
-  const { data } = answer.response
-  if (query.state.status === 'success' && query.state.data === data) return 'unchanged'
-  commitQuery(service, {
-    ...query,
-    state: {
-      status: 'success',
-      data,
-      meta: query.state.meta,
-      isFetching: query.state.isFetching,
-      error: null,
-    },
-  })
-  return 'changed'
 }
 
 function localFindOrder<TMeta extends Record<string, unknown>>(

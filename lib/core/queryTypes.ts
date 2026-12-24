@@ -75,8 +75,6 @@ interface CacheEventBase {
   type: EventType
   item: unknown
   cause?: TraceCause
-  /** A late create establishes membership without proving the row is new. */
-  membershipOnly?: true
 }
 
 export type OptimisticOverlayEntry = { kind: 'upsert'; item: unknown } | { kind: 'delete' }
@@ -88,6 +86,8 @@ export type QueuedEvent = CacheEventBase & {
   fetchQueryId?: string
   /** For a fetched row, the replica's stamp of the request that returned it. */
   sentAt?: number
+  /** For a reply, whether the row changed while the write was out. */
+  changed?: boolean
 }
 
 // A live change reached all queries. A fetch only established membership for
@@ -113,19 +113,6 @@ interface ProcessedEventBase extends CacheEventBase {
 /** An optimistic entity change after cache application. */
 export type ProcessedProjectionEvent = ProcessedEventBase & {
   mode: 'optimistic'
-  mutationLaneKey: string
-  /** Available to relationship filters while the batch is being delivered. */
-  beforeBatch?: PreviousRows
-  /** The confirmed row before this change, even when a reply replaced it. */
-  confirmedItem?: unknown
-  /** Rows this write actually hid, scoped to the list answer it edited. */
-  hiddenMembers?: WeakMap<
-    QueryMaintenance,
-    {
-      sentAt: number | undefined
-      positions: Map<EntityKey, { index: number; gap?: unknown }>
-    }
-  >
 }
 
 /** A server, optimistic, or explicitly local entity change after cache application. */
@@ -233,6 +220,12 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
    * them, and answers no other read.
    */
   serverDecided?: boolean | undefined
+  /** The server's last answer with every confirmed change since. Pending edits are not in it. */
+  answer?: QueryAnswer<TMeta> | undefined
+  /** The rows on screen include pending edits. */
+  edited?: boolean | undefined
+  /** A pending edit to a related row can move this query's rows. */
+  relatedEdits?: boolean | undefined
   /** Rows hidden since the server answered. A short page need not be the last page. */
   hiddenRows?: number | undefined
   maintenance: QueryMaintenance
@@ -243,8 +236,17 @@ export interface Query<T = unknown, TMeta = Record<string, unknown>, TQuery = un
   readonly rows: QueryRows
   /** Epoch ms of the last successful fetch — the seed of staleness decisions. */
   fetchedAt?: number
-  /** Replica stamp of the request that established this query's membership. */
-  membershipSentAt?: number | undefined
+}
+
+export interface QueryAnswer<TMeta = Record<string, unknown>> {
+  rows: readonly unknown[]
+  meta: TMeta
+  /** Replica stamp of the request. */
+  sentAt: number
+  /** Rows a page lost since, which only the server can refill. */
+  hidden: number
+  /** A get whose row was deleted. */
+  removed?: boolean
 }
 
 /**

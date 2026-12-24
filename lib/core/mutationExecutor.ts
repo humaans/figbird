@@ -9,7 +9,6 @@ import {
   type MutationLane,
   type MutationOutcome,
   type LaneSettlement,
-  type ReleasedLaneEffects,
 } from './mutationLanes.js'
 import { MutationTracker, type MutationActivity } from './mutationTracker.js'
 import {
@@ -26,8 +25,8 @@ import {
   type CreateMutationDescriptor,
   type Event,
   type TraceCause,
+  type EntityKey,
   type ProcessedProjectionEvent,
-  type ProcessedServerEvent,
 } from './queryTypes.js'
 
 type MutationAdapter = Pick<Adapter, 'mutate' | 'transaction' | 'getId' | 'isItemStale'>
@@ -38,15 +37,8 @@ export interface MutationCache {
   ingest(serviceName: string, event: Event, cause?: TraceCause): void
   invalidate(serviceName: string, ids: readonly ItemId[] | undefined, cause?: TraceCause): void
   project(change: ProcessedProjectionEvent | null, immediate: boolean, cause?: TraceCause): void
-  settle(
-    settlement: Pick<
-      LaneSettlement<QueuedMutation>,
-      'authoritativeEvent' | 'visibleEvent' | 'recheck'
-    >,
-    cause?: TraceCause,
-  ): void
+  settle(settlement: LaneSettlement<QueuedMutation>, cause?: TraceCause): void
   flush(): void
-  release(effects: ReleasedLaneEffects): void
   prune(serviceName: string): void
 }
 
@@ -166,24 +158,8 @@ export class MutationExecutor {
     return this.#mutationLanes.hasOptimisticCreate(serviceName, id)
   }
 
-  rebase(event: ProcessedServerEvent, previousVisible: unknown) {
-    return this.#mutationLanes.rebase(event, previousVisible)
-  }
-
-  overlayEvents(serviceName: string): ProcessedProjectionEvent[] {
-    return this.#mutationLanes.overlayEvents(serviceName)
-  }
-
-  rechecking(serviceName: string, id: ItemId, queryId: string): void {
-    this.#mutationLanes.rechecking(serviceName, id, queryId)
-  }
-
-  deferQueryIds(laneKey: string, queryIds: Iterable<string>): boolean {
-    return this.#mutationLanes.deferQueryIds(laneKey, queryIds)
-  }
-
-  deferProjection(laneKey: string, event: ProcessedProjectionEvent): boolean {
-    return this.#mutationLanes.deferProjection(laneKey, event)
+  reproject(serviceName: string, key: EntityKey, previous: unknown) {
+    return this.#mutationLanes.reproject(serviceName, key, previous)
   }
 
   /** Whether the configured adapter promises atomic multi-mutation commits. */
@@ -432,14 +408,12 @@ export class MutationExecutor {
           itemId,
           item,
           previousItem: replica.getBase(itemId) ?? null,
-          previousSource: replica.sourceOf(itemId),
-          mutationLaneKey: this.#mutationLanes.keyFor(serviceName, id),
         }
         if (type === 'created') {
           if (!replica.stageBatchCreate(event)) continue
         } else {
           if (!replica.settleBatchCreate(itemId, item, 'rejected')) continue
-          this.#mutationLanes.rebaseAfterRejectedCreate(serviceName, id)
+          this.#mutationLanes.reproject(serviceName, itemId)
         }
         this.#cache.project(event, false, cause)
       }
@@ -752,7 +726,7 @@ export class MutationExecutor {
     lanes: Set<MutationLane>,
   ): void {
     if (!entry.attempt.pending) return
-    const settlement = this.#mutationLanes.abort(lane, entry, error)
+    const settlement = this.#mutationLanes.settle(lane, entry, { ok: false, error })
     if (settlement) this.#applyLaneSettlement(lane, entry, { ok: false, error }, settlement, lanes)
     entry.attempt.cancel(error)
   }
@@ -763,7 +737,7 @@ export class MutationExecutor {
 
     const entry = this.#mutationLanes.takeNext(lane)
     if (!entry) {
-      this.#releaseMutationLane(lane)
+      this.#mutationLanes.release(lane)
       return
     }
     if (entry.transaction) {
@@ -833,7 +807,7 @@ export class MutationExecutor {
 
     for (const { lane, entry } of transaction.entries) {
       const outcome = { ok: false, error } as const
-      const settlement = this.#mutationLanes.abort(lane, entry, error)
+      const settlement = this.#mutationLanes.settle(lane, entry, { ok: false, error })
       if (settlement) {
         this.#applyLaneSettlement(lane, entry, outcome, settlement, lanes)
       }
@@ -898,7 +872,7 @@ export class MutationExecutor {
     if (!entry.attempt.cancel(error)) return
     this.#applyReceivedEvents()
     const lanes = new Set([lane])
-    const settlement = this.#mutationLanes.abort(lane, entry, error)
+    const settlement = this.#mutationLanes.settle(lane, entry, { ok: false, error })
     if (settlement) {
       this.#applyLaneSettlement(lane, entry, { ok: false, error }, settlement, lanes, cause)
     } else {
@@ -977,13 +951,6 @@ export class MutationExecutor {
       )
       this.#abortReferencingWrites(lane, queued, lanes)
     }
-  }
-
-  #releaseMutationLane(lane: MutationLane): void {
-    const effects = this.#mutationLanes.release(lane)
-    if (!effects) return
-
-    this.#cache.release(effects)
   }
 
   /**

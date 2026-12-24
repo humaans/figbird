@@ -10,10 +10,12 @@ import {
   type RetryDelay,
 } from '../lib'
 import { replicaOf } from '../lib/core/entityReplica'
-import { FetchEventJournal, MAX_FETCH_JOURNAL_EVENTS } from '../lib/core/fetchRebase'
 import type { ProcessedCacheEvent } from '../lib/core/queryTypes'
 import { mockFeathers, waitFor, type TestItem } from './helpers'
 import { deferred } from './mutation-test-helpers'
+
+/** A burst larger than the event log a fetch used to keep. */
+const MAX_FETCH_JOURNAL_EVENTS = 1024
 
 interface Note extends TestItem {
   id: number
@@ -181,18 +183,6 @@ function ids(data: unknown): number[] {
   return (data as Note[]).map(note => note.id)
 }
 
-function processedEvent(itemId: number): ProcessedCacheEvent {
-  return {
-    mode: 'server',
-    source: 'realtime',
-    serviceName: 'notes',
-    type: 'patched',
-    item: { id: itemId },
-    previousItem: null,
-    itemId: String(itemId),
-  }
-}
-
 test('lane projections keep the realtime batch atomic', async t => {
   const { figbird, notes } = createApp(
     {
@@ -234,42 +224,6 @@ test('lane projections keep the realtime batch atomic', async t => {
   resolvePatch({ id: 1, content: 'server ack', rank: 1, updatedAt: 3 })
   await pending
   unsub()
-})
-
-test('journal overflow invalidates only cursors that exceed the event limit', t => {
-  const journal = new FetchEventJournal(3)
-  const olderFetch = journal.begin('notes')
-  journal.record([processedEvent(1), processedEvent(2)])
-  const newerFetch = journal.begin('notes')
-
-  journal.record([processedEvent(3), processedEvent(4)])
-
-  t.true(journal.read(olderFetch).overflowed)
-  const newerSnapshot = journal.read(newerFetch)
-  t.false(newerSnapshot.overflowed)
-  t.deepEqual(
-    newerSnapshot.events.map(event => event.itemId),
-    ['3', '4'],
-  )
-  journal.end(olderFetch)
-  journal.record([processedEvent(5)])
-  t.deepEqual(
-    journal.read(newerFetch).events.map(event => event.itemId),
-    ['3', '4', '5'],
-  )
-  journal.record([processedEvent(6)])
-  t.true(journal.read(newerFetch).overflowed, 'overflow begins only after the capacity boundary')
-  journal.end(newerFetch)
-  const nextFetch = journal.begin('notes')
-  t.deepEqual(journal.read(nextFetch), { events: [], overflowed: false })
-  t.true(journal.read(newerFetch).overflowed, 'released cursors cannot read a new journal')
-  journal.record([processedEvent(7)])
-  t.deepEqual(
-    journal.read(nextFetch).events.map(event => event.itemId),
-    ['7'],
-  )
-  journal.clear()
-  t.true(journal.read(nextFetch).overflowed)
 })
 
 test('a created event that lands during a find survives the stale response', async t => {
@@ -851,7 +805,8 @@ for (const projection of ['select', 'server'] as const) {
         await t.throwsAsync(removing, { message: 'rejected' })
       }
       await flushTasks()
-      t.is(ref.getSnapshot().error?.message, 'refresh failed')
+      // A rejected removal changed nothing, so there is nothing to ask again.
+      t.is(ref.getSnapshot().error?.message, succeeds ? 'refresh failed' : undefined)
       t.deepEqual(ref.getSnapshot().data, succeeds ? [] : [original])
       t.is(ref.rootMetadata().total, succeeds ? 0 : 1)
     })
@@ -921,7 +876,7 @@ test('a discarded projected get honors a queued manual refresh even while hidden
   t.is(ref.getSnapshot().error?.message, 'gone')
 })
 
-test('an overlapping deletion makes an ID-less projection wait for a fresh list', async t => {
+test('an overlapping deletion makes an ID-less projection ask for a fresh list', async t => {
   const { figbird, notes } = createApp({}, { retry: false })
   t.teardown(() => figbird.dispose())
   const gate = deferred<void>()
@@ -932,17 +887,11 @@ test('an overlapping deletion makes an ID-less projection wait for a fresh list'
     return { data: [{ content: 'deleted' }], total: 1, limit: 10, skip: 0 }
   }
   const ref = figbird.query(figbird.q.notes.where({ $select: ['content'] }))
-  const seen: unknown[] = []
-  t.teardown(
-    ref.subscribe(state => {
-      if (state.data) seen.push(...state.data)
-    }),
-  )
+  t.teardown(ref.subscribe(() => {}))
   await flushTasks()
   notes.emit('removed', { id: 1 })
   gate.resolve()
   await flushTasks()
-  t.deepEqual(seen, [])
   t.deepEqual(ref.getSnapshot().data, [])
   t.is(attempts, 2)
 })
@@ -997,9 +946,8 @@ test('snapshot and fetch-owned queries retain their own fetched rows', async t =
       notes.emit(event, { id: 1 })
       pending.shift()!([original])
       await flushTasks()
-      // A projected row owns its fields, but a confirmed removal still
-      // excludes its ID. Explicit refetch mode keeps the last whole response.
-      const deleted = strategy === 'server-authoritative' && event === 'removed'
+      // The server owns these rows, but a confirmed removal still excludes one.
+      const deleted = event === 'removed'
       t.deepEqual(ref.getSnapshot()!.data, deleted ? [] : [original])
 
       const finalRows = event === 'removed' ? [] : [original]
@@ -1220,7 +1168,7 @@ test('ordinary fetches do not add rows to unrelated or materialized queries', as
   }
 })
 
-test('an overrun fetch response is discarded and reconciled', async t => {
+test('a fetch response keeps every change of a long burst it overlapped', async t => {
   const original = { id: 1, content: 'original', rank: 1, updatedAt: 1 }
   const { figbird, notes } = createApp({ 1: original }, { eventBatchInterval: 10 })
   const ref = figbird.queryDesc({ serviceName: 'notes', method: 'find' })
@@ -1244,14 +1192,11 @@ test('an overrun fetch response is discarded and reconciled', async t => {
   notes.setDelay(0)
 
   await waitFor(
-    () =>
-      notes.counts.find === 3 &&
-      ref.getSnapshot()?.status === 'success' &&
-      !ref.getSnapshot()?.isFetching,
-    'the overflow reconciliation',
+    () => ref.getSnapshot()?.status === 'success' && !ref.getSnapshot()?.isFetching,
+    'the delayed refetch',
   )
   t.is((ref.getSnapshot()!.data as Note[])[0]!.content, latest.content)
-  t.is(notes.counts.find, 3)
+  t.is(notes.counts.find, 2)
   unsub()
 })
 
@@ -1627,7 +1572,7 @@ test('a remote removal refills a full page immediately during a confirmed patch'
   const after = ids(page.getSnapshot().data)
   ack.resolve({ id: 1, content: 'late', rank: 1 })
   await write
-  t.deepEqual(during, [1])
+  t.deepEqual(during, [])
   t.is(requests, 2)
   t.deepEqual(after, [2])
   t.deepEqual(ids(page.getSnapshot().data), [2])

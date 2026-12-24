@@ -3926,7 +3926,7 @@ it('useQuery: limited sorted relation refetches its server window after a visibl
     'true',
     'a relation-only revalidation contributes to graph isFetching',
   )
-  t.is($('.company')!.getAttribute('data-people'), 'Alice,Bob')
+  t.is($('.company')!.getAttribute('data-people'), 'Alice')
 
   await flush(() => new Promise(resolve => setTimeout(resolve, 50)))
 

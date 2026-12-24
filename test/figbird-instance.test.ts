@@ -3,13 +3,15 @@ import { flushTasks, TestClock } from './clock.js'
 import test from 'ava'
 import { FeathersAdapter } from '../lib/adapters/feathers'
 import { Figbird } from '../lib/core/figbird'
-import { MAX_FETCH_JOURNAL_EVENTS } from '../lib/core/fetchRebase'
 import { MAX_RETAINED_UNREFERENCED_ENTITIES } from '../lib/core/queryStore'
 import { createSchema, service } from '../lib/core/schema'
 import { systemClock, type Clock } from '../lib/core/clock'
 import { sameValue } from '../lib/core/valueEquality'
 import type { FindResult } from '../lib/testing'
 import { mockFeathers } from './helpers'
+
+/** A burst larger than the event log a fetch used to keep. */
+const MAX_FETCH_JOURNAL_EVENTS = 1024
 
 interface Note {
   id: number

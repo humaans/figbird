@@ -75,7 +75,7 @@ for (const author of [1, 2, 3]) {
       await clock.advance(0)
       t.deepEqual(ids(), [1])
       t.is(list.rootMetadata().total, 1)
-      if (author === 2) t.is(docs.counts.find, 2, 'the server confirms the omitted row stays out')
+      t.is(docs.counts.find, 1)
     },
   )
 }
