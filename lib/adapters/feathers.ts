@@ -196,7 +196,7 @@ interface PendingGet {
   reject(error: unknown): void
 }
 
-/** Upper bound on ids per `findByIds` request, keeping REST URLs under length limits. */
+/** Upper bound on ids per batched request, keeping REST URLs under length limits. */
 const FIND_BY_IDS_CHUNK_SIZE = 100
 
 const defaultIdField: IdExtractor = item => {
@@ -507,7 +507,6 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   #isInvalidationEvent: ((event: RealtimeEventContext) => boolean) | undefined
   #connectionEvents: ConnectionEventsSubscriber | undefined
   transaction?: Adapter['transaction']
-  findByIds?: Adapter['findByIds']
 
   /**
    * Helper to merge query parameters while maintaining type safety
@@ -567,12 +566,6 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     if (transactions) {
       this.transaction = operations => transactions(this.feathers, operations)
     }
-    // Rows can be queried by id only through a named field; the default reads `id`
-    // (or `_id`) and queries `id`.
-    const [idQueryField] = this.#idFieldNames
-    if (idQueryField !== undefined) {
-      this.findByIds = (serviceName, ids) => this.#findByIds(serviceName, idQueryField, ids)
-    }
   }
 
   isInvalidationEvent(event: RealtimeEventContext, current?: unknown): boolean {
@@ -614,7 +607,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     }
     const batch =
       options?.allowFindByIds !== false &&
-      this.findByIds &&
+      this.#idFieldNames.size > 0 &&
       isPlainGet(params) &&
       this.#batchGets(serviceName)
     const res = batch
@@ -664,7 +657,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     const found = new Map<string, unknown>()
     if (batch.size > 1) {
       try {
-        for (const row of await this.findByIds!(serviceName, [...batch.keys()])) {
+        for (const row of await this.#findByIds(serviceName, [...batch.keys()])) {
           const id = this.getId(row)
           if (id !== undefined) found.set(String(id), row)
         }
@@ -799,8 +792,7 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
   /**
    * Offset services are read page by page by `$skip`, best effort: a write landing
    * between pages shifts the offsets. A create repeats a row, dropped here by id; a
-   * remove steps over one, which the store looks up (`findByIds`) before reading it
-   * as removed. A page that adds no new rows ends the walk unless the total says
+   * remove lowers the total, and the walk steps back over the gap. A page that adds no new rows ends the walk unless the total says
    * rows remain past it (a page's worth of creates landed ahead of the offset), so a
    * service ignoring `$skip` or `$limit` still can't page forever.
    */
@@ -831,6 +823,13 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
         serviceName,
         this.#mergeQueryParams(baseParams, { $skip }),
       )
+      // Rows deleted since the last page moved the rest up. Step back over the gap.
+      const removed = result.meta.total - meta.total
+      if ($skip > 0 && meta.total >= 0 && removed > 0) {
+        result.meta = { ...result.meta, ...meta }
+        $skip = Math.max(0, $skip - removed)
+        continue
+      }
 
       result.meta = { ...result.meta, ...meta }
       let progressed = false
@@ -858,11 +857,10 @@ export class FeathersAdapter<TQuery = Record<string, unknown>> implements Adapte
     }
   }
 
-  async #findByIds(
-    serviceName: string,
-    idQueryField: string,
-    ids: readonly (string | number)[],
-  ): Promise<unknown[]> {
+  async #findByIds(serviceName: string, ids: readonly (string | number)[]): Promise<unknown[]> {
+    // The default reads `id` (or `_id`) and queries `id`.
+    const [idQueryField] = this.#idFieldNames
+    if (idQueryField === undefined) return []
     const chunks: (string | number)[][] = []
     for (let i = 0; i < ids.length; i += FIND_BY_IDS_CHUNK_SIZE) {
       chunks.push(ids.slice(i, i + FIND_BY_IDS_CHUNK_SIZE))

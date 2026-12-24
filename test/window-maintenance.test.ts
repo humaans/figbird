@@ -3,7 +3,7 @@ import { FeathersAdapter } from '../lib/adapters/feathers'
 import { Figbird } from '../lib/core/figbird'
 import { createSchema, service } from '../lib/core/schema'
 import { compareValues, type ValueComparator } from '../lib/core/sort'
-import { mockFeathers } from './helpers'
+import { mockFeathers, waitFor } from './helpers'
 import { flushTasks } from './clock'
 import { deferred } from './mutation-test-helpers'
 
@@ -41,11 +41,13 @@ function createApp({
   defaultSort,
   compare,
   defaultLimit,
+  retryDelay,
 }: {
   defaultSort?: Record<string, 1 | -1>
   compare?: ValueComparator
   /** The server's page size for finds without a `$limit` (`paginate.default`). */
   defaultLimit?: number
+  retryDelay?: number
 } = {}) {
   const feathers = mockFeathers(
     { notes: { data: seed() } },
@@ -60,6 +62,7 @@ function createApp({
     schema,
     adapter,
     eventBatchInterval: 0,
+    ...(retryDelay === undefined ? {} : { retryDelay }),
     reconcileCooldown: 0,
     ...(defaultSort ? { defaultSort } : {}),
     ...(compare ? { compare } : {}),
@@ -178,14 +181,13 @@ test('local edits change only the edited membership and keep totals exact', asyn
 const relatedPatch = {
   mode: 'optimistic',
   serviceName: 'authors',
-  mutationLaneKey: 'authors/1',
   type: 'patched',
   itemId: '1',
   item: { id: 1, active: true },
   previousItem: { id: 1, active: false },
 } as const
 
-test('query reapply routes server-maintained queries to reconciliation', async t => {
+test('a related change leaves the rows of a server-maintained query alone', async t => {
   const { figbird, notes } = createApp()
   const ref = figbird.queryDesc(
     { serviceName: 'notes', method: 'find' },
@@ -195,9 +197,11 @@ test('query reapply routes server-maintained queries to reconciliation', async t
   await settle()
   const findCount = notes.counts.find
 
-  figbird.queryStore.reapplyQuery(ref.details().queryId, relatedPatch)
+  const before = ref.getSnapshot()?.data
+  figbird.queryStore.reapplyQuery(ref.details().queryId, relatedPatch, new Map())
   await settle()
-  t.is(notes.counts.find, findCount + 1)
+  t.is(ref.getSnapshot()?.data, before)
+  t.is(notes.counts.find, findCount, 'the relational query decides when to ask again')
   unsub()
 })
 
@@ -299,7 +303,7 @@ test('removal of a visible row from a full window refetches', async t => {
   unsub()
 })
 
-test('a full page keeps its rows until the refetch a removal or filter-out caused lands', async t => {
+test('a full page drops a row that left at once and refills when the refetch lands', async t => {
   for (const change of ['remove', 'filter out'] as const) {
     const { figbird, notes } = createApp()
     const { texts, total, unsub } = await watch(figbird, {
@@ -318,12 +322,12 @@ test('a full page keeps its rows until the refetch a removal or filter-out cause
     if (change === 'remove') serverRemove(notes, 2)
     else serverPatch(notes, { id: 2, text: 'b', rank: 2, tag: 'y', updatedAt: 2 })
     await settle()
-    t.deepEqual(texts(), ['a', 'b', 'c'], `${change}: the page is unchanged while it asks`)
-    t.is(total(), 4)
+    t.deepEqual(texts(), ['a', 'c'], `${change}: the row is gone while the page asks`)
+    t.is(total(), 3)
 
     release()
     await settle()
-    t.deepEqual(texts(), ['a', 'c', 'd'], `${change}: the new page replaces it whole`)
+    t.deepEqual(texts(), ['a', 'c', 'd'], `${change}: the next row fills the gap`)
     t.is(total(), 3)
     unsub()
   }
@@ -659,7 +663,7 @@ test('server page cap: .all() drains every page and stays complete', async t => 
   unsub()
 })
 
-test('server page cap: query reapply reconciles instead of rebuilding from the entity cache', async t => {
+test('server page cap: a related change does not rebuild the page from the row cache', async t => {
   const { figbird, notes } = createApp({ defaultLimit: 2 })
   const ref = figbird.queryDesc(
     { serviceName: 'notes', method: 'find', params: { query: { tag: 'x' } } },
@@ -674,13 +678,13 @@ test('server page cap: query reapply reconciles instead of rebuilding from the e
     .get('notes')!
     .entities.set('4', { id: 4, text: 'd', rank: 4, tag: 'x', updatedAt: 1 })
 
-  figbird.queryStore.reapplyQuery(ref.details().queryId, relatedPatch)
+  figbird.queryStore.reapplyQuery(ref.details().queryId, relatedPatch, new Map())
   t.deepEqual(
     ((ref.getSnapshot()?.data ?? []) as Note[]).map(note => note.text),
     ['a', 'b'],
   )
   await settle()
-  t.is(notes.counts.find, finds + 1)
+  t.is(notes.counts.find, finds)
   unsub()
 })
 
@@ -722,8 +726,8 @@ test('server page cap: in-flight removal replayed onto a capped page removes the
   t.deepEqual(snapshots[0], { ids: [2], total: 3 })
 })
 
-test('server page cap: two lagging responses keep the last good page until a retry succeeds', async t => {
-  const { figbird, notes } = createApp({ defaultLimit: 2 })
+test('server page cap: a lagging response is a failed read that leaves the page as it was', async t => {
+  const { figbird, notes } = createApp({ defaultLimit: 2, retryDelay: 20 })
   t.teardown(() => figbird.dispose())
   const ref = figbird.queryDesc(
     { serviceName: 'notes', method: 'find', params: { query: { tag: 'x' } } },
@@ -734,16 +738,14 @@ test('server page cap: two lagging responses keep the last good page until a ret
   const before = ref.getSnapshot()?.data
   t.deepEqual(before, [seed()[1], seed()[2]])
   const newer = { ...seed()[1]!, tag: 'other', updatedAt: 5 }
-  // The socket is ahead of the endpoint. Neither of its next two answers
-  // can fill the hole without displaying an item outside the filter.
+  // The socket is ahead of the endpoint, whose next answer still holds the row that left.
   notes.emit('patched', newer)
   await flushTasks()
-  t.is(notes.counts.find, 3)
-  t.deepEqual(ref.getSnapshot()?.data, before)
-  t.regex(ref.getSnapshot()?.error?.message ?? '', /older row/)
+  t.is(notes.counts.find, 2)
+  t.deepEqual(ref.getSnapshot()?.data, [seed()[2]])
+  t.true(ref.getSnapshot()?.isFetching, 'and tries again')
   notes.data[1] = newer
-  ref.refetch()
-  await flushTasks()
+  await waitFor(() => !ref.getSnapshot()?.isFetching, 'the retry')
   t.is(ref.getSnapshot()?.error, null)
   t.deepEqual(ref.getSnapshot()?.data, [seed()[2], seed()[3]])
   t.is(ref.getSnapshot()?.meta.total, 3)

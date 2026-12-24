@@ -250,7 +250,7 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
     if (!sleptPastStaleTime) return
 
     const queries = this.#activePendingReconciliationQueries().filter(
-      query => !reconciled.has(query.queryId),
+      queryId => !reconciled.has(queryId),
     )
     this.#refetchActiveQueries(queries, this.#host.telemetry.cause('visibility'))
   }
@@ -324,8 +324,8 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
     )
   }
 
-  #activePendingReconciliationQueries(): Array<{ queryId: string; force: boolean }> {
-    const queries: Array<{ queryId: string; force: boolean; get: boolean }> = []
+  #activePendingReconciliationQueries(): string[] {
+    const queries: string[] = []
     for (const service of this.#host.getState().values()) {
       for (const query of service.queries.values()) {
         if (
@@ -333,24 +333,17 @@ export class QueryConnectionCoordinator<TMeta extends Record<string, unknown>> {
           this.#reconcilesAfterMissedEvents(query) &&
           this.#host.listenerCount(query.queryId) > 0
         ) {
-          queries.push({ queryId: query.queryId, force: false, get: query.desc.method === 'get' })
+          queries.push(query.queryId)
         }
       }
     }
-    // Finds first: a get whose row one of them brings back needs no request.
-    return queries.sort((a, b) => Number(a.get) - Number(b.get))
+    return queries
   }
 
-  #refetchActiveQueries(
-    queries: readonly { queryId: string; force: boolean }[],
-    cause?: TraceCause,
-  ): void {
+  #refetchActiveQueries(queries: readonly string[], cause?: TraceCause): void {
     // Every query here is already owed, or its service was just invalidated.
-    for (const query of queries) {
-      this.#host.reconciliation.request(query.queryId, {
-        force: query.force,
-        ...(cause === undefined ? {} : { causes: [cause] }),
-      })
+    for (const queryId of queries) {
+      this.#host.reconciliation.request(queryId, cause === undefined ? {} : { causes: [cause] })
     }
   }
 

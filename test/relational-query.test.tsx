@@ -2282,8 +2282,8 @@ it('realtime: relation-path filters match root events through cached relations',
 
   t.is(
     feathers.service('documents').counts.find,
-    findCountBeforeInvalidation + 2,
-    'invalidation should refetch the graph once, then once more after its cache refresh',
+    findCountBeforeInvalidation + 1,
+    'an invalidation refetches the graph once, whatever its relations read',
   )
   t.deepEqual(
     figbird.getState().get('orgUnits')!.entities.get('2'),
@@ -3926,7 +3926,7 @@ it('useQuery: limited sorted relation refetches its server window after a visibl
     'true',
     'a relation-only revalidation contributes to graph isFetching',
   )
-  t.is($('.company')!.getAttribute('data-people'), 'Alice,Bob')
+  t.is($('.company')!.getAttribute('data-people'), 'Alice')
 
   await flush(() => new Promise(resolve => setTimeout(resolve, 50)))
 

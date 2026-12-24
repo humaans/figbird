@@ -1,6 +1,5 @@
 import type { QueryResponse } from '../adapters/adapter.js'
 import { queryPolicy } from './queryMaintenance.js'
-import { commitQuery } from './queryRows.js'
 import type { SyncLedger } from './syncLedger.js'
 import {
   entityKey,
@@ -119,29 +118,6 @@ function* rowOwners<TMeta extends Record<string, unknown>>(
   }
 }
 
-type GetRefresh = { kind: 'confirmed'; at: number } | { kind: 'wait' } | { kind: 'fetch' }
-
-/** A pending find can save a get only if it already holds that row. */
-export function planGetRefresh<TMeta extends Record<string, unknown>>(
-  query: Query<unknown, TMeta, unknown>,
-  ctx: LocalReadContext<TMeta>,
-  hasRequest: (queryId: string) => boolean,
-): GetRefresh {
-  if (query.state.status !== 'success' || query.state.error !== null) return { kind: 'fetch' }
-  const cached = cachedGetRow(query, ctx)
-  if (!cached) return { kind: 'fetch' }
-  let confirmedAt: number | undefined
-  let waiting = false
-  for (const owner of rowOwners(cached.service, cached.id)) {
-    if (owner.queryId === query.queryId) continue
-    const at = ctx.sync.answeredSince(query.desc.serviceName, owner.queryId, query.queryId)
-    if (at !== undefined && (confirmedAt === undefined || at > confirmedAt)) confirmedAt = at
-    if (owner.desc.method === 'find' && hasRequest(owner.queryId)) waiting = true
-  }
-  if (confirmedAt !== undefined) return { kind: 'confirmed', at: confirmedAt }
-  return waiting ? { kind: 'wait' } : { kind: 'fetch' }
-}
-
 /**
  * Answer a get from a row the client created and the server has not confirmed yet:
  * asking the server for it would fail.
@@ -159,27 +135,6 @@ export function readLocal<TMeta extends Record<string, unknown>>(
     return null
   }
   return { response: { data: cached.entity } as QueryResponse<unknown, TMeta | undefined> }
-}
-
-/** Commit a local answer onto `query`. */
-export function commitLocalAnswer<TMeta extends Record<string, unknown>>(
-  service: ServiceState<TMeta>,
-  query: Query<unknown, TMeta, unknown>,
-  answer: LocalAnswer<TMeta>,
-): 'changed' | 'unchanged' {
-  const { data } = answer.response
-  if (query.state.status === 'success' && query.state.data === data) return 'unchanged'
-  commitQuery(service, {
-    ...query,
-    state: {
-      status: 'success',
-      data,
-      meta: query.state.meta,
-      isFetching: query.state.isFetching,
-      error: null,
-    },
-  })
-  return 'changed'
 }
 
 function localFindOrder<TMeta extends Record<string, unknown>>(

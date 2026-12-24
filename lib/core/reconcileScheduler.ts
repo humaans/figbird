@@ -2,7 +2,6 @@ import { systemClock, type Clock, type ClockTimer } from './clock.js'
 import type { TraceCause } from './events.js'
 
 type Request = {
-  force: boolean
   causes: readonly TraceCause[] | undefined
 } & ({ kind: 'pending' | 'hidden' } | { kind: 'cooldown'; eligibleAt: number })
 
@@ -15,12 +14,10 @@ type Decision = 'inactive' | 'deferred-hidden' | 'fetch-now' | 'coalesced'
 
 export type ReconcilePreparation =
   | { kind: 'local'; changed: boolean }
-  /** A request now out may answer it; the host requests it again when that one ends. */
-  | { kind: 'wait' }
   | { kind: 'missing' | 'inactive' | 'hidden' | 'network' }
 
 interface SchedulerHost {
-  prepare(queryId: string, force: boolean): ReconcilePreparation
+  prepare(queryId: string): ReconcilePreparation
   notify(queryId: string): void
   fetch(queryId: string, causes: readonly TraceCause[] | undefined): void
   pendingChanged(queryId: string, pending: boolean): void
@@ -56,11 +53,6 @@ export class ReconcileScheduler {
     return request !== undefined && request.kind !== 'cooldown'
   }
 
-  /** Whether the query owes a reconcile, including one waiting out its cooldown. */
-  isOwed(queryId: string): boolean {
-    return this.#entries.get(queryId)?.request !== undefined
-  }
-
   /**
    * Record that a query owes a reconcile. One already owed keeps its own timing:
    * a hidden deferral still drains on visible, a cooldown still fires its trailing edge.
@@ -70,36 +62,25 @@ export class ReconcileScheduler {
     if (entry?.request) return
     this.#set(queryId, {
       lastAt: entry?.lastAt,
-      request: { kind: 'pending', force: false, causes: undefined },
+      request: { kind: 'pending', causes: undefined },
     })
   }
 
-  request(
-    queryId: string,
-    { force = false, causes }: { force?: boolean; causes?: readonly TraceCause[] } = {},
-  ): void {
+  request(queryId: string, { causes }: { causes?: readonly TraceCause[] } = {}): void {
     const entry = this.#entries.get(queryId)
     const merged = this.#host.merge(entry?.request?.causes, causes)
-    force ||= entry?.request?.force ?? false
-    const prepared = this.#host.prepare(queryId, force)
+    const prepared = this.#host.prepare(queryId)
     if (prepared.kind === 'missing' || prepared.kind === 'local') {
       this.forget(queryId)
       if (prepared.kind === 'local' && prepared.changed) this.#host.notify(queryId)
       return
     }
     const disposition = prepared.kind
-    if (disposition === 'wait') {
-      this.#set(queryId, {
-        lastAt: entry?.lastAt,
-        request: { kind: 'pending', force, causes: merged },
-      })
-      this.#host.decision(queryId, 'coalesced', merged)
-    } else if (disposition === 'inactive' || disposition === 'hidden') {
+    if (disposition === 'inactive' || disposition === 'hidden') {
       this.#set(queryId, {
         lastAt: entry?.lastAt,
         request: {
           kind: disposition === 'hidden' ? 'hidden' : 'pending',
-          force,
           causes: merged,
         },
       })
@@ -118,7 +99,7 @@ export class ReconcileScheduler {
       } else {
         this.#set(queryId, {
           lastAt: entry?.lastAt,
-          request: { kind: 'cooldown', eligibleAt, force, causes: merged },
+          request: { kind: 'cooldown', eligibleAt, causes: merged },
         })
         this.#host.decision(queryId, 'coalesced', causes)
         this.#schedule(eligibleAt)

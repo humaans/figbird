@@ -11,6 +11,7 @@ import {
   type PreviousRows,
   type ProcessedCacheEvent,
   type ServiceState,
+  wasReadFirst,
 } from './queryTypes.js'
 
 /**
@@ -364,11 +365,6 @@ export function shouldRefetchRelationalFilterQuery(
   const dep = dependencies.find(item => item.serviceName === event.serviceName)
   if (!dep) return false
 
-  // A projected relation can be on screen before the first ordinary read
-  // supplies a shared row. Its fields cannot be compared to the projection.
-  if (event.mode === 'server' && event.source === 'fetch' && event.type === 'created')
-    return dep.opaque === true
-
   // The store decides a root row itself: the relational matcher answers 'unknown'
   // for a row it can't evaluate, which reconciles the root there. But it re-evaluates
   // only the event's own row. When a path leads back to the root service, as in
@@ -383,9 +379,10 @@ export function shouldRefetchRelationalFilterQuery(
 
   if (event.type === 'created' || event.type === 'removed') return true
 
-  // A related query may have refreshed while this row was inactive.
   return (
-    event.previousSource === 'stale' || itemChangedFields(event.previousItem, event.item, fields)
+    event.previousSource === 'stale' ||
+    wasReadFirst(event) ||
+    itemChangedFields(event.previousItem, event.item, fields)
   )
 }
 

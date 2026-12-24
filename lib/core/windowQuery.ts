@@ -102,8 +102,6 @@ interface WindowPage<T, S extends Schema, TParams, TMeta extends Record<string, 
 interface WindowQueryOptions {
   defaultStaleTime?: number
   onEvict?: () => void
-  onIdle?: () => void
-  onLeaseExpired?: () => void
 }
 
 const EMPTY_DATA: ReadonlyMap<number, never> = new Map<number, never>()
@@ -149,8 +147,6 @@ export class WindowQueryRef<
   #name: string | undefined
   #defaultStaleTime: number
   #onEvict: (() => void) | null
-  #onIdle: (() => void) | null
-  #onLeaseExpired: (() => void) | null
 
   #pages = new Map<number, WindowPage<T, S, TParams, TMeta, TQuery>>()
   #lifetime: QueryLifetime<
@@ -191,9 +187,10 @@ export class WindowQueryRef<
     this.#key = `wq/${hashObject({ ast, config })}`
     this.#defaultStaleTime = options?.defaultStaleTime ?? 0
     this.#onEvict = options?.onEvict ?? null
-    this.#onIdle = options?.onIdle ?? null
-    this.#onLeaseExpired = options?.onLeaseExpired ?? null
-    this.#lifetime = new QueryLifetime(host.clock, host.queryStore.boundaryFailures)
+    // A read still in flight is held again for its render when it settles.
+    this.#lifetime = new QueryLifetime(host.clock, host.queryStore.boundaryFailures, () => {
+      if (this.#lifetime.canAbandon()) this.#cleanup()
+    })
 
     const getTotal = () => this.#total
     this.#pagerView = {
@@ -432,32 +429,9 @@ export class WindowQueryRef<
     this.#releaseColdRead(key)
   }
 
-  /** @internal Protect uncommitted reads before budget-driven eviction. */
-  retainRenderRead(onExpire: () => void): void {
-    this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
-  }
-
-  /** Drop unowned failed reads when their render lease expires; otherwise defer to `fallback`. */
-  #handleLeaseExpired(fallback: () => void): void {
-    // A successful sibling must not keep a failed page alive for the next
-    // render. The window owns its page subscriptions as a group.
-    if (!this.#lifetime.owned && !this.#lifetime.hasPendingReads) {
-      for (const page of this.#pages.values()) {
-        if (page.failure || page.ref.getSnapshot().status === 'error') return this.#cleanup()
-      }
-    }
-    fallback()
-  }
-
-  /** @internal Evicts an abandoned render-phase read under Figbird cache pressure. */
-  canEvictAbandonedRead(): boolean {
-    return this.#lifetime.canEvict()
-  }
-
-  evictAbandonedRead(): boolean {
-    if (!this.canEvictAbandonedRead()) return false
-    this.#cleanup()
-    return true
+  /** @internal */
+  holdForRender(): void {
+    this.#lifetime.holdForRender()
   }
 
   #resolveStaleTime(staleTime: number | undefined): number {
@@ -765,7 +739,6 @@ export class WindowQueryRef<
       // concurrent Suspense retries cannot evict one another. The separate cap
       // bounds abandoned renders until React commits and subscribes a reader.
       this.#lifetime.pruneSettledReads(MAX_SETTLED_COLD_READS)
-      this.#onIdle?.()
     }
   }
 
@@ -903,9 +876,7 @@ export class WindowQueryRef<
         this.#cleanupFromOwnerUnmount = false
         if (this.#lifetime.hasPendingReads) {
           this.#hasUnclaimedColdRead = true
-          this.#lifetime.handoffToAwaitingRender(() =>
-            this.#handleLeaseExpired(() => this.#onLeaseExpired?.()),
-          )
+          this.#lifetime.handoffToAwaitingRender()
           return false
         }
         // When the last owner unmounts, orphaned settled cold reads must not pin

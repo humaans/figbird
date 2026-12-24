@@ -1,7 +1,6 @@
 import { EventEmitter } from 'node:events'
 import test from 'ava'
 import { createSchema, FeathersAdapter, Figbird, service } from '../lib/index.js'
-import { MAX_FETCH_JOURNAL_EVENTS } from '../lib/core/fetchRebase.js'
 import { TestClock } from './clock.js'
 import { mockFeathers } from './helpers.js'
 import { deferred } from './mutation-test-helpers.js'
@@ -38,40 +37,68 @@ const edits = {
   hide: (id: number) => ({ ...row(id), active: false, updatedAt: 2 }),
 }
 
-for (const source of ['sibling .all()', 'realtime batch'] as const) {
-  for (const reverse of [false, true]) {
-    test(`${source} updates a sorted page in ${reverse ? 'descending' : 'ascending'} ID order`, async t => {
-      for (const [a, editA] of Object.entries(edits)) {
-        for (const [b, editB] of Object.entries(edits)) {
-          const { client, clock, items, page } = fixture(t)
-          page.subscribe(() => {})
-          await clock.advance(0)
-          t.deepEqual(page.getSnapshot().data, [row(1), row(2)])
-          const first = editA(1)
-          const second = editB(2)
-          const active = [first, second, row(3), row(4)]
-            .filter(r => r.active)
-            .sort((x, y) => x.rank - y.rank)
-          items.data[1] = first
-          items.data[2] = second
-          if (source === 'sibling .all()') {
-            client
-              .query(client.q.items.orderBy('id', reverse ? 'desc' : 'asc').all())
-              .subscribe(() => {})
-          } else {
-            for (const item of reverse ? [second, first] : [first, second])
-              items.emit('patched', item)
-          }
-          await clock.advance(10_000)
-          const label = 'row 1 ' + a + ', row 2 ' + b
-          t.deepEqual(page.getSnapshot().data, active.slice(0, 2), label)
-          t.is(page.rootMetadata().total, active.length, label)
-          const reads = source === 'sibling .all()' ? 2 : 1
-          t.is(items.counts.find, reads + Number(a !== 'rename' || b !== 'rename'), label)
-        }
-      }
+// Another query's read proves nothing to a list. Only its own reads, events and saves do.
+for (const other of ['get', 'page', 'all'] as const) {
+  for (const action of ['rename', 'demote', 'hide', 'remove'] as const) {
+    test(`a ${other} that reads a changed row first leaves the lists alone, action=${action}`, async t => {
+      const { client, clock, items, q, page } = fixture(t)
+      const all = client.query(q.all())
+      for (const ref of [page, all]) ref.subscribe(() => {})
+      await clock.advance(0)
+      const before = all.getSnapshot().data
+      t.is(before?.length, 4)
+      const reads = items.counts.find
+      if (action === 'remove') delete items.data[1]
+      else items.data[1] = edits[action](1)
+      const { items: rows } = client.q
+      const reader = client.query(
+        other === 'get' ? rows.get(1) : other === 'page' ? rows.limit(10) : rows.all(),
+      )
+      reader.subscribe(() => {})
+      reader.refetch()
+      await clock.advance(10_000)
+      t.is(all.getSnapshot().data, before)
+      t.deepEqual(page.getSnapshot().data, [row(1), row(2)])
+      t.is(page.rootMetadata().total, 4)
+      t.true(items.counts.find <= reads + 2, 'only the new query reads')
+
+      if (action === 'remove') items.emit('removed', row(1))
+      else items.emit('patched', items.data[1]!)
+      await clock.advance(10_000)
+      const active = (Object.values(items.data) as Row[])
+        .filter(item => item.active)
+        .sort((a, b) => a.rank - b.rank)
+      t.deepEqual(all.getSnapshot().data, active)
+      t.deepEqual(page.getSnapshot().data, active.slice(0, 2))
+      t.is(page.rootMetadata().total, active.length)
     })
   }
+}
+
+for (const reverse of [false, true]) {
+  test(`a realtime batch updates a sorted page in ${reverse ? 'descending' : 'ascending'} ID order`, async t => {
+    for (const [a, editA] of Object.entries(edits)) {
+      for (const [b, editB] of Object.entries(edits)) {
+        const { clock, items, page } = fixture(t)
+        page.subscribe(() => {})
+        await clock.advance(0)
+        t.deepEqual(page.getSnapshot().data, [row(1), row(2)])
+        const first = editA(1)
+        const second = editB(2)
+        const active = [first, second, row(3), row(4)]
+          .filter(r => r.active)
+          .sort((x, y) => x.rank - y.rank)
+        items.data[1] = first
+        items.data[2] = second
+        for (const item of reverse ? [second, first] : [first, second]) items.emit('patched', item)
+        await clock.advance(10_000)
+        const label = 'row 1 ' + a + ', row 2 ' + b
+        t.deepEqual(page.getSnapshot().data, active.slice(0, 2), label)
+        t.is(page.rootMetadata().total, active.length, label)
+        t.is(items.counts.find, 1 + Number(a !== 'rename' || b !== 'rename'), label)
+      }
+    }
+  })
 }
 
 for (const cached of [false, true]) {
@@ -122,14 +149,7 @@ for (const method of ['update', 'patch'] as const) {
   })
 }
 
-const removals = [
-  'realtime',
-  'ID only',
-  'optimistic',
-  'confirmed',
-  'verified omission',
-  'service refresh',
-] as const
+const removals = ['realtime', 'ID only', 'optimistic', 'confirmed', 'service refresh'] as const
 for (const source of removals) {
   for (const filtered of [false, true]) {
     test(`a deletion learned via ${source} repairs pages and counts, filtered=${filtered}`, async t => {
@@ -153,7 +173,6 @@ for (const source of removals) {
           delete items.data[id]
           if (source === 'realtime') items.emit('removed', row(id))
           if (source === 'ID only') items.emit('removed', { id })
-          if (source === 'verified omission') all.refetch()
           if (source === 'service refresh') client.refetch('items')
         }
         await clock.advance(10_000)
@@ -169,61 +188,6 @@ for (const source of removals) {
     })
   }
 }
-
-test('an omission verifies absence even when the last cached row failed the filter', async t => {
-  const { client, clock, items, q } = fixture(t)
-  items.data[1] = { ...row(1), active: false }
-  const all = client.query(client.q.items.all())
-  all.subscribe(() => {})
-  await clock.advance(0)
-  // The server counts a newer version before the client sees its fields.
-  items.data[1] = { ...row(1), updatedAt: 2 }
-  const offset = client.query(q.skip(2).limit(2))
-  const count = client.query(q.limit(0))
-  offset.subscribe(() => {})
-  count.subscribe(() => {})
-  await clock.advance(0)
-  t.is(count.rootMetadata().total, 4)
-  t.deepEqual(offset.getSnapshot().data, [row(3), row(4)])
-
-  delete items.data[1]
-  all.refetch()
-  await clock.advance(10_000)
-  t.is(count.rootMetadata().total, 3)
-  t.deepEqual(offset.getSnapshot().data, [row(4)])
-})
-
-test('only verified deletions refresh a sibling that refetches on events', async t => {
-  const { client, clock, items, q } = fixture(t)
-  const all = client.queryDesc(
-    { serviceName: 'items', method: 'find' },
-    { allPages: true, realtime: 'refetch' },
-  )
-  const count = client.queryDesc(
-    { serviceName: 'items', method: 'find', params: { query: { $limit: 0 } } },
-    { realtime: 'refetch' },
-  )
-  const frozen = client.query(q.limit(0).snapshot())
-  all.subscribe(() => {})
-  await clock.advance(0)
-  count.subscribe(() => {})
-  frozen.subscribe(() => {})
-  await clock.advance(0)
-  t.is(count.getSnapshot()?.meta.total, 4)
-  const before = items.counts.find
-  items.data[1] = edits.rename(1)
-  all.refetch()
-  await clock.advance(10_000)
-  t.is(items.counts.find, before + 1)
-
-  delete items.data[1]
-  all.refetch()
-  await clock.advance(10_000)
-  t.is(count.getSnapshot()?.meta.total, 3)
-  t.is(frozen.rootMetadata().total, 4)
-  // One complete read, its verification lookup and one count refresh.
-  t.is(items.counts.find, before + 4)
-})
 
 for (const cached of [false, true]) {
   for (const optimistic of [false, true]) {
@@ -267,7 +231,7 @@ for (const cached of [false, true]) {
 
   for (const mode of ['page', 'all'] as const) {
     for (const action of ['rename', 'demote', 'hide', 'same timestamp', 'return'] as const) {
-      test(`a newer detail overtakes a cold filtered ${mode}, action=${action}, cached=${cached}`, async t => {
+      test(`a newer detail and its event overtake a cold filtered ${mode}, action=${action}, cached=${cached}`, async t => {
         const { client, clock, items, q, page } = fixture(t)
         const detail = client.query(client.q.items.get(1))
         if (cached) {
@@ -311,57 +275,28 @@ for (const cached of [false, true]) {
           await clock.advance(0)
           t.deepEqual(detail.getSnapshot().data, changed)
         }
+        items.emit('patched', changed)
+        await clock.advance(250)
         gate.resolve()
         await clock.advance(1_000)
-        if (action === 'demote') {
-          // Only the complete result can prove the new order without the refill.
-          if (mode === 'all') t.deepEqual(answers[0], { ids: [2, 3, 4, 1], total: 4 })
-          else t.deepEqual(answers, [])
-        }
+        t.true(answers.length > 0)
         refill.resolve()
         await clock.advance(10_000)
-        // The list can safely use a newer title without another request.
-        t.is(items.counts.find, action === 'rename' || action === 'return' ? 1 : 2)
-        t.true(answers.length > 0)
+        // A complete list can place the newer row itself. A page needs a refill.
+        const placed = action === 'rename' || action === 'return' || mode === 'all'
+        t.is(items.counts.find, placed && action !== 'same timestamp' ? 1 : 2)
         const active = [changed, row(2), row(3), row(4)]
           .filter(r => r.active)
           .sort((a, b) => a.rank - b.rank)
         const expected = mode === 'page' ? active.slice(0, 2) : active
-        for (const answer of answers)
+        // A page can show a gap until its refill lands, never a row that left.
+        for (const answer of mode === 'all' ? answers : answers.slice(-1))
           t.deepEqual(answer, { ids: expected.map(r => r.id), total: active.length })
         t.deepEqual(list.getSnapshot().data, expected)
       })
     }
   }
 }
-
-test('a large sibling refresh does not force a second page request', async t => {
-  const { client, items, clock, q, page } = fixture(t)
-  const size = MAX_FETCH_JOURNAL_EVENTS + 1
-  const many = client.query(q.limit(size))
-  for (let id = 1; id <= size; id++) items.data[id] = row(id)
-  many.subscribe(() => {})
-  await clock.advance(0)
-  t.is(many.getSnapshot().data?.length, size)
-
-  const release = deferred<void>()
-  const find = items.find.bind(items)
-  items.find = async params => {
-    const result = await find(params)
-    if (params?.query?.$limit === 2) await release.promise
-    return result
-  }
-  page.subscribe(() => {})
-  await clock.advance(0)
-  for (let id = 1; id <= size; id++) items.data[id] = edits.rename(id)
-  many.refetch()
-  await clock.advance(0)
-  t.deepEqual(many.getSnapshot().data?.at(-1), edits.rename(size))
-  release.resolve()
-  await clock.advance(10_000)
-  t.deepEqual(page.getSnapshot().data, [edits.rename(1), edits.rename(2)])
-  t.is(items.counts.find, 3, 'two large reads and one page')
-})
 
 for (const source of ['cold detail', 'warm detail', 'unchanged detail', 'realtime'] as const) {
   for (const shape of ['computed', 'selected'] as const) {
@@ -418,6 +353,8 @@ for (const source of ['cold detail', 'warm detail', 'unchanged detail', 'realtim
       t.true(published.length > 0)
       for (const answer of published) t.deepEqual(answer, [formatted(row(1))])
       refresh.resolve()
+      // Another query's read says nothing to the list, so it waits for the event.
+      if (source !== 'realtime' && changed) items.emit('patched', current)
       await clock.advance(10_000)
       t.deepEqual(list.getSnapshot().data, [formatted(current)])
       t.is(items.counts.find, changed ? 2 : 1)
@@ -527,8 +464,8 @@ for (const queued of [false, true]) {
   })
 }
 
-// Compare each published answer, including counts and later pages, against
-// a fresh sort of the server rows. A second request must be automatic.
+// Compare the answer, including counts and later pages, against a fresh sort of the
+// server rows. An event makes the list ask again; without one, only a refetch does.
 for (const source of ['get', 'find by ID', 'limited find by ID']) {
   for (const notify of [false, true]) {
     test(`a ${source} overtakes a page, including changes outside its bounds, event=${notify}`, async t => {
@@ -575,6 +512,10 @@ for (const source of ['get', 'find by ID', 'limited find by ID']) {
           }
           gate.resolve()
           await clock.advance(10000)
+          if (!notify) {
+            list.refetch()
+            await clock.advance(10000)
+          }
           const active = [1, 2, 3, 4]
             .map(n => (n === id ? current : row(n)))
             .filter(r => r.active)
@@ -585,7 +526,7 @@ for (const source of ['get', 'find by ID', 'limited find by ID']) {
           }
           const label = JSON.stringify({ skip, limit, id, initial, current })
           t.true(answers.length > 0, label)
-          for (const answer of answers) t.deepEqual(answer, expected, label)
+          t.deepEqual(answers.at(-1), expected, label)
           client.dispose()
         }
       }
@@ -593,44 +534,7 @@ for (const source of ['get', 'find by ID', 'limited find by ID']) {
   }
 }
 
-for (const another of [false, true]) {
-  test('a membership check responds only to new evidence, another detail=' + another, async t => {
-    const { client, clock, page, items } = fixture(t)
-    for (const id of [1, 2]) items.data[id] = { ...row(id), active: false }
-    const gate = deferred<void>()
-    const refill = deferred<void>()
-    const find = items.find.bind(items)
-    items.find = async params => {
-      const snapshot = await find(params)
-      await (items.counts.find === 1 ? gate.promise : refill.promise)
-      return snapshot
-    }
-    page.subscribe(() => {})
-    await clock.advance(0)
-    async function discover(id: number) {
-      items.data[id] = { ...row(id), updatedAt: 2 }
-      client.query(client.q.items.get(id)).subscribe(() => {})
-      await clock.advance(0)
-    }
-    await discover(1)
-    // A hidden server filter can legitimately keep the first detail out.
-    if (!another) items.data[1] = { ...row(1), active: false }
-    gate.resolve()
-    await clock.advance(10000)
-    t.is(items.counts.find, 2)
-    if (another) await discover(2)
-    refill.resolve()
-    await clock.advance(10000)
-    t.is(items.counts.find, another ? 3 : 2)
-    t.deepEqual(
-      page.getSnapshot().data?.map(item => item.id),
-      another ? [1, 2] : [3, 4],
-    )
-    t.is(page.rootMetadata().total, another ? 4 : 2)
-  })
-}
-
-test('an older event cannot undo a more recent detail during list loading', async t => {
+test('an older event cannot undo a more recent detail while a list follows its events', async t => {
   const { client, clock, items, q } = fixture(t)
   const gate = deferred<void>()
   const refill = deferred<void>()
@@ -658,17 +562,19 @@ test('an older event cannot undo a more recent detail during list loading', asyn
   t.deepEqual(detail.getSnapshot().data, items.data[1])
   gate.resolve()
   await clock.advance(1000)
+  t.deepEqual(detail.getSnapshot().data, items.data[1])
+  items.emit('patched', items.data[1])
   refill.resolve()
   await clock.advance(10_000)
   t.deepEqual(
     all.getSnapshot().data?.map(r => r.id),
     [1, 2, 3, 4],
   )
-  for (const ids of published) t.deepEqual(ids, [1, 2, 3, 4])
+  t.deepEqual(published[0], [2, 3, 4])
 })
 
 for (const mode of ['page', 'all', 'all with reorder']) {
-  test('a single lagging find after a newer detail, ' + mode, async t => {
+  test('a single lagging find after an event, ' + mode, async t => {
     const { client, clock, items, q, page } = fixture(t)
     items.data[1] = edits.hide(1)
     const detail = client.query(client.q.items.get(1))
@@ -692,7 +598,10 @@ for (const mode of ['page', 'all', 'all with reorder']) {
       items.data[2] = edits.demote(2)
       client.query(client.q.items.get(2)).subscribe(() => {})
       await clock.advance(0)
+      items.emit('patched', items.data[2])
     }
+    items.emit('patched', items.data[1])
+    await clock.advance(250)
     gate.resolve()
     await clock.advance(10_000)
     const expected = mode === 'page' ? [2, 3] : mode === 'all' ? [2, 3, 4] : [3, 4, 2]
@@ -720,6 +629,7 @@ test('a row after the last result can fill a short offset page', async t => {
   client.query(client.q.items.where({ id: 4 }).limit(1)).subscribe(() => {})
   await clock.advance(0)
   gate.resolve()
+  items.emit('patched', items.data[4])
   await clock.advance(10000)
   t.deepEqual(
     list.getSnapshot().data?.map(item => item.id),
@@ -733,6 +643,8 @@ test('a superseded verification does not consume the next check for a lagging en
   items.data[1] = edits.hide(1)
   client.query(client.q.items.get(1)).subscribe(() => {})
   await clock.advance(0)
+  items.emit('patched', items.data[1])
+  await clock.advance(250)
   const gate = deferred<void>()
   const find = items.find.bind(items)
   items.find = async params => {
@@ -743,11 +655,12 @@ test('a superseded verification does not consume the next check for a lagging en
     return snapshot
   }
   page.subscribe(() => {})
-  await clock.advance(0)
+  // An answer older than what we know is a failed read, so it is tried again after a pause.
+  await clock.advance(2000)
   t.is(items.counts.find, 2)
   items.data[2] = edits.hide(2)
-  client.query(client.q.items.get(2)).subscribe(() => {})
-  await clock.advance(0)
+  items.emit('patched', items.data[2])
+  await clock.advance(250)
   gate.resolve()
   await clock.advance(10000)
   t.is(items.counts.find, 4)
@@ -893,9 +806,13 @@ for (const [skip, otherSkip] of [
         .sort((a, b) => a.rank - b.rank)
       const expected = { ids: rows.slice(skip, skip + 2).map(r => r.id), total: rows.length }
       t.true(answers.length > 0)
-      for (const answer of answers) t.deepEqual(answer, expected, change)
       if (change === 'none') t.is(items.counts.find, 2)
-      else t.true(items.counts.find <= 3)
+      else {
+        // The change sent no event, so a page that asked first catches up when read again.
+        list.refetch()
+        await clock.advance(10000)
+      }
+      t.deepEqual(answers.at(-1), expected, change)
       client.dispose()
     }
   })

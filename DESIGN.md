@@ -80,24 +80,36 @@ Rules that repeatedly decided API questions; new surface should be tested agains
 - **Rows.** The entity replica keeps the last complete server record and any
   accepted changes awaiting verification. Pending edits apply on top. Rejecting
   an edit removes just that intent.
-- **Queries.** Each result keeps its own ordered ids and metadata. Snapshots, projections
-  and server-computed results keep their own values. Relations assemble their rows from
-  the corresponding query results.
+- **Queries.** Each result keeps the server's last answer. What it shows follows one rule:
 
-Every query owns its own server answer. An ordinary response updates shared rows
-that other queries already show. It never adds a row to another query's list.
-A find that narrows a loaded list or asks for a page of it fetches its own answer.
+  > the last answer, plus every confirmed change that answer has not seen, plus the
+  > edits still waiting for a reply. If the client can't work out an effect, it reads again.
+
+  Relations assemble their rows from the corresponding query results.
+
+Confirmed changes are realtime events and replies to writes. They are folded into the answer as
+they arrive. While a request is out they are also logged, and the ones the response may have
+missed are applied to it when it lands. Edits are never folded in, so undoing one is showing the
+answer again. `applyChanges` in `lib/core/liveQuery.ts` is the only place that decides what a
+change does to a list.
+
+Every query owns its own server answer. A read answers only the query that asked: it never
+adds, updates, moves or removes a row in another one. A query changes through its own reads,
+realtime events, the user's own writes, and the checks after a reconnect or a hidden tab. A find
+that narrows a loaded list or asks for a page of it fetches its own answer. There are two places
+where a read reaches further, and neither refreshes a list. A new query can start from rows
+already in the cache, and the first full copy of a row the user saved settles that edit wherever
+it is shown.
 
 Only publish a row by ID when the request is known to return the ordinary record.
 Pagination and local predicates constrain membership or ordering. Server-only inputs
 can also change the returned fields, so Figbird treats these reads as projections.
-They cannot confirm or delete shared rows. Conversely, pending edits only change
+They cannot confirm cached rows. Conversely, pending edits only change
 ordinary records. A projection opened during a write keeps the same server fields
 as one opened earlier, even if the write and the next refresh both fail.
-Live reads drain pending events for their service before reading the journal.
-The server owns a projection's fields. A realtime removal, a successful remove
-and a verified omission from a complete read all establish the same fact about
-an ID. Live projections hide that ID, including when a late response still contains it.
+Live reads drain pending events for their service before applying logged changes.
+The server owns a projection's fields. A realtime removal and a successful remove
+establish the same fact about an ID. Live projections hide that ID, including when a late response still contains it.
 A get or a projection without enough IDs must recheck before showing the response.
 
 For projected pages the server owns positions and totals. A deletion can leave
@@ -109,20 +121,19 @@ refill cannot mix old and new pages. Only the first cursor page drives refreshes
 
 Custom predicates require a complete row. A create input or a patch without
 a base can omit fields the server supplies. The replica tracks these drafts
-by object identity so queued edits, previous values and journal replay retain
+by object identity so queued edits, previous values and logged changes retain
 the distinction. A patch over a complete record or an explicit `optimisticItem`
 can be matched immediately. A draft leaves membership unknown until Figbird
 receives the complete record.
 
 A dotted filter can follow a plain foreign key locally. When a related query computes fields or
 filters the joined rows, the server decides parent membership even if the
-child query can apply its own predicate locally. The first independent ordinary
-read of a related row can therefore invalidate the parent even if the replica
-had no previous value. The graph's own initial reads cannot invalidate themselves.
+child query can apply its own predicate locally. An event for a related row then
+rechecks the parent. Some read may have had that version before its event arrived, and
+the parent is rechecked then too, because comparing the two copies would show no change.
 
-Three optimizations require an ordinary ID filter. Seeding an ID lookup from cache,
-batching gets and verifying rows omitted from a page walk all use the same check.
-A custom ID operator rules out all three. Skipped reads disable event processing
+Two optimizations require an ordinary ID filter: seeding an ID lookup from cache and
+batching gets. A custom ID operator rules out both. Skipped reads disable event processing
 even when a sibling keeps the service subscription open.
 
 A query result may still start from the entity cache when it names its rows by id. A plain get whose
@@ -173,9 +184,9 @@ queries need server refill/refetch for correctness. Local merge alone is approxi
 
 Membership, ordering or the returned fields depend on server-only logic.
 
-A plain get names a shared entity. A get with request parameters names an answer
+A plain get returns the ordinary record. A get with request parameters names an answer
 that can depend on a token, period or computed fields. Only the server can confirm
-that answer. It neither starts from a shared entity nor publishes its response as
+that answer. It neither starts from a cached row nor publishes its response as
 one. Events for its id trigger a fresh request with the same parameters.
 
 For finds, each service can declare query keys with `.operators()`. A predicate
@@ -282,12 +293,9 @@ before and after the entire batch. If a transaction changes both the author and 
 the filter reads both previous values together, including on rollback. A cached issue
 can enter only if the answer changed from false to true. A member leaves only on
 the reverse transition. An unrelated issue loaded
-by a detail view stays out, even if its fields satisfy the local filter. A rollback uses
-the same rule in reverse. A pending write remembers which rows each list actually
-hid. It can restore those rows immediately, until the list gets a new server answer.
-If the confirmed row already matched but the list never showed it, the client checks
-membership before adding it. Unknowns keep their membership until reconciliation. DevTools edits
-perform only the local step.
+by a detail view stays out, even if its fields satisfy the local filter. A rollback
+drops the edit, and the list shows its server answer again. DevTools edits perform
+only the local step.
 
 See [the membership regressions](test/related-membership.test.ts) for the list, the detail
 and the write together.
@@ -299,7 +307,7 @@ Unordered complete sets are the easiest to maintain.
 Ordered complete sets can be maintained locally if sort fields are present and deterministic.
 
 Ordered limited windows (pages) are maintained locally only for what the page itself proves, and
-ask the server about the rest (`lib/core/windowDecision.ts`):
+ask the server about the rest (`lib/core/liveQuery.ts`):
 
 - A first page that is not full holds the whole set, so it is maintained like an `.all()` list:
   rows join, leave and re-sort locally.
@@ -310,51 +318,32 @@ ask the server about the rest (`lib/core/windowDecision.ts`):
   cached earlier copy says it was in the set, or the query has no filter. A row beyond the
   page may already be included in the server's total. When that total includes unseen rows,
   recheck it before counting a new member. This applies to `$limit: 0` too.
-- Everything else refetches the page: a shown row removed, filtered out or re-sorted on a full
-  page, a removal of a matching row that is not shown, anything on a `$skip > 0` page other than
-  the in-place update, a tie with the last row, and a row whose earlier membership is unknown.
-  The page keeps its rows until the new page lands and replaces it whole. Only the user's own
-  optimistic removal or filter-out hides the row at once. If the write falls through,
-  the page restores the row when its sort position is unchanged. Otherwise it waits
-  for the server to fill the gap.
+- Everything else also refetches the page: a shown row removed, filtered out or re-sorted on a
+  full page, a removal of a matching row that is not shown, anything on a `$skip > 0` page other
+  than the in-place update, a tie with the last row, and a row whose earlier membership is
+  unknown. A row that left is hidden at once, whoever removed it, so a full page can be short
+  until the refill lands.
 
-A detail read can see a filter change before its realtime event. A later write to the same row
-can even make that event stale. Comparing the two row values cannot tell us whether the page
-counted the row. For a filtered window, a previous version learned from a fetch is evidence
-only if the replica saw it before the window sent its request. Unchanged reads preserve that
-ordering. A first page showing every counted row can ignore an absent row that fails the filter
-regardless of when it was fetched.
+Whether a page already counted a row matters for its total. A previous version learned from a
+fetch is evidence only if the replica saw it before the page sent its request. An ID-only removal
+proves the row is gone. The previous row says whether a filtered page counted that ID, and the
+page asks again when it cannot tell. An optimistic update can supply a complete record that the
+client has never seen. Its ID alone does not establish a new member of the set.
 
-An ID-only removal proves the row is gone. A filtered page uses the previous row to
-decide whether it counted that ID, and asks again when it cannot tell. An optimistic
-update can supply a complete record that the client has never seen. Its ID alone
-does not establish a new member of the set.
+A list learns about rows from events, replies and its own reads, never from what another query
+read. **A change that sends no event is therefore invisible to other queries until they are read
+again**, and until an event arrives two queries can show different versions of a row. Use
+`figbird.refetch(service)` after such a change.
 
-If a detail read discovers a newer version of a row while a list is loading, the
-list can use the newer value when it still matches and sorts in place. A complete
-list can also sort its rows again. An older event cannot undo a later confirmation.
+A manual refresh or reconnect drains already received notifications first. A notification
+delivered later can still describe older data. A patch whose previous row also matched cannot
+explain why a complete list omitted it, so the list asks again. A row we saw removed can only come
+back through a newer creation or a read. Any other late event for it causes a read.
 
-A detail or related lookup can reveal a row a pending list omitted. Even a row
-outside the window can shift later pages or affect the total. The list rechecks
-an ambiguous omission. A hidden server filter can keep the row out, so the same
-evidence cannot trigger another request. A new change during the check can.
-Neighboring pages normally discover disjoint rows. They check the sort bounds,
-reported totals and positions shared by offset pages before requesting a refill.
-An empty page can still report a conflicting total. This only covers overlapping reads. A silent change
-after the list settles still needs a notification or a refresh.
-
-A manual refresh or reconnect drains already received notifications first.
-A notification delivered later can still describe older data. A patch whose
-previous row also matched cannot explain why a complete list omitted it, so
-the list asks again. A removal carrying an older row also needs verification
-because an ID can be reused. With no previous row or event sequence, a delayed
-creation and a genuinely new record can look identical.
-
-A list endpoint can lag behind a record the client already held when it sent the
-request. If the older version would contradict the filter or order, Figbird asks
-again. If the endpoint still returns a conflicting older version, the read fails.
-A warm reader keeps the last good page with a refresh error. A cold reader uses
-the usual error path. A later refetch can recover.
+A list endpoint can lag behind an event, a write or the list's own previous answer. An
+answer whose older version would contradict the filter or order is a failed read: it is retried
+like any other, and the previous rows stay. The error shows once the retries are used up. A later
+refetch can recover.
 
 `test/event-orders.test.ts` checks this boundary by interleaving server changes, notifications
 or reconnects, detail reads and writes. Each step drains the test clock. At the end, the test
@@ -502,11 +491,11 @@ while keeping their own membership, order and metadata. A component rendering
 
 The hooks read [query state](lib/core/queryTypes.ts) through `useSyncExternalStore`.
 
-| State | `useQuery` | `useQueryResult` with Suspense |
-| --- | --- | --- |
-| `loading` | Suspend on the pending read | Suspend on the pending read |
-| `success` | Return the data | Return data, background error, fetch status and controls |
-| `error` | Throw to the error boundary | Throw to the error boundary |
+| State     | `useQuery`                  | `useQueryResult` with Suspense                           |
+| --------- | --------------------------- | -------------------------------------------------------- |
+| `loading` | Suspend on the pending read | Suspend on the pending read                              |
+| `success` | Return the data             | Return data, background error, fetch status and controls |
+| `error`   | Throw to the error boundary | Throw to the error boundary                              |
 
 A warm read returns immediately. A new reader revalidates in the background if its
 freshness policy calls for it. A failed background fetch keeps the last successful data
@@ -586,9 +575,9 @@ render that read it. Every lifetime decision comes down to three facts:
 - **leased** — a render read the query recently and may still commit. The lease lasts five
   minutes and is renewed each time the render tries again.
 
-Nothing tears a query down while it is owned or awaited. The lease additionally protects it
-from cache-pressure eviction, but an explicit release (a failed parallel read letting go of
-its siblings) still drops a query that is only leased.
+Nothing tears a query down while it is owned or awaited. When the lease ends and neither is
+true, the query closes; its result stays in the store's cache for `gcTime`. An explicit
+release (a failed parallel read letting go of its siblings) drops a query that is only leased.
 
 A parallel read throws its first failure to the boundary. Once a reader has observed
 that failure, a sibling that fails later must be ready for the next boundary reset,
@@ -602,17 +591,13 @@ After that the read is ordinary cached data and the owner's `staleTime` decides.
 cannot tell a render still waiting to commit from one it threw away, which is why both
 windows are measured in time.
 
-Unowned, unleased queries are bounded by a count budget per cache (20 entries, with the
-members of one parallel read counted together). That budget predates the lease and still
-does the bounding for window queries, which have no lease.
-
 ## Mutations And Optimism
 
 `useMutations()` in React and `figbird.m` elsewhere expose the same typed write proxy.
 The app chooses when to show a change.
 
 ```ts
-await m.issues.patch(id, { status: 'closed' })           // show immediately
+await m.issues.patch(id, { status: 'closed' }) // show immediately
 await m.issues.confirmed.patch(id, { status: 'closed' }) // wait for the server
 ```
 
@@ -633,8 +618,8 @@ They project and roll back together. Use an explicit mutation queue for ordered 
 
 **Per-record mutation lanes.** Keyed CRUD calls for one `(service, id)` apply their optimistic
 intents immediately but reach the adapter one at a time. A lane owns the ordered intents and their
-transport. An ordinary fetch, realtime change or full acknowledgement supplies
-a confirmed record. A successful write can also supply just an acknowledgement.
+transport. A reply that carries the whole row is one more confirmed change and takes the same path
+as a realtime event. A partial reply only confirms that the write was accepted.
 Rejection drops the failed intent, so rollback preserves newer
 fields even when the write began before the last fetch. A failed
 create cancels the queued writes that depended on the identity. Different records stay parallel,
@@ -671,32 +656,28 @@ For example, if the server accepts a rename and then rejects a second rename,
 the list and detail view both show the first edit while verification is offline.
 A read sent before the first acknowledgement cannot erase it. A later complete
 answer replaces it, including when the server normalized the name. A known
-older row cannot verify an edit. Retry once, then keep the prior view with a
-background error if the second response is also stale. A read started
-before dispatch cannot be the new write’s echo. When a partial reply and a
-concurrent row have comparable versions for the same ID, the newer one wins.
-A newer reply keeps the accepted edit over the row's other fields. A newer
-row supersedes the edit. For tied or missing versions, compare top-level
-fields with the rollback point at dispatch. Keep the fields the server
-changed and apply the edit to the others. When a
-first read supplies the missing base, keep the edit until verification. Only
-another full read can settle conflicting edits to the same field. A verified
-deletion clears both the confirmed and accepted values. Replay uses the current
-projection, so a patch whose base was deleted cannot bring back the old row.
+older row cannot verify an edit. The read is retried like a failed one. If every
+retry is older too, the query keeps the newer rows it shows, without an error, and
+still owes a read. A read started before dispatch cannot be the new write's echo.
 
-A row's pending writes can change the visible value of a fetch or realtime event. The event
-keeps its source, and the journal records the server change once. Confirmed writes publish each
-acknowledgement as it arrives, even while another confirmed write waits its turn.
+A row that arrives while a write is out may or may not already hold it, and a
+partial reply cannot say. The client shows the row that arrived and reads it
+again, unless the reply carries a newer version. The edit can disappear for
+that round trip. A verified deletion clears both the confirmed and accepted
+values.
+
+Pending writes change what a fetch or event shows, never what it confirms.
+Each reply is published as it arrives, even while another write waits its turn.
 If a removal overtakes a patch or update, the reply cannot bring back the deleted
 row, even if no query had loaded it. A create can start a new lifetime for the ID,
 so a delayed removal from the previous lifetime must still allow that create to settle.
 
-The active intent overlay participates in fetch rebasing even when it predates the fetch cursor.
-Locally exact query nodes consume projected entity events immediately. Reconciliation that needs
-server truth — server windows, authoritative queries, and relational-filter invalidation — is
-collected by the lane and released once when the lane drains. Relational assembly itself needs no
-mutation-specific path: its ordinary root and relation query inputs already rebuild from projected
-events.
+A successful remove ends the record's lifetime. Edits queued behind it are cancelled, up to
+the next queued create, even if someone else created the ID again meanwhile.
+
+Reads that need server truth wait until a write is confirmed. An edit that fails changed nothing,
+so nothing is read. Relational assembly needs no mutation-specific path: its ordinary root and
+relation query inputs already rebuild.
 
 **Explicit serial mutation queues.** A feature can create one long-lived queue through
 `figbird.createMutationQueue(config)` or a component-owned queue through `useMutationQueue()` or
@@ -719,10 +700,8 @@ terminal failure, because no UI remains to choose retry or discard. A remove is 
 boundary: success supersedes later old-lifetime patches, while failure restores and replays them.
 Queues provide ordering, not atomic commit or durable offline delivery.
 
-Projected relational-filter dependencies now trigger a local membership pass immediately. The
-record lane retains one cumulative transition and emits it through a separate settlement channel
-when the lane drains, allowing one server reconciliation without a refetch for each intermediate
-keystroke.
+An edit to a related row moves the parents it affects at once. Only the confirmed change asks the
+server about the ones the client cannot decide, so keystrokes cause no reads.
 
 `optimisticPatch` separates the record fragment used for local projection from the adapter payload.
 This covers domain translations such as projecting `{ status: 'completed' }` while sending
@@ -826,13 +805,10 @@ we double-check).
   whenever the client can evaluate the filter and sort, custom operators included. It answers
   no other query: a narrower find, or a page of the same rows, is its own query and fetches
   from the server. A list the server contradicts (it returns a row the filter rejects) becomes
-  server-decided for its lifetime, even across empty results. A paginated walk of an
-  unfiltered `.all()` can skip a row if another row disappears between pages. When available,
-  `findByIds` verifies omissions before they count as deletions. A verified deletion
-  can shift an offset page or change a count even when the row was off screen. The
-  lookup proves absence, but the cached row may predate the version the page counted.
-  If verification fails, the list still gets its response and other live queries showing
-  the missing rows check again. Like any query it refetches on reconnect only while
+  server-decided for its lifetime, even across empty results. A row deleted
+  between two offset pages would make the walk step over another one, so when the total shrinks
+  it goes back that far. A deletion and a creation between the same two pages cancel out and can
+  still hide a row until the next read; cursor pages don't have this gap. Like any query it refetches on reconnect only while
   something holds it. Refuses `.limit()`/`.skip()` at the verb level (windowing
   contradicts "all"; `.orderBy()` is fine — order doesn't affect completeness); server-only
   predicates still go to the server.
@@ -845,7 +821,7 @@ The recipe table:
 | Complete filtered sets ("no page cap" reads)  | `.where(...).all()` — exhaustive, merge-kept   |
 | Ordinary live data                            | default: swr + classification                  |
 | Expensive-but-tolerant data                   | `staleTime` — bounded revalidation, still live |
-| Results insulated from realtime events       | `.snapshot()` with the desired `staleTime`      |
+| Results insulated from realtime events        | `.snapshot()` with the desired `staleTime`     |
 
 ## Router Integration
 
@@ -1625,19 +1601,17 @@ the second update before the first.
 
 The replica may already hold the final values for a batch. Each page keeps the old
 position and value of an untouched row until that row's own change is evaluated.
-This also applies when several rows change in one sibling response.
+This also applies when several rows change in one batch.
 
 Each query gets one entry in the batch's refresh plan. A full row and an ID-only notification
-can both require a page refill. They contribute their causes to the same request. Finds go
-first so they can answer waiting gets. Inactive queries keep the obligation until they remount.
+can both require a page refill. They contribute their causes to the same request. Inactive queries keep the obligation until they remount.
 
-When two reads overlap, compare each returned row with the latest confirmed value once.
-An ordinary read updates the replica. The journal keeps changes that may affect membership,
-including verified deletions. A large read cannot crowd those changes out of the journal.
+When a response lands, compare each returned row with what events, writes and the query's
+own previous answer said. Only events and replies are logged for the requests still out.
 
 An entity list can use a newer title immediately. If the sort key changed and the response
-contains every matching row, sort them again while rechecking. If a missing row might belong
-on the page, wait for a fresh answer. A projection or computed result keeps its own server
+contains every matching row, sort them again. A page shows what it can prove and rechecks.
+A projection or computed result keeps its own server
 values while it refreshes. A raw title from a detail read cannot supply a formatted title.
 
 A subscriber may already have started the follow-up. Only the dispatch that still owns
@@ -1751,18 +1725,14 @@ cached rows may have stopped matching the server:
 - `requiredAt` per query: the query was asked to reconcile, for any reason (an event it could
   not apply, a failed refetch).
 
-A server answer is current as of the count read when its request was sent (the fetch journal
-replays events that arrive meanwhile). A query is synced when its last answer is not older than
+A server answer is current as of the count read when its request was sent (changes that
+arrive meanwhile are applied to it). A query is synced when its last answer is not older than
 its service's `trustedFrom` or its own `requiredAt`. A response older than the answer a query
 already holds is discarded.
 
-After a connection gap each active live find checks its own answer, and a query
-nobody holds is not refetched in the background. A get shows one row, so it is treated by row:
-once another query's answer, requested after the get was asked to check, has brought its row
-back, the get is current with no request of its own. Finds are sent first. A get waits only
-for a live find that holds its row and has a request in flight. When that request finishes,
-the get checks again. An unrelated find or a retry in backoff never delays it.
-`query.refetch()` on a get always asks the server.
+After a connection gap each active live query checks its own answer, and a query
+nobody holds is not refetched in the background. Gets check themselves too. With `batchGets`
+those sent together share one request.
 
 The ledger is read in one more place. A get, or a find pinned to ids, that starts from cached
 rows takes its `fetchedAt` from the settled, synced queries that hold those rows. When none

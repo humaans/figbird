@@ -39,8 +39,13 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
   #prefetch: PrefetchLease | null = null
   #coldReadGroup: ColdReadGroup = { observed: false }
 
-  constructor(clock: Clock, defaultStaleTime: number, boundaryFailures: BoundaryFailures) {
-    super(clock, boundaryFailures)
+  constructor(
+    clock: Clock,
+    defaultStaleTime: number,
+    boundaryFailures: BoundaryFailures,
+    onLeaseExpired: () => void,
+  ) {
+    super(clock, boundaryFailures, onLeaseExpired)
     this.#clock = clock
     this.#defaultStaleTime = defaultStaleTime
   }
@@ -132,13 +137,12 @@ export class RelationalQueryLifetime<TListener> extends QueryLifetime<TListener,
     return this.read('root', null, start)
   }
 
-  settleSuspense(error: Error | null): boolean {
+  settleSuspense(error: Error | null): void {
     const wasPending = this.reads.get('root')?.status === 'pending'
     this.settle('root', null, error)
     if (error) this.markUnthrownFailure('root')
     else this.clearUnthrownFailure('root')
     if (wasPending && !this.owned) this.settledRenderRead(error !== null)
-    return wasPending
   }
 
   override reset(): void {

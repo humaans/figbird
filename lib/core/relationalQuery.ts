@@ -13,6 +13,7 @@ import { cursorQueryCanKeepPrefix, cursorQueryInputsUnchanged } from './cursorMa
 import { buildCursorPageDescriptor, buildOffsetPageDescriptor } from './pageChain.js'
 import type { QueryAST } from './queryBuilder.js'
 import { explainQueryNode, rootAllPages, rootServerReasons } from './queryClassification.js'
+import { wasReadFirst } from './queryTypes.js'
 import type { QueryRef } from './queryRef.js'
 import { queryIdentityKey, type QueryLifecycleConfig } from './queryIdentity.js'
 import type {
@@ -140,8 +141,6 @@ export interface RelationalRootOverride {
 }
 
 interface RelationalQueryOptions {
-  onIdle?: () => void
-  onLeaseExpired?: () => void
   defaultStaleTime?: number
   root?: RelationalRootOverride
 }
@@ -206,7 +205,7 @@ export class RelationalQueryRef<
   #lastGatherWasPartial = false
   #assembleRelations: ReturnType<typeof createRelationAssembler> | null = null
 
-  /** @internal Queries suspended together share one abandoned-read retention unit. */
+  /** @internal Queries suspended together release their failures together. */
   get coldReadGroup(): ColdReadGroup {
     return this.#lifetime.coldReadGroup
   }
@@ -215,8 +214,6 @@ export class RelationalQueryRef<
     this.#lifetime.setColdReadGroup(group)
   }
 
-  #onIdle: (() => void) | null
-  #onLeaseExpired: (() => void) | null
   #onEvict: (() => void) | null = null
   #name: string | undefined
   #rootOverride: RelationalRootOverride | null
@@ -242,14 +239,16 @@ export class RelationalQueryRef<
       host.queryStore.localOperators,
     )
     this.#queryId = `rq/${hashObject(options?.root ? { ast, root: options.root } : ast)}`
-    this.#onIdle = options?.onIdle ?? null
-    this.#onLeaseExpired = options?.onLeaseExpired ?? null
     this.#onEvict = onEvict ?? null
     this.#defaultStaleTime = options?.defaultStaleTime ?? 0
     this.#lifetime = new RelationalQueryLifetime(
       host.clock,
       this.#defaultStaleTime,
       host.queryStore.boundaryFailures,
+      // A read still in flight is held again for its render when it settles.
+      () => {
+        if (this.#lifetime.canAbandon()) this.#cleanup()
+      },
     )
     this.#rootOverride = options?.root ?? null
     this.#relations = new RelationTree<TMeta>({
@@ -444,9 +443,7 @@ export class RelationalQueryRef<
         if (!this.#lifetime.awaited) return true
         // A render is suspended on this read. Tearing the graph down would leave its
         // promise unsettled, so the read stays and is handed over to that render.
-        this.#lifetime.handoffToAwaitingRender(() =>
-          this.#handleLeaseExpired(() => this.#onLeaseExpired?.()),
-        )
+        this.#lifetime.handoffToAwaitingRender()
         return false
       },
       () => this.#cleanup(),
@@ -685,18 +682,7 @@ export class RelationalQueryRef<
           ? {
               subscribe: (fn: (event: ProcessedCacheEvent) => void) =>
                 this.#host.queryStore.subscribeToProcessedEvents(event => {
-                  if (event.serviceName !== serviceName) return
-                  // Ignore newly fetch-discovered rows (cold fetch / loadMore); otherwise
-                  // loading a page self-reconciles. Fetch updates/removals still flow through
-                  // so sort or membership changes reconcile the cursor prefix.
-                  if (
-                    event.mode === 'server' &&
-                    event.source === 'fetch' &&
-                    event.type === 'created'
-                  ) {
-                    return
-                  }
-                  fn(event)
+                  if (event.serviceName === serviceName) fn(event)
                 }),
               subscribeToInvalidations: (fn: () => void) =>
                 this.#host.queryStore.subscribeToRealtimeInvalidations(event => {
@@ -705,6 +691,7 @@ export class RelationalQueryRef<
               canKeepPrefix: (event: ProcessedCacheEvent) =>
                 (event.type === 'patched' || event.type === 'updated') &&
                 event.previousItem !== null &&
+                !wasReadFirst(event) &&
                 cursorQueryInputsUnchanged(this.#ast.query, event.previousItem, event.item),
             }
           : undefined
@@ -888,10 +875,7 @@ export class RelationalQueryRef<
    */
   #settleSuspense(snapshot: RelationalQueryState<T>): void {
     if (snapshot.status !== 'success' && snapshot.status !== 'error') return
-    const wasPending = this.#lifetime.settleSuspense(
-      snapshot.status === 'error' ? snapshot.error : null,
-    )
-    if (wasPending) this.#onIdle?.()
+    this.#lifetime.settleSuspense(snapshot.status === 'error' ? snapshot.error : null)
   }
 
   /**
@@ -940,25 +924,9 @@ export class RelationalQueryRef<
     })
   }
 
-  /** @internal Protect uncommitted reads before budget-driven eviction. */
-  retainRenderRead(onExpire: () => void): void {
-    this.#lifetime.retainRenderRead(() => this.#handleLeaseExpired(onExpire))
-  }
-
-  /** Drop an unowned failed read when its render lease expires; otherwise defer to `fallback`. */
-  #handleLeaseExpired(fallback: () => void): void {
-    if (!this.#lifetime.owned && this.getSnapshot().status === 'error') this.#cleanup()
-    else fallback()
-  }
-
-  canEvictAbandonedRead(): boolean {
-    return this.#lifetime.canEvict()
-  }
-
-  evictAbandonedRead(): boolean {
-    if (!this.canEvictAbandonedRead()) return false
-    this.#cleanup()
-    return true
+  /** @internal */
+  holdForRender(): void {
+    this.#lifetime.holdForRender()
   }
 
   /** @internal Release readers and pending Suspense work when the instance closes. */

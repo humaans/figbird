@@ -54,8 +54,8 @@ export type RenderReadClaim =
  */
 export class RenderRead {
   readonly #clock: Clock
+  readonly #onExpire: () => void
   #timer: ClockTimer | null = null
-  #onExpire: (() => void) | null = null
   // The read the render started: when it settled, the staleness it accepted from cache,
   // and the store's fetch revision when it began. Everything it used is that fresh or
   // was fetched after that revision.
@@ -65,8 +65,10 @@ export class RenderRead {
   #staleTime = 0
   #fetchedAfter: number | undefined = undefined
 
-  constructor(clock: Clock) {
+  /** `onExpire` runs when no render used the query for a while and nothing owns it. */
+  constructor(clock: Clock, onExpire: () => void) {
     this.#clock = clock
+    this.#onExpire = onExpire
   }
 
   /** The lease is running: a render may still commit and expects this result. */
@@ -75,9 +77,13 @@ export class RenderRead {
   }
 
   /** A render used the query. Starts or extends the lease. */
-  retain(onExpire: () => void): void {
-    this.#onExpire = onExpire
-    this.#renew()
+  hold(): void {
+    this.#timer?.cancel()
+    this.#timer = this.#clock.setTimeout(() => {
+      this.#timer = null
+      this.#onExpire()
+    }, RENDER_READ_LEASE_MS)
+    this.#timer.unref()
   }
 
   /** The render started the query's graph. `unowned` is false when an owner started it. */
@@ -93,16 +99,16 @@ export class RenderRead {
    * The last owner left while a render was suspended on this read; hand the read
    * over to that render so it stays protected and adoptable when the render commits.
    */
-  handoffToAwaitingRender(onExpire: () => void): void {
+  handoffToAwaitingRender(): void {
     this.#claimGeneration++
     this.#awaitingOwner = true
     this.#settledAt = this.#clock.now()
-    this.retain(onExpire)
+    this.hold()
   }
 
   /** The read the render is suspended on settled; the render is about to try again. */
   settled(failed = false): void {
-    this.#renew()
+    this.hold()
     this.#settledAt = this.#clock.now()
     if (failed) {
       // A Suspense render never commits an error, so a failed render read must not
@@ -140,19 +146,8 @@ export class RenderRead {
     this.#awaitingOwner = false
   }
 
-  #renew(): void {
-    if (!this.#onExpire) return
-    this.#timer?.cancel()
-    this.#timer = this.#clock.setTimeout(() => {
-      this.#timer = null
-      this.#onExpire?.()
-    }, RENDER_READ_LEASE_MS)
-    this.#timer.unref()
-  }
-
   #endLease(): void {
     this.#timer?.cancel()
     this.#timer = null
-    this.#onExpire = null
   }
 }

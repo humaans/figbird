@@ -5,12 +5,11 @@ import type {
   ProcessedProjectionEvent,
   ProcessedServerEvent,
   OptimisticOverlayEntry,
-  ProcessedCacheEvent,
   QueuedEvent,
   RowSource,
   ServiceState,
 } from './queryTypes.js'
-import { entityKey, isIdOnlyPayload } from './queryTypes.js'
+import { isIdOnlyPayload } from './queryTypes.js'
 import { datesToIso } from './wireDates.js'
 import { isPlainRecord, sameValue } from './valueEquality.js'
 
@@ -48,6 +47,8 @@ interface RecordBase {
   creation?: ProcessedProjectionEvent
 }
 
+const MAX_REMEMBERED_REMOVALS = 1000
+
 /** Project pending intents over the latest accepted or confirmed value. */
 export class EntityReplica {
   readonly #wireForms = new WeakMap<MutationDescriptor, OptimisticData>()
@@ -56,6 +57,9 @@ export class EntityReplica {
   readonly #drafts = new WeakSet<object>()
   readonly #bases = new Map<EntityKey, RecordBase>()
   readonly #overlay = new Map<EntityKey, OptimisticOverlayEntry>()
+  readonly #edited = new Set<EntityKey>()
+  /** Rows we saw removed. A late notification can't bring one back. */
+  readonly #removed = new Map<EntityKey, unknown>()
   readonly #visible: Map<EntityKey, unknown>
   /** Counts confirmations and invalidations, so each can be ordered against the others. */
   #tick = 0
@@ -82,10 +86,16 @@ export class EntityReplica {
     return base?.accepted?.item ?? base?.confirmed?.item ?? base?.creation?.item
   }
 
-  /** Only a row the server has accepted can be removed by a later omission. */
-  accepted(key: EntityKey) {
-    const base = this.#bases.get(key)
-    return base?.accepted ?? base?.confirmed
+  /** Rows whose shown value isn't the confirmed one: pending edits, and accepted
+   * writes whose reply didn't carry the row. */
+  get edited(): ReadonlySet<EntityKey> {
+    return this.#edited
+  }
+
+  /** Whether an answer requested at `sentAt` was sent after this row's last accepted write. */
+  seesWrite(key: EntityKey, sentAt: number): boolean {
+    const accepted = this.#bases.get(key)?.accepted
+    return accepted !== undefined && accepted.at <= sentAt
   }
 
   getSynced(key: EntityKey): unknown {
@@ -94,6 +104,11 @@ export class EntityReplica {
 
   hasSynced(key: EntityKey): boolean {
     return this.#bases.get(key)?.confirmed !== undefined
+  }
+
+  /** When the server accepted a write whose reply didn't carry the row. */
+  acceptedAt(key: EntityKey): number | undefined {
+    return this.#bases.get(key)?.accepted?.at
   }
 
   /** An accepted input can restore a reader, never establish new membership. */
@@ -154,9 +169,15 @@ export class EntityReplica {
     return ++this.#tick
   }
 
-  /** Whether the server confirmed the row after `tick`. */
-  confirmedSince(key: EntityKey, tick: number): boolean {
-    return (this.#bases.get(key)?.confirmed?.at ?? 0) > tick
+  /** Whether every query was told of the current version, by an event or by the user's own save. */
+  isAnnounced(key: EntityKey): boolean {
+    return this.#bases.get(key)?.confirmed?.source === 'live'
+  }
+
+  /** Whether the row was heard of since a write was sent. A read sent before can't show the write. */
+  mayShowWrite(key: EntityKey, sentAt: number): boolean {
+    const confirmed = this.#bases.get(key)?.confirmed
+    return !confirmed || (confirmed.requestedAt ?? confirmed.at) > sentAt
   }
 
   /**
@@ -181,11 +202,11 @@ export class EntityReplica {
 
   /** Whether the row is cached and was confirmed since the service last may have missed changes. */
   isCurrent(key: EntityKey): boolean {
-    return this.sourceOf(key) !== 'stale'
+    return this.#sourceOf(key) !== 'stale'
   }
 
   /** Where queries learned the current version, before applying the next change. */
-  sourceOf(key: EntityKey): RowSource {
+  #sourceOf(key: EntityKey): RowSource {
     const base = this.#bases.get(key)
     const confirmation = base?.confirmed
     if (
@@ -196,12 +217,6 @@ export class EntityReplica {
     )
       return 'stale'
     return confirmation.source
-  }
-
-  /** Write a confirmed server row and refresh the visible view. */
-  writeSynced(key: EntityKey, item: unknown): void {
-    this.#confirm(key, item)
-    this.#syncVisible(key)
   }
 
   /** A pending bulk create supplies a base to edits on each ID. Only the
@@ -227,27 +242,9 @@ export class EntityReplica {
     key: EntityKey,
     desc: MutationDescriptor,
     getId: (item: unknown) => ItemId | undefined,
-    dispatched?: { base: unknown; sentAt: number } | null,
   ): void {
-    if (desc.method === 'create' && this.hasSynced(key)) return
-    const current = this.getBase(key)
-    let next = this.#applyIntent(current, desc, getId)
-    const confirmed = this.#bases.get(key)?.confirmed
-    if (dispatched && confirmed && (confirmed.requestedAt ?? confirmed.at) > dispatched.sentAt) {
-      // A newer row may contain a normalized echo or an unrelated edit.
-      // Keep fields the server changed and accept the rest of our intent.
-      // A first fetch can supply the fields missing at dispatch. There is
-      // no earlier row to compare, so retain the edit already on screen.
-      const baseline =
-        dispatched.base ?? (confirmed.requestedAt !== undefined ? current : undefined)
-      if (!isPlainRecord(baseline) || !isPlainRecord(current) || !isPlainRecord(next)) return
-      const unchanged = Object.entries(next).filter(([field]) =>
-        sameValue(baseline[field], current[field]),
-      )
-      next = { ...current, ...Object.fromEntries(unchanged) }
-      if (sameValue(next, current)) return
-    }
-    this.#acknowledge(key, next)
+    if (desc.method === 'create' ? this.hasSynced(key) : this.#removed.has(key)) return
+    this.#acknowledge(key, this.#applyIntent(this.getBase(key), desc, getId))
   }
 
   #acknowledge(key: EntityKey, item: unknown): void {
@@ -265,7 +262,7 @@ export class EntityReplica {
   }
 
   /** Set or clear the optimistic overlay for `key` and refresh the visible view. */
-  setOverlay(key: EntityKey, entry: OptimisticOverlayEntry | null): void {
+  #setOverlay(key: EntityKey, entry: OptimisticOverlayEntry | null): void {
     if (entry === null) this.#overlay.delete(key)
     else this.#overlay.set(key, entry)
     this.#syncVisible(key)
@@ -294,7 +291,7 @@ export class EntityReplica {
       pending = true
       next = this.#applyIntent(next, write.desc, getId)
     }
-    this.setOverlay(
+    this.#setOverlay(
       key,
       !pending ? null : next === undefined ? { kind: 'delete' } : { kind: 'upsert', item: next },
     )
@@ -355,83 +352,85 @@ export class EntityReplica {
     return wire
   }
 
-  /** Rebase a pending write before the next change in the same batch observes this row. */
-  applyEvents({
-    serviceName,
-    events,
-    getId,
-    isItemStale,
-    isInvalidation,
-    processedEvents,
-    rebase,
-  }: {
-    serviceName: string
-    events: readonly QueuedEvent[]
-    getId: (item: unknown) => ItemId | undefined
-    isItemStale: (curr: unknown, next: unknown) => boolean
-    isInvalidation?: (event: QueuedEvent, id: EntityKey, current: unknown) => boolean
-    processedEvents: ProcessedCacheEvent[]
-    rebase?: (event: ProcessedServerEvent, previousVisible: unknown) => ProcessedServerEvent | null
-  }): void {
-    for (const queued of events) {
-      const id = getId(queued.item)
-      if (id === undefined) continue
-      const itemId = entityKey(id)
-
-      const previousSynced = this.getSynced(itemId) ?? null
-      if (isInvalidation?.(queued, itemId, previousSynced)) {
+  /** Learn what one event, reply or fetched row says the server holds. 'unsure' asks for a read. */
+  applyEvent(
+    queued: QueuedEvent,
+    itemId: EntityKey,
+    isItemStale: (current: unknown, next: unknown) => boolean,
+  ): ProcessedServerEvent | 'unsure' | null {
+    const { source, type, sentAt } = queued
+    const previousItem = this.getSynced(itemId) ?? null
+    let { item } = queued
+    let membershipOnly = false
+    if (type !== 'removed') {
+      const older = previousItem !== null && isItemStale(previousItem, item)
+      // Only a new lifetime of the ID may follow a removal.
+      const late =
+        source !== 'fetch' &&
+        this.#removed.has(itemId) &&
+        (type !== 'created' || isItemStale(this.#removed.get(itemId), item))
+      // A reply and a change that arrived before it can't be ordered.
+      const conflict =
+        queued.changed === true &&
+        previousItem !== null &&
+        !older &&
+        !isItemStale(item, previousItem) &&
+        !sameValue(previousItem, item)
+      // A write the server accepted came before the removal.
+      if (late && source === 'mutation') return null
+      if (late || conflict) {
         this.invalidateRow(itemId)
-        continue
+        return 'unsure'
       }
-      if (queued.type !== 'removed' && this.predatesAcceptedWrite(itemId, queued.item, isItemStale))
-        continue
-      let event = queued
-      if (previousSynced && event.type !== 'removed' && isItemStale(previousSynced, event.item)) {
-        // An older created still tells queries the row exists; they get the newer
-        // confirmed copy, since the row may have reached the cache without joining them.
-        if (event.type !== 'created') continue
-        event = { ...event, item: previousSynced, membershipOnly: true }
+      if (this.predatesAcceptedWrite(itemId, item, isItemStale)) return null
+      if (older) {
+        // An older created still tells queries the row exists, and an older reply that
+        // the edit they show was saved. They get the newer confirmed copy, since it may
+        // have reached the cache without reaching them.
+        if (type !== 'created' && source !== 'mutation') return null
+        if (source !== 'mutation' && !sameValue(previousItem, item)) this.invalidateRow(itemId)
+        item = previousItem
+        membershipOnly = true
       }
-      const sentAt = event.source === 'fetch' ? event.sentAt : undefined
       if (
-        !event.membershipOnly &&
-        event.source === 'fetch' &&
-        event.type !== 'removed' &&
-        previousSynced !== null &&
+        !membershipOnly &&
+        source === 'fetch' &&
+        previousItem !== null &&
         !this.hasPrivateBase(itemId) &&
-        sameValue(previousSynced, event.item)
+        sameValue(previousItem, item)
       ) {
-        this.#confirm(itemId, previousSynced, sentAt)
-        continue
+        this.#confirm(itemId, previousItem, sentAt)
+        return null
       }
-
-      const previousSource = this.sourceOf(itemId)
-      const previousVisible = this.getProjected(itemId) ?? null
-      if (event.type === 'removed') {
-        this.forget(itemId)
-      } else if (!event.membershipOnly) {
-        this.#confirm(itemId, event.item, sentAt)
-        this.#syncVisible(itemId)
-      }
-      const confirmed: ProcessedServerEvent = {
-        ...event,
-        serviceName,
-        previousItem: previousSynced,
-        itemId,
-        previousSource,
-      }
-      const change = rebase ? rebase(confirmed, previousVisible) : confirmed
-      if (change) processedEvents.push(change)
     }
+
+    const previousSource = this.#sourceOf(itemId)
+    if (type === 'removed') {
+      this.#rememberRemoval(itemId, item)
+      this.forget(itemId)
+    } else if (!membershipOnly) {
+      this.#confirm(itemId, item, sentAt)
+      this.#syncVisible(itemId)
+    }
+    return { ...queued, item, previousItem, itemId, previousSource }
+  }
+
+  #rememberRemoval(key: EntityKey, item: unknown): void {
+    this.#removed.delete(key)
+    this.#removed.set(key, item)
+    // Late notifications arrive soon after the removal, so only recent ones matter.
+    if (this.#removed.size > MAX_REMEMBERED_REMOVALS)
+      this.#removed.delete(this.#removed.keys().next().value!)
   }
 
   /** Store a confirmed row. `sentAt` is the stamp of the request that fetched it, if one did. */
   #confirm(key: EntityKey, item: unknown, sentAt?: number): void {
+    this.#removed.delete(key)
     const at = ++this.#tick
     let source: RowSource = 'live'
     let invalidatedAt: number | undefined
     if (sentAt !== undefined) {
-      const prior = this.sourceOf(key)
+      const prior = this.#sourceOf(key)
       // A read sent before a row or service invalidation cannot repair it.
       const gap = this.pendingInvalidation(key)
       if (sentAt < gap) invalidatedAt = gap
@@ -442,6 +441,9 @@ export class EntityReplica {
   }
 
   #syncVisible(key: EntityKey): void {
+    const base = this.#bases.get(key)
+    if (this.#overlay.has(key) || base?.accepted || base?.creation) this.#edited.add(key)
+    else this.#edited.delete(key)
     const projected = this.getProjected(key)
     if (projected === undefined || this.hasPrivateBase(key)) this.#visible.delete(key)
     else this.#visible.set(key, projected)

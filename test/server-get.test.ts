@@ -306,6 +306,8 @@ test('a server get reports an error once its row is removed', async t => {
   delete people.data[1]
   people.emit('removed', person)
   await waitFor(() => query.getSnapshot().error !== null, 'removal')
+  t.is(query.getSnapshot().error?.message, 'Item 1 has been removed')
+  await waitFor(() => !query.getSnapshot().isFetching, 'the check with the server')
 
   t.like(query.getSnapshot(), {
     status: 'success',
@@ -374,7 +376,7 @@ test('a parameterised response cannot replace the ordinary row for that id', asy
 })
 
 for (const timing of ['before', 'during'] as const) {
-  test(`a parameterised get opened ${timing} an edit keeps the server answer after rejection and failed refresh`, async t => {
+  test(`a parameterised get opened ${timing} an edit keeps the server answer after a rejection`, async t => {
     const { figbird, people } = createApp()
     t.teardown(() => figbird.dispose())
     const plain = figbird.query(figbird.q.people.get(1))
@@ -403,7 +405,7 @@ for (const timing of ['before', 'during'] as const) {
     await t.throwsAsync(write, { message: 'rejected' })
     await flushTasks()
     t.deepEqual(plain.getSnapshot().data, person)
-    t.is(detail.getSnapshot().error?.message, 'offline')
+    t.is(detail.getSnapshot().error, null)
     t.deepEqual(detail.getSnapshot().data, computed)
     t.deepEqual(during, computed)
   })

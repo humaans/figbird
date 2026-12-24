@@ -124,7 +124,7 @@ test('a query or custom params keep a get out of the batch', async t => {
 })
 
 for (const covered of [0, 15, 30]) {
-  test(`reconnect batches only the gets a list leaves unanswered (${covered} of 30 covered)`, async t => {
+  test(`reconnect reads the list once and every get in one batch (${covered} of 30 in the list)`, async t => {
     const { figbird, io, people } = app(t, true)
     const list = figbird.query(
       q.people.where({ id: { $in: Array.from({ length: covered }, (_, i) => i + 1) } }).all(),
@@ -142,7 +142,7 @@ for (const covered of [0, 15, 30]) {
       () => refs.every((ref, i) => ref.getSnapshot().data?.name === 'New ' + (i + 1)),
       'all fresh details',
     )
-    t.is(people.counts.find - find, covered === 30 ? 1 : 2)
+    t.is(people.counts.find - find, 2)
     t.is(people.counts.get - get, 0)
   })
 }

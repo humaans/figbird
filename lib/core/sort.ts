@@ -49,3 +49,19 @@ export function buildComparator(
     return 0
   }
 }
+
+/** First index whose row sorts strictly after the item; ties follow their equals. */
+export function findInsertIndex(
+  rows: readonly unknown[],
+  item: unknown,
+  compare: (a: unknown, b: unknown) => number,
+): number {
+  let low = 0
+  let high = rows.length
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if (compare(item, rows[middle]) < 0) high = middle
+    else low = middle + 1
+  }
+  return low
+}

@@ -378,7 +378,7 @@ test('custom q: prefetch is idempotent and preparation adopts the warmed result'
   t.is(calls, 1)
 })
 
-test('custom q: abandoned Suspense results are bounded while parallel groups are retained together', async t => {
+test('custom q: results of abandoned renders are dropped when their lease ends', async t => {
   const { figbird: original, adapter } = app()
   original.dispose()
   const clock = new TestClock()
@@ -389,7 +389,7 @@ test('custom q: abandoned Suspense results are bounded while parallel groups are
     await figbird.query(figbird.q.jobs.getCheck({ id })).suspensePromise()
   t.is(figbird.inspect().length, 25)
   await clock.advance(RENDER_READ_LEASE_MS)
-  t.is(figbird.inspect().length, 20)
+  t.is(figbird.inspect().length, 0)
   const group = { observed: false }
   const refs = Array.from({ length: 25 }, (_, id) => {
     const ref = figbird.query(figbird.q.jobs.getCheck({ id: id + 100 }))

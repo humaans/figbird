@@ -97,7 +97,7 @@ for (const shape of ['single', 'batch'] as const)
 
 // With identical server evidence the source of a deletion makes no difference.
 // A snapshot stays frozen. A server-owned survivor keeps its computed value.
-for (const source of ['realtime', 'confirmed', 'optimistic', 'verified absence'] as const)
+for (const source of ['realtime', 'confirmed', 'optimistic'] as const)
   for (const kind of ['schema', 'select', 'explicit'] as const)
     for (const recovery of ['offline', 'success'] as const)
       test(`${source} deletion, ${kind} list, ${recovery}: remove once and retain other values`, async t => {
@@ -131,8 +131,7 @@ for (const source of ['realtime', 'confirmed', 'optimistic', 'verified absence']
         t.deepEqual(projected.getSnapshot().data, [ada, computed])
         delete people.data[1]
         people.remove = async () => ada
-        if (source === 'verified absence') all.refetch()
-        else if (source === 'realtime') people.emit('removed', { id: 1 })
+        if (source === 'realtime') people.emit('removed', { id: 1 })
         else
           await (source === 'confirmed' ? figbird.m.people.confirmed : figbird.m.people).remove(1)
         await flushTasks()
@@ -145,92 +144,48 @@ for (const source of ['realtime', 'confirmed', 'optimistic', 'verified absence']
         t.is(reads, 2)
       })
 
-for (const verified of [false, true])
-  test(`a later omission only retires an accepted draft after verification (verified=${verified})`, async t => {
-    const { figbird, people } = app()
+for (const shape of ['single', 'batch', 'confirmed row'] as const)
+  test(`${shape}: a removal during an edit cannot replay the edit over a deletion`, async t => {
+    const confirmed = shape === 'confirmed row'
+    const { figbird, people } = app(confirmed ? { 1: ada } : {})
     t.teardown(() => figbird.dispose())
     const list = figbird.query(figbird.q.people.all())
     t.teardown(list.subscribe(() => {}))
     await list.suspensePromise()
-    const find = people.find.bind(people)
     const draft = { id: 1, name: 'Ada' }
-    Object.assign(people, { create: async () => draft, find: offline, get: offline })
-    const create = figbird.m.people.create(draft, {
-      params: { query: { $select: ['id', 'name'] } },
+    const edit = deferred<Person>()
+    Object.assign(people, {
+      create: async () => (shape === 'batch' ? [draft] : draft),
+      get: offline,
+      find: offline,
+      patch: () => edit.promise,
     })
+    const opts = { params: { query: { $select: ['id', 'name'] } } }
+    const create = confirmed
+      ? undefined
+      : shape === 'batch'
+        ? figbird.m.people.create([draft], opts)
+        : figbird.m.people.create(draft, opts)
     const detail = figbird.query(figbird.q.people.get(1))
     t.teardown(detail.subscribe(() => {}))
     await create
     await flushTasks()
-    t.deepEqual(detail.getSnapshot().data, draft)
-    t.deepEqual(list.getSnapshot().data, [draft])
-    let checked = false
-    people.find = async params => {
-      if (params?.query?.id) {
-        checked = true
-        if (!verified) return offline()
-      }
-      return find(params)
-    }
-    list.refetch()
+    const rename = figbird.m.people.patch(1, { name: 'rejected' })
     await flushTasks()
-    t.true(checked)
-    if (verified) {
-      t.is(detail.getSnapshot().error?.name, 'ItemRemovedError')
-      t.deepEqual(list.getSnapshot().data, [])
-    } else {
-      t.deepEqual(detail.getSnapshot().data, draft)
-      t.not(detail.getSnapshot().error?.name, 'ItemRemovedError')
-    }
+    t.is(detail.getSnapshot().data?.name, 'rejected')
+    delete people.data[1]
+    people.emit('removed', { id: 1 })
+    await flushTasks()
+    const during = list.getSnapshot().data
+    Object.assign(people, { find: offline })
+    edit.reject(new Error('rejected'))
+    await t.throwsAsync(rename, { message: 'rejected' })
+    await flushTasks()
+    t.is(detail.getSnapshot().error?.name, 'ItemRemovedError')
+    t.deepEqual(list.getSnapshot().data, [])
+    t.is(list.rootMetadata().total, 0)
+    t.deepEqual(during, [])
   })
-
-for (const shape of ['single', 'batch', 'confirmed row'] as const)
-  for (const source of ['realtime', 'verified absence'] as const)
-    test(`${shape}: ${source} during an edit cannot replay the edit over a deletion`, async t => {
-      const confirmed = shape === 'confirmed row'
-      const { figbird, people } = app(confirmed ? { 1: ada } : {})
-      t.teardown(() => figbird.dispose())
-      const list = figbird.query(figbird.q.people.all())
-      t.teardown(list.subscribe(() => {}))
-      await list.suspensePromise()
-      const find = people.find.bind(people)
-      const draft = { id: 1, name: 'Ada' }
-      const edit = deferred<Person>()
-      Object.assign(people, {
-        create: async () => (shape === 'batch' ? [draft] : draft),
-        get: offline,
-        find: offline,
-        patch: () => edit.promise,
-      })
-      const opts = { params: { query: { $select: ['id', 'name'] } } }
-      const create = confirmed
-        ? undefined
-        : shape === 'batch'
-          ? figbird.m.people.create([draft], opts)
-          : figbird.m.people.create(draft, opts)
-      const detail = figbird.query(figbird.q.people.get(1))
-      t.teardown(detail.subscribe(() => {}))
-      await create
-      await flushTasks()
-      const rename = figbird.m.people.patch(1, { name: 'rejected' })
-      await flushTasks()
-      t.is(detail.getSnapshot().data?.name, 'rejected')
-      delete people.data[1]
-      if (source === 'verified absence') {
-        people.find = find
-        list.refetch()
-      } else people.emit('removed', { id: 1 })
-      await flushTasks()
-      const during = list.getSnapshot().data
-      Object.assign(people, { find: offline })
-      edit.reject(new Error('rejected'))
-      await t.throwsAsync(rename, { message: 'rejected' })
-      await flushTasks()
-      t.is(detail.getSnapshot().error?.name, 'ItemRemovedError')
-      t.deepEqual(list.getSnapshot().data, [])
-      t.is(list.rootMetadata().total, 0)
-      t.deepEqual(during, [])
-    })
 
 for (const batch of [false, true])
   for (const kind of ['find', 'all', 'filtered find', 'filtered all'] as const)
@@ -426,7 +381,7 @@ for (const reply of ['selected', 'id', 'complete'] as const)
 
 for (const mode of ['server', 'parameter'] as const)
   for (const read of ['get', 'find'] as const)
-    test(`a first independent ${read} of a ${mode} relation rechecks the parent filter`, async t => {
+    test(`an event after a first ${read} of a ${mode} relation rechecks the parent filter`, async t => {
       const { figbird, feathers } = createTestApp(
         createSchema({
           services: {
@@ -474,6 +429,9 @@ for (const mode of ['server', 'parameter'] as const)
           : figbird.query(figbird.q.roles.all())
       t.teardown(sibling.subscribe(() => {}))
       await sibling.suspensePromise()
+      await flushTasks()
+      t.is(reads, 1)
+      roles.emit('patched', roles.data[2])
       await flushTasks()
       t.deepEqual(list.getSnapshot().data, [])
       t.is(reads, 2)
@@ -557,7 +515,9 @@ for (const changed of ['unrelated', 'normalized', 'both'] as const)
     for (const ref of [detail, list]) t.teardown(ref.subscribe(() => {}))
     await flushTasks()
     const ack = deferred<{ id: number }>()
-    Object.assign(people, { patch: () => ack.promise, find: offline, get: offline })
+    people.patch = () => ack.promise
+    // Nothing on the client says whether an unrelated change holds the edit. The read does.
+    if (changed !== 'unrelated') Object.assign(people, { find: offline, get: offline })
     const write = figbird.m.people.patch(
       1,
       { name: 'Grace', status: 'active' },
@@ -571,10 +531,11 @@ for (const changed of ['unrelated', 'normalized', 'both'] as const)
     }
     people.emit('patched', concurrent)
     await flushTasks()
+    const expected = { ...concurrent, name: changed === 'unrelated' ? 'Grace' : 'GRACE' }
+    people.data[1] = expected
     ack.resolve({ id: 1 })
     await write
     await flushTasks()
-    const expected = { ...concurrent, name: changed === 'unrelated' ? 'Grace' : 'GRACE' }
     t.deepEqual(detail.getSnapshot().data, expected)
     t.deepEqual(list.getSnapshot().data, [expected])
   })
@@ -670,7 +631,7 @@ test('a first read during an uncached patch cannot erase the accepted edit', asy
   t.teardown(list.subscribe(() => {}))
   await flushTasks()
   t.deepEqual(list.getSnapshot().data, [{ ...ada, name: 'accepted' }])
-  people.find = offline
+  people.data[1] = { ...ada, name: 'accepted' }
   ack.resolve({ id: 1 })
   await write
   await flushTasks()
@@ -723,9 +684,8 @@ for (const reader of ['get', 'list', 'both'] as const)
       let gets = 0,
         finds = 0
       Object.assign(people, {
-        get: async () => (++gets <= 2 ? stale : offline()),
-        find: async () =>
-          ++finds <= 2 ? { data: [stale], total: 1, limit: 10, skip: 0 } : offline(),
+        get: async () => (++gets, stale),
+        find: async () => (++finds, { data: [stale], total: 1, limit: 10, skip: 0 }),
         patch: async () => ({ id: 1, name: 'Grace', updatedAt: 3 }),
       })
       await figbird.m.people.patch(
@@ -736,10 +696,11 @@ for (const reader of ['get', 'list', 'both'] as const)
       await flushTasks()
       if (reader !== 'list') t.deepEqual(detail.getSnapshot().data, { ...original, name: 'Grace' })
       if (reader !== 'get') t.deepEqual(list.getSnapshot().data, [{ ...original, name: 'Grace' }])
-      t.is(gets, reader === 'list' ? 0 : 2)
-      t.is(finds, reader === 'get' ? 0 : 2)
+      // The client's retry setting decides how often to ask again. What it shows stays.
+      t.is(gets, reader === 'list' ? 0 : 1)
+      t.is(finds, reader === 'get' ? 0 : 1)
       const failure = reader === 'list' ? list.getSnapshot().error : detail.getSnapshot().error
-      t.regex(failure?.message ?? '', /older row/)
+      t.is(failure, null)
       t.false(figbird.getState().get('people')?.entities.has('1'))
       Object.assign(people, {
         get: async () => saved,
@@ -814,11 +775,9 @@ for (const batch of [false, true])
     await flushTasks()
     const reply = { id: 1, name: 'computed', updatedAt: 3 }
     const stale = { ...ada, name: 'older', updatedAt: 2 }
-    let reads = 0
     Object.assign(people, {
       create: async () => (batch ? [reply] : reply),
-      find: async () =>
-        ++reads <= 2 ? { data: [stale], total: 1, limit: 10, skip: 0 } : offline(),
+      find: async () => ({ data: [stale], total: 1, limit: 10, skip: 0 }),
     })
     const opts = { params: { query: { $select: ['id', 'name', 'updatedAt'] } } }
     if (batch) await figbird.m.people.create([ada], opts)
@@ -894,7 +853,7 @@ for (const [first, second] of [
       await flushTasks()
     }
     t.deepEqual(list.getSnapshot().data, [{ ...original, ...rename, ...archive }])
-    t.regex(list.getSnapshot().error?.message ?? '', /older row/)
+    t.is(list.getSnapshot().error, null)
   })
 
 for (const batch of [false, true])
@@ -912,16 +871,15 @@ for (const batch of [false, true])
     Object.assign(people, {
       create: async () => [reply],
       patch: async () => reply,
-      find: async () =>
-        ++reads <= 2 ? { data: [stale], total: 1, limit: 10, skip: 0 } : offline(),
+      find: async () => (++reads, { data: [stale], total: 1, limit: 10, skip: 0 }),
     })
     const opts = { params: { query: { $select: ['id', 'name', 'updatedAt'] } } }
     if (batch) await figbird.m.people.confirmed.create([{ ...ada, name: 'Grace' }], opts)
     else await figbird.m.people.confirmed.patch(1, { name: 'Grace' }, opts)
     await flushTasks()
     t.deepEqual(list.getSnapshot().data, batch ? [] : [original])
-    t.is(reads, 2)
-    t.regex(list.getSnapshot().error?.message ?? '', /older row/)
+    t.is(reads, 1)
+    t.is(list.getSnapshot().error, null)
     people.emit(batch ? 'created' : 'patched', saved)
     await flushTasks()
     t.deepEqual(list.getSnapshot().data, [saved])

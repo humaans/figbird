@@ -86,6 +86,8 @@ export async function compareScreens() {
             } else gates[step === 'left' ? 0 : 1]!.resolve()
             await clock.advance(300)
           }
+          // A list learns of a change that sends no event when it is read again.
+          if (!notify) client.refetch('items')
           await clock.advance(10000)
           compare(
             'parallel pages',

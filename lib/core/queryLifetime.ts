@@ -44,8 +44,8 @@ export class QueryLifetime<
   #generation = 0
   #clock = 0
 
-  constructor(clock: Clock, boundaryFailures: BoundaryFailures) {
-    this.#renderRead = new RenderRead(clock)
+  constructor(clock: Clock, boundaryFailures: BoundaryFailures, onLeaseExpired: () => void) {
+    this.#renderRead = new RenderRead(clock, onLeaseExpired)
     this.#boundaryFailures = boundaryFailures
   }
 
@@ -86,11 +86,6 @@ export class QueryLifetime<
     return this.leased
   }
 
-  /** Nothing holds the query, so cache pressure may evict it. */
-  canEvict(): boolean {
-    return !this.owned && !this.hasPendingReads && !this.leased
-  }
-
   /** An explicit release may drop the query: a lease alone does not keep it. */
   canAbandon(): boolean {
     return !this.owned && !this.hasPendingReads
@@ -120,13 +115,13 @@ export class QueryLifetime<
   }
 
   /** A render used the query. Without an owner, the render's lease holds it. */
-  retainRenderRead(onExpire: () => void): void {
-    if (!this.owned) this.#renderRead.retain(onExpire)
+  holdForRender(): void {
+    if (!this.owned) this.#renderRead.hold()
   }
 
   /** The last owner left while a render was suspended; hand the read over to that render. */
-  handoffToAwaitingRender(onExpire: () => void): void {
-    if (!this.owned && this.hasPendingReads) this.#renderRead.handoffToAwaitingRender(onExpire)
+  handoffToAwaitingRender(): void {
+    if (!this.owned && this.hasPendingReads) this.#renderRead.handoffToAwaitingRender()
   }
 
   settledRenderRead(failed = false): void {

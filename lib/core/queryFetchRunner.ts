@@ -1,26 +1,13 @@
-import { replicaOf } from './entityReplica.js'
-import type { Adapter, QueryResponse } from '../adapters/adapter.js'
+import type { Adapter } from '../adapters/adapter.js'
 import type { Clock } from './clock.js'
 import { normalizeError } from './errors.js'
 import type { FetchReason, TraceCause } from './events.js'
-import type { StoreResponse } from './fetchCommit.js'
-import type { FetchEventJournal } from './fetchRebase.js'
+import type { StoreResponse } from './liveQuery.js'
 import type { LocalAnswer } from './localQueryRead.js'
 import { queryPolicy } from './queryMaintenance.js'
 import type { QueryTelemetry } from './queryTelemetry.js'
-import {
-  entityKey,
-  type EntityKey,
-  type FindQueryConfig,
-  type ItemId,
-  type ProcessedCacheEvent,
-  type Query,
-  type QueryGraphRef,
-  type ServiceState,
-} from './queryTypes.js'
+import type { FindQueryConfig, Query, QueryGraphRef, ServiceState } from './queryTypes.js'
 import { computeRetryDelay } from './retryDelay.js'
-import { findInsertIndex } from './windowDecision.js'
-import { isCompleteSetQuery } from './windowMaintenance.js'
 
 /** Delay before a retry. `attempt` is one-based: 1 is the first retry. */
 export type RetryDelay = number | ((attempt: number, error: Error) => number)
@@ -95,7 +82,6 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   readonly adapter: Adapter<TParams, TMeta, TQuery>
   readonly clock: Clock
   readonly telemetry: QueryTelemetry
-  readonly fetchEventJournal: FetchEventJournal
   flushPendingEvents(serviceName: string): void
   getExecution(queryId: string): FetchExecution | undefined
   getQuery(queryId: string): Query<unknown, TMeta, unknown> | undefined
@@ -105,16 +91,16 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
   readLocal(query: Query<unknown, TMeta, unknown>): LocalAnswer<TMeta> | null
   /** The service's sync count now: a server answer requested now is current as of it. */
   syncSeq(serviceName: string): number
-  /** Stamp a request being sent, to order its rows against other confirmations. */
+  /** Stamp a request being sent, and log the changes it may miss until it ends. */
   stampRequest(serviceName: string): number
+  requestEnded(serviceName: string, sentAt: number): void
   markFetching(queryId: string): void
   commitResponse(input: {
     queryId: string
     result: StoreResponse<TMeta>
     source: 'cache' | 'server'
     syncedAt: number | undefined
-    sentAt: number | undefined
-    journalEvents: readonly ProcessedCacheEvent[]
+    sentAt: number
     cause?: TraceCause
   }): void
   discardResponse(queryId: string): void
@@ -124,8 +110,8 @@ export interface QueryFetchRunnerHost<TParams, TMeta extends Record<string, unkn
 
 /**
  * Owns single-flight fetch dispatch, follow-up coalescing, retry backoff,
- * adapter transport execution (including complete-set `findByIds` lookups),
- * journal cursor bracketing, and per-query fetch stats for `QueryStore`.
+ * adapter transport execution ,
+ * and per-query fetch stats for `QueryStore`.
  */
 export class QueryFetchRunner<
   TParams = unknown,
@@ -248,7 +234,7 @@ export class QueryFetchRunner<
       ...(query.desc.method === 'get' ? { resourceId: query.desc.resourceId } : {}),
       params: query.desc.params,
     }
-    const journalCursor = this.#host.fetchEventJournal.begin(trace.serviceName)
+    const sentAt = this.#host.stampRequest(trace.serviceName)
     execution.attempts = (execution.attempts ?? 0) + 1
     const graph = [...graphRefs.values()]
     this.#host.telemetry.emit({
@@ -270,7 +256,6 @@ export class QueryFetchRunner<
     try {
       const local = this.#host.readLocal(query)
       const syncedAt = local ? undefined : this.#host.syncSeq(trace.serviceName)
-      const sentAt = local ? undefined : this.#host.stampRequest(trace.serviceName)
       const answered = await (local?.response ?? this.#fetch(queryId))
       const endedAt = this.#host.clock.now()
       const durationMs = endedAt - startedAt
@@ -280,14 +265,10 @@ export class QueryFetchRunner<
         this.#host.flushPendingEvents(trace.serviceName)
       const current = this.#host.getQuery(queryId)
       // A local answer is read again at commit: the pending create it came from may
-      // have settled or failed meanwhile. The re-read already reflects every event
-      // and pending write, so it skips journal replay.
+      // have settled or failed meanwhile.
       const refreshedLocal = local && current ? this.#host.readLocal(current) : undefined
       if (current && this.#host.getExecution(queryId) === execution) {
-        const journal = local
-          ? { overflowed: false, events: [] }
-          : this.#host.fetchEventJournal.read(journalCursor)
-        if (journal.overflowed || (local && !refreshedLocal)) {
+        if (local && !refreshedLocal) {
           this.#host.discardResponse(queryId)
         } else {
           const cacheCause = context.causes?.[0]
@@ -297,7 +278,6 @@ export class QueryFetchRunner<
             source: local ? 'cache' : 'server',
             syncedAt,
             sentAt,
-            journalEvents: journal.events,
             ...(cacheCause === undefined ? {} : { cause: cacheCause }),
           })
         }
@@ -355,7 +335,7 @@ export class QueryFetchRunner<
       })
       return isCurrent ? { kind: 'failed', error } : { kind: 'stale' }
     } finally {
-      this.#host.fetchEventJournal.end(journalCursor)
+      this.#host.requestEnded(trace.serviceName, sentAt)
       execution.attempts = (execution.attempts ?? 1) - 1
       this.#host.afterFetchAttempt(trace.serviceName)
     }
@@ -403,68 +383,7 @@ export class QueryFetchRunner<
     if (!findConfig.allPages) {
       return this.#host.adapter.find(desc.serviceName, desc.params as TParams)
     }
-    const all = this.#host.adapter.findAll(desc.serviceName, desc.params as TParams)
-    return isCompleteSetQuery(query)
-      ? all.then(result => this.#addUnlistedRows(queryId, result))
-      : all
-  }
-
-  /**
-   * A complete-set response is read page by page, and a remove landing between offset
-   * pages makes the walk step over a row, which the complete-set diff would then
-   * delete service-wide. So before the response commits, the root's rows it lacks are
-   * looked up by id: the ones still there join it — in sort order when the root has
-   * one, appended otherwise — and only the rest read as removed. Events meanwhile land
-   * in this fetch's journal like any other, and an adapter without `findByIds` keeps
-   * reading every unlisted row as removed.
-   */
-  async #addUnlistedRows(
-    queryId: string,
-    result: QueryResponse<unknown[], TMeta>,
-  ): Promise<StoreResponse<TMeta>> {
-    const query = this.#host.getQuery(queryId)
-    const service = query && this.#host.getService(query.desc.serviceName)
-    if (!query || !service) return result
-
-    const listed = new Set<EntityKey>()
-    for (const item of result.data) {
-      const id = this.#host.adapter.getId(item)
-      if (id !== undefined) listed.add(entityKey(id))
-    }
-    // The same rows the complete-set diff would remove: the root's own, and any
-    // with a pending optimistic write, which may hide them from the root's rows.
-    const replica = replicaOf(service)
-    const unlisted = new Map<EntityKey, ItemId>()
-    for (const key of new Set([...query.rows.ids, ...replica.overlay.keys()])) {
-      const entity = listed.has(key)
-        ? undefined
-        : (replica.getBase(key) ?? service.entities.get(key))
-      const id = entity === undefined ? undefined : this.#host.adapter.getId(entity)
-      if (id !== undefined) unlisted.set(key, id)
-    }
-    if (unlisted.size === 0) return result
-
-    const missing = () => new Set(unlisted.keys())
-    if (!queryPolicy(query.maintenance).canUseIdFilter)
-      return { ...result, omissions: { kind: 'unknown', ids: missing() } }
-    if (!this.#host.adapter.findByIds)
-      return { ...result, omissions: { kind: 'removed', ids: missing() } }
-    let found: unknown[]
-    try {
-      found = await this.#host.adapter.findByIds(query.desc.serviceName, [...unlisted.values()])
-    } catch {
-      // The page walk still answers this list. Its omissions cannot prove a deletion.
-      return { ...result, omissions: { kind: 'unknown', ids: missing() } }
-    }
-    const data = [...result.data]
-    const { compare } = query.maintenance
-    for (const item of found) {
-      const id = this.#host.adapter.getId(item)
-      // A server that ignores the id filter answers with rows nobody asked about.
-      if (id === undefined || !unlisted.delete(entityKey(id))) continue
-      data.splice(compare ? findInsertIndex(data, item, compare) : data.length, 0, item)
-    }
-    return { ...result, data, omissions: { kind: 'removed', ids: missing() } }
+    return this.#host.adapter.findAll(desc.serviceName, desc.params as TParams)
   }
 
   #recordFetchStats(execution: FetchExecution, entry: QueryFetchHistoryEntry): void {
