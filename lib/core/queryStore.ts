@@ -44,6 +44,7 @@ import {
   joinChanges,
   learnFromResponse,
   matchKnownRows,
+  OlderAnswerError,
   showInAnswer,
   withEdits,
   withRelated,
@@ -1318,7 +1319,12 @@ export class QueryStore<
         ...query,
         state:
           query.state.status === 'success'
-            ? { ...query.state, isFetching: false, error }
+            ? {
+                ...query.state,
+                isFetching: false,
+                // What it shows is newer than that answer, so nothing is wrong with it.
+                error: error instanceof OlderAnswerError ? null : error,
+              }
             : {
                 status: 'error',
                 data: null,

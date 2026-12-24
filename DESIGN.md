@@ -656,8 +656,9 @@ For example, if the server accepts a rename and then rejects a second rename,
 the list and detail view both show the first edit while verification is offline.
 A read sent before the first acknowledgement cannot erase it. A later complete
 answer replaces it, including when the server normalized the name. A known
-older row cannot verify an edit. It counts as a failed read. A read started
-before dispatch cannot be the new write's echo.
+older row cannot verify an edit. The read is retried like a failed one. If every
+retry is older too, the query keeps the newer rows it shows, without an error, and
+still owes a read. A read started before dispatch cannot be the new write's echo.
 
 A row that arrives while a write is out may or may not already hold it, and a
 partial reply cannot say. The client shows the row that arrived and reads it

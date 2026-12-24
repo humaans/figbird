@@ -1604,3 +1604,28 @@ test('a saved edit stays on screen when another read knew a newer row before the
   unsubscribe()
   figbird.dispose()
 })
+
+test('a list keeps what events told it, without an error, while the server still answers with an older row', async t => {
+  const clock = new TestClock()
+  const old: Note = { id: 1, content: 'open', rank: 1, updatedAt: 1 }
+  const { figbird, notes } = createApp({ 1: old }, { clock, retry: 1, retryDelay: 10 })
+  const ref = figbird.query(figbird.q.notes.where({ content: 'open' }).all())
+  const unsubscribe = ref.subscribe(() => {})
+  await flushTasks()
+  // The events arrive before the server's own reads can see the change.
+  notes.emit('patched', { ...old, content: 'closed', updatedAt: 5 })
+  notes.emit('created', { ...old, id: 2, updatedAt: 5 })
+  const reads = notes.counts.find
+  void ref.refetch()
+  await clock.advance(1000)
+  const { data, error, isFetching } = ref.getSnapshot()!
+  t.deepEqual(
+    data?.map(({ id }) => id),
+    [2],
+  )
+  t.is(error, null)
+  t.false(isFetching)
+  t.is(notes.counts.find, reads + 2, 'the read was retried')
+  unsubscribe()
+  figbird.dispose()
+})

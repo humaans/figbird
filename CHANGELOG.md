@@ -9,6 +9,7 @@
 - A row that leaves a full page disappears at once instead of staying until the refetch lands.
 - Lists no longer stay wrong when changes, refetches and your own edits overlap in an unlucky order.
 - A late event can no longer bring back a deleted row or undo an edit you saved.
+- A server answer with older rows than the ones on screen no longer replaces them or shows an error.
 - A rejected edit no longer refetches the lists it touched.
 - Large bursts of events use less CPU.
 

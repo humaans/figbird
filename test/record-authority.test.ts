@@ -696,11 +696,11 @@ for (const reader of ['get', 'list', 'both'] as const)
       await flushTasks()
       if (reader !== 'list') t.deepEqual(detail.getSnapshot().data, { ...original, name: 'Grace' })
       if (reader !== 'get') t.deepEqual(list.getSnapshot().data, [{ ...original, name: 'Grace' }])
-      // A failed read like any other, so the client's retry setting decides what follows.
+      // The client's retry setting decides how often to ask again. What it shows stays.
       t.is(gets, reader === 'list' ? 0 : 1)
       t.is(finds, reader === 'get' ? 0 : 1)
       const failure = reader === 'list' ? list.getSnapshot().error : detail.getSnapshot().error
-      t.regex(failure?.message ?? '', /older row/)
+      t.is(failure, null)
       t.false(figbird.getState().get('people')?.entities.has('1'))
       Object.assign(people, {
         get: async () => saved,
@@ -853,7 +853,7 @@ for (const [first, second] of [
       await flushTasks()
     }
     t.deepEqual(list.getSnapshot().data, [{ ...original, ...rename, ...archive }])
-    t.regex(list.getSnapshot().error?.message ?? '', /older row/)
+    t.is(list.getSnapshot().error, null)
   })
 
 for (const batch of [false, true])
@@ -879,7 +879,7 @@ for (const batch of [false, true])
     await flushTasks()
     t.deepEqual(list.getSnapshot().data, batch ? [] : [original])
     t.is(reads, 1)
-    t.regex(list.getSnapshot().error?.message ?? '', /older row/)
+    t.is(list.getSnapshot().error, null)
     people.emit(batch ? 'created' : 'patched', saved)
     await flushTasks()
     t.deepEqual(list.getSnapshot().data, [saved])

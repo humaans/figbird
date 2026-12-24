@@ -407,6 +407,14 @@ function moves<TMeta>(query: Query<unknown, TMeta>, item: unknown, newer: unknow
   )
 }
 
+/** The server answered from before a version it had already sent. */
+export class OlderAnswerError extends Error {
+  constructor(serviceName: string) {
+    super(`figbird: ${serviceName} answered with an older row than one it already sent`)
+    this.name = 'OlderAnswerError'
+  }
+}
+
 /**
  * What a response teaches the row cache. A row the cache knows a newer version of is
  * left alone. An answer from before a version we held when asking is a failed read.
@@ -467,9 +475,7 @@ export function learnFromResponse<TMeta>({
       (replica.predatesAcceptedWrite(key, item, isItemStale) ||
         (newer && wasTold(service, query, key, known) && moves(query, item, known)))
     )
-      throw new Error(
-        `figbird: ${query.desc.serviceName} answered with an older row than one it already sent`,
-      )
+      throw new OlderAnswerError(query.desc.serviceName)
     if (newer) continue
     if (changes.has(key) && !isItemStale(item, known) && !sameValue(known, item)) {
       unsure = true
